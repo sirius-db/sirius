@@ -10,8 +10,7 @@ sirius:
         host:
             capacity_bytes: 200000000000
             initial_number_pools: 160
-            pool_size: 8
-            block_size: 67108864
+            pool_size: 512
     executor:
         scan_manager:
           memory_prefetcher:

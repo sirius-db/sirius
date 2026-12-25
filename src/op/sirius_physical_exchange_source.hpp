@@ -37,15 +37,18 @@ namespace sirius::op {
  * @brief The receiving half of an exchange: starts a pipeline with the batches every sending
  * worker sent on its stream.
  *
- * Its child is the stream's EXCHANGE_SINK on this worker. That sink's pipeline wires a port into
- * this operator that carries no data: it lets the task creator's hint walk reach this worker's own
- * producers while the source waits, and keeps this pipeline open until they finish.
+ * In a paired plan its EXCHANGE_SINK child wires a dependency port that lets the task creator
+ * reach local producers while the source waits and keeps this pipeline open until they finish.
+ * In a separate receiver plan it has no child and is eligible for initial scheduling.
  *
  * Unordered, each batch becomes a task as it arrives. Ordered, nothing is released until every
  * sender has ended; then everything goes out as one task, by sender worker and within a sender by
  * batch number, which is what a gather after a range-partitioned sort needs: worker i holds the
  * i-th range, and its sink numbers its batches by MERGE_SORT's positions (exchange_spec::ordered),
  * or in send order when they carry none.
+ *
+ * With a bound port repository (see set_query_lifecycle), both kinds of arrivals can spill.
+ * An ordered gather's batch is there at partition = sender worker, position = batch number.
  *
  * The stream ends once every expected sender has ended. A failed exchange surfaces as the
  * exception of the next task this source hands out.
@@ -68,9 +71,9 @@ class sirius_physical_exchange_source : public sirius_physical_operator {
   [[nodiscard]] exchange::stream_id stream() const noexcept { return _stream; }
   [[nodiscard]] bool ordered() const noexcept;
 
-  /// Unordered arrivals land in this source's port repository, where they can be spilled, only
-  /// while @p lifecycle grants this query work; once it stops, arrivals are dropped. Without
-  /// one they stay in a private queue.
+  /// With a bound port repository, arrivals are accepted only while @p lifecycle grants work.
+  /// Until binding (or with no child port) they stay outside the repository: unordered in a
+  /// private queue, ordered in a private map by (sender worker, batch number).
   void set_query_lifecycle(exec::query_lifecycle_registry& lifecycle);
 
   /// Where to make the one empty batch handed on when the stream ends having brought nothing.
@@ -84,8 +87,10 @@ class sirius_physical_exchange_source : public sirius_physical_operator {
   /// the gate is looked at again.
   void hold_until(std::function<bool()> open);
 
-  /// Once the repository is bound, a closed gate suppresses batch wake-ups. Errors and the last
-  /// sender's end always schedule this source, under a query work lease when there is one.
+  /// Binds the port's repository if present and moves what has arrived to it, so
+  /// arrivals can spill before the task creator first asks for a task. Once the repository is
+  /// bound, a closed gate suppresses batch wake-ups. Errors and the last sender's end always
+  /// schedule this source, under a query work lease when there is one.
   void set_pipeline(std::shared_ptr<pipeline::sirius_pipeline> pipeline) override;
 
   bool is_source() const override { return true; }
@@ -122,7 +127,7 @@ class sirius_physical_exchange_source : public sirius_physical_operator {
   struct state;
   struct receiver;
 
-  /// Unordered: queues arrivals in the port's repository from now on. Under the state mutex.
+  /// Keeps arrivals in the port's repository from now on. Under the state mutex.
   void bind_repository();
 
   std::shared_ptr<exchange::exchange_service> _service;

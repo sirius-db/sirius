@@ -19,6 +19,7 @@
 // would, copied into its landing, and sealed.
 
 #include "catch.hpp"
+#include "data/spill_io_stats.hpp"
 #include "exchange/batch_io.hpp"
 #include "exchange/exchange_test_utils.hpp"
 #include "sirius/exception.hpp"
@@ -193,29 +194,47 @@ TEST_CASE("a GPU batch lands on the GPU frame by frame", "[exchange][batch_io]")
 {
   auto batch          = gpu_batch(sample_table(20'000));
   auto const expected = digest(batch);
+  auto const before   = sirius::spill::io_stats::get().snapshot();
   // A frame size that is not a multiple of the stream alignment cuts buffers anywhere.
   for (std::size_t frame : {64 * KiB, 100'000ul, MiB}) {
     auto received = ship(batch, frame, Tier::GPU);
     CHECK(received->to_read_only().get_current_tier() == Tier::GPU);
     CHECK(digest(received) == expected);
   }
+  // A landing on the GPU stores nothing in host memory.
+  CHECK(sirius::spill::io_stats::get().snapshot().exchange_to_host_batches ==
+        before.exchange_to_host_batches);
 }
 
 TEST_CASE("a batch lands on host when the GPU has no room", "[exchange][batch_io]")
 {
   auto batch          = gpu_batch(sample_table(20'000));
   auto const expected = digest(batch);
+  auto& stats         = sirius::spill::io_stats::get();
+  auto const before   = stats.snapshot();
   std::shared_ptr<cucascade::data_batch> received;
   {
     // Hold every free GPU byte, so the landing cannot reserve any.
     auto const hold = hold_gpu();
     received        = ship(batch, 64 * KiB, Tier::HOST);
   }
+  std::size_t host_bytes = 0;
   {
     auto ro = received->to_read_only();
     CHECK(dynamic_cast<cucascade::host_data_representation const*>(ro.get_data()) != nullptr);
+    host_bytes = ro.get_data()->get_size_in_bytes();
   }
-  CHECK(digest(received) == expected);
+  // The exchange stored the batch in host memory, not a downgrade.
+  auto const landed = stats.snapshot();
+  CHECK(landed.exchange_to_host_batches - before.exchange_to_host_batches == 1);
+  CHECK(landed.exchange_to_host_stored_bytes - before.exchange_to_host_stored_bytes == host_bytes);
+  CHECK(landed.to_host_batches == before.to_host_batches);
+
+  CHECK(digest(received) == expected);  // brings the received batch to the GPU
+  // The read from host counts the bytes the landing counted.
+  auto const read_back = stats.snapshot();
+  CHECK(read_back.from_host_batches - landed.from_host_batches == 1);
+  CHECK(read_back.from_host_stored_bytes - landed.from_host_stored_bytes == host_bytes);
 }
 
 TEST_CASE("a host landing spread over several host blocks keeps every value and NULL",

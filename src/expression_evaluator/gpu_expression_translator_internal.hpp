@@ -35,6 +35,7 @@
 // rmm
 #include <rmm/cuda_stream.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda/stream>
 
 // standard library
@@ -107,9 +108,9 @@ class gpu_expression_translator {
    *
    * @param stream The CUDA stream to use for any operations performed by the translator (e.g. in
    * constructing literals).
-   * @param resource_ref The RMM resource reference to use for any operations performed
+   * @param resource_ref The CCCL resource reference to use for any operations performed
    */
-  gpu_expression_translator(::cuda::stream_ref stream, rmm::device_async_resource_ref resource_ref)
+  gpu_expression_translator(::cuda::stream_ref stream, ::cuda::mr::device_resource_ref resource_ref)
     : _stream(stream), _resource_ref(resource_ref)
   {
   }
@@ -274,8 +275,8 @@ class gpu_expression_translator {
   ::cuda::stream_ref _stream{
     cudaStream_t{}};  ///< The CUDA stream to use for any operations performed by the
                       ///< translator (e.g. in constructing literals).
-  rmm::device_async_resource_ref
-    _resource_ref;  ///< The RMM resource reference to use for any operations performed by the
+  ::cuda::mr::device_resource_ref
+    _resource_ref;  ///< The CCCL resource reference to use for any operations performed by the
                     ///< translator (e.g. in constructing literals).
   column_name_resolver_fxn
     _column_name_resolver{};  ///> Optional resolver for column name references in the AST

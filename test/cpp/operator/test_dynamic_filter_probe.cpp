@@ -51,6 +51,7 @@
 #include <rmm/device_buffer.hpp>
 #include <rmm/device_uvector.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda_runtime.h>
 
 #include <catch.hpp>
@@ -2715,7 +2716,7 @@ TEST_CASE("BOOL8 prior default remains a sound unhinted capability fallback",
                                                std::uint32_t const*,
                                                int,
                                                ::cuda::stream_ref stream,
-                                               rmm::device_async_resource_ref mr) const override
+                                               ::cuda::mr::device_resource_ref mr) const override
     {
       return std::make_unique<cudf::column>(probe, stream, mr);
     }

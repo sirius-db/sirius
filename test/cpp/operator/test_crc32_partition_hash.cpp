@@ -29,6 +29,7 @@
 
 #include <rmm/device_buffer.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda_runtime.h>
 
 #include <zlib.h>
@@ -86,7 +87,7 @@ uint32_t cpu_fold_decimal_split(uint32_t seed, __int128_t v)
 // ---- cudf column builders (host data -> device columns) ----
 
 ::cuda::stream_ref test_stream() { return cudf::get_default_stream(); }
-rmm::device_async_resource_ref test_mr() { return cudf::get_current_device_resource_ref(); }
+::cuda::mr::device_resource_ref test_mr() { return cudf::get_current_device_resource_ref(); }
 
 // Build a null mask from a per-row validity vector (empty vector => no mask / all valid).
 auto make_mask(std::vector<bool> const& valid, cudf::size_type& null_count)

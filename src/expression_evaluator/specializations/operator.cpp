@@ -42,6 +42,8 @@
 // rmm
 #include <rmm/device_uvector.hpp>
 
+#include <cuda/memory_resource>
+
 // standard library
 #include <algorithm>
 #include <string>
@@ -62,7 +64,7 @@ T const& get_const_payload(::sirius::ast::node const& n)
 template <typename T>
 std::unique_ptr<cudf::column> execute_numeric_in_ast(in_list_values const& values,
                                                      const cudf::column_view& input_view,
-                                                     rmm::device_async_resource_ref mr,
+                                                     ::cuda::mr::device_resource_ref mr,
                                                      ::cuda::stream_ref stream)
 {
   std::vector<T> children_vals;
@@ -89,7 +91,7 @@ std::unique_ptr<cudf::column> execute_numeric_in_ast(in_list_values const& value
 template <typename DecimalT>
 std::unique_ptr<cudf::column> execute_decimal_in_ast(in_list_values const& values,
                                                      const cudf::column_view& input_view,
-                                                     rmm::device_async_resource_ref mr,
+                                                     ::cuda::mr::device_resource_ref mr,
                                                      ::cuda::stream_ref stream)
 {
   using Rep = typename DecimalT::rep;
@@ -127,7 +129,7 @@ std::unique_ptr<cudf::column> execute_decimal_in_ast(in_list_values const& value
 template <typename CudfTimestampT>
 std::unique_ptr<cudf::column> execute_timestamp_in_ast(in_list_values const& values,
                                                        const cudf::column_view& input_view,
-                                                       rmm::device_async_resource_ref mr,
+                                                       ::cuda::mr::device_resource_ref mr,
                                                        ::cuda::stream_ref stream)
 {
   using Rep = typename CudfTimestampT::rep;
@@ -169,7 +171,7 @@ std::unique_ptr<cudf::column> execute_timestamp_in_ast(in_list_values const& val
 // variant and uploads as uint8_t (matching the cudf BOOL8 storage convention).
 std::unique_ptr<cudf::column> execute_bool_in_ast(in_list_values const& values,
                                                   const cudf::column_view& input_view,
-                                                  rmm::device_async_resource_ref mr,
+                                                  ::cuda::mr::device_resource_ref mr,
                                                   ::cuda::stream_ref stream)
 {
   std::vector<uint8_t> children_vals;
@@ -194,7 +196,7 @@ std::unique_ptr<cudf::column> execute_bool_in_ast(in_list_values const& values,
 
 std::unique_ptr<cudf::column> execute_string_in_ast(in_list_values const& values,
                                                     const cudf::column_view& input_view,
-                                                    rmm::device_async_resource_ref mr,
+                                                    ::cuda::mr::device_resource_ref mr,
                                                     ::cuda::stream_ref stream)
 {
   auto const num_strings = static_cast<cudf::size_type>(values.size());

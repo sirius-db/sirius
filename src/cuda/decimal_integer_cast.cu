@@ -24,6 +24,7 @@
 #include <rmm/device_scalar.hpp>
 #include <rmm/exec_policy.hpp>
 
+#include <cuda/memory_resource>
 #include <thrust/iterator/counting_iterator.h>
 #include <thrust/transform.h>
 
@@ -72,7 +73,7 @@ std::unique_ptr<cudf::column> convert(cudf::column_view const& input,
                                       bool try_cast,
                                       __int128_t wide_divisor,
                                       ::cuda::stream_ref stream,
-                                      rmm::device_async_resource_ref mr)
+                                      ::cuda::mr::device_resource_ref mr)
 {
   // Narrowed cuDF carriers can retain scales above 18. Keep those large divisors exact.
   if constexpr (sizeof(Compute) < sizeof(__int128_t)) {
@@ -141,7 +142,7 @@ std::unique_ptr<cudf::column> cast_decimal_to_integer(cudf::column_view const& i
                                                       logical_type const& target,
                                                       bool try_cast,
                                                       ::cuda::stream_ref stream,
-                                                      rmm::device_async_resource_ref mr)
+                                                      ::cuda::mr::device_resource_ref mr)
 {
   auto const scale = -static_cast<int64_t>(input.type().scale());
   if (!cudf::is_fixed_point(input.type()) || scale < 0 || scale > 38 || !target.is_integer()) {

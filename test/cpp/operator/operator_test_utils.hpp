@@ -19,6 +19,7 @@
 #include "cudf/column_data_buffer.hpp"
 #include "operator/operator_type_traits.hpp"
 #include "scan/test_utils.hpp"
+#include "utils/scoped_temp_directory.hpp"
 
 #include <cudf/column/column.hpp>
 #include <cudf/column/column_factories.hpp>
@@ -35,10 +36,15 @@
 #include <rmm/device_buffer.hpp>
 #include <rmm/device_uvector.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda_runtime_api.h>
 
 #include <cucascade/cudf/gpu_data_representation.hpp>
+#include <cucascade/cudf/host_data_representation.hpp>
+#include <cucascade/data/data_batch.hpp>
+#include <cucascade/error.hpp>
 #include <cucascade/memory/common.hpp>
+#include <cucascade/memory/memory_space.hpp>
 #include <cucascade/memory/reservation_manager_configurator.hpp>
 #include <data/data_batch_utils.hpp>
 #include <data/sirius_converter_registry.hpp>
@@ -80,6 +86,8 @@ struct memory_manager_options {
   bool per_stream_tracking = true;
   /** @brief Builds each GPU's upstream memory resource; empty uses cuCascade's default. */
   cucascade::memory::DeviceMemoryResourceFactoryFn gpu_resource_factory = {};
+  /** @brief Directory of a 1 GiB disk space; empty builds no disk tier. */
+  std::string disk_directory = {};
 };
 
 /**
@@ -107,6 +115,9 @@ inline std::unique_ptr<sirius::memory::sirius_memory_reservation_manager> initia
   if (options.gpu_resource_factory) {
     builder.set_gpu_memory_resource_factory(std::move(options.gpu_resource_factory));
   }
+  if (!options.disk_directory.empty()) {
+    builder.set_disk_mounting_point(0, std::size_t{1} << 30, options.disk_directory);
+  }
   auto manager =
     std::make_unique<sirius::memory::sirius_memory_reservation_manager>(builder.build());
 
@@ -114,6 +125,104 @@ inline std::unique_ptr<sirius::memory::sirius_memory_reservation_manager> initia
   sirius::converter_registry::initialize();
   return manager;
 }
+
+/**
+ * @brief A memory manager of 256 MiB GPU spaces with per-thread reservation tracking, its spaces,
+ * and builders for batches resident in a chosen tier.
+ *
+ * The destructor shuts the manager down and then the converter registry, so declare the fixture
+ * before anything that holds batches or streams of its spaces.
+ */
+struct tiered_memory_fixture {
+  static constexpr std::size_t default_num_rows = 4096;
+
+  std::unique_ptr<sirius::memory::sirius_memory_reservation_manager> manager;
+  cucascade::memory::memory_space* gpu0  = nullptr;
+  cucascade::memory::memory_space* gpu1  = nullptr;  ///< Null unless set up with two GPUs.
+  cucascade::memory::memory_space* host0 = nullptr;
+  cucascade::memory::memory_space* disk0 = nullptr;  ///< Null unless set up with a disk tier.
+  /// Directory of the disk tier, removed on destruction.
+  std::optional<sirius::test::scoped_temp_directory> disk_directory;
+
+  /// Builds the manager; false if the memory spaces could not be created. A CUDA error is rethrown
+  /// rather than reported as false, so a broken device fails the test instead of being skipped.
+  /// @p with_disk adds a disk space in a temporary directory of its own.
+  bool setup(std::size_t n_gpus = 1, bool with_disk = false)
+  {
+    if (with_disk) { disk_directory.emplace(); }
+    try {
+      manager = initialize_memory_manager(
+        n_gpus,
+        {.gpu_bytes                = std::size_t{256} << 20,
+         .gpu_reservation_fraction = 0.75,
+         .divide_among_gpus        = false,
+         .per_stream_tracking      = false,
+         .disk_directory           = disk_directory ? disk_directory->directory : ""});
+    } catch (cucascade::cuda_error const&) {
+      throw;
+    } catch (std::exception const&) {
+      return false;
+    }
+
+    auto gpu_spaces = manager->get_memory_spaces_for_tier(cucascade::memory::Tier::GPU);
+    if (gpu_spaces.size() < n_gpus) { return false; }
+    gpu0 = const_cast<cucascade::memory::memory_space*>(gpu_spaces[0]);
+    if (n_gpus > 1) { gpu1 = const_cast<cucascade::memory::memory_space*>(gpu_spaces[1]); }
+    auto host_spaces = manager->get_memory_spaces_for_tier(cucascade::memory::Tier::HOST);
+    if (host_spaces.empty()) { return false; }
+    host0 = const_cast<cucascade::memory::memory_space*>(host_spaces[0]);
+    if (with_disk) {
+      auto disk_spaces = manager->get_memory_spaces_for_tier(cucascade::memory::Tier::DISK);
+      if (disk_spaces.empty()) { return false; }
+      disk0 = const_cast<cucascade::memory::memory_space*>(disk_spaces[0]);
+    }
+    return true;
+  }
+
+  ~tiered_memory_fixture()
+  {
+    // initialize_memory_manager initializes the registry right after building the manager, so
+    // both exist or neither.
+    if (manager) {
+      manager->shutdown();
+      sirius::converter_registry::shutdown();
+    }
+  }
+
+  /// Single INT64 column of random data, resident on @p space; @p stream must be on its device.
+  std::shared_ptr<cucascade::data_batch> make_gpu_batch(cucascade::memory::memory_space& space,
+                                                        ::cuda::stream_ref stream,
+                                                        std::size_t num_rows = default_num_rows)
+  {
+    auto table = sirius::create_cudf_table_with_random_data(num_rows,
+                                                            {cudf::data_type{cudf::type_id::INT64}},
+                                                            {std::make_pair(0, 1000000)},
+                                                            stream,
+                                                            space.get_default_allocator());
+    stream.sync();
+    return sirius::make_data_batch(
+      std::move(table), space, stream, sirius::telemetry::batch_telemetry_info{});
+  }
+
+  /// Single INT64 column of random data, resident on the first GPU space.
+  std::shared_ptr<cucascade::data_batch> make_gpu_batch(::cuda::stream_ref stream)
+  {
+    return make_gpu_batch(*gpu0, stream);
+  }
+
+  /// GPU batch converted in place to the host representation (spilled-batch shape).
+  std::shared_ptr<cucascade::data_batch> make_host_batch(::cuda::stream_ref stream)
+  {
+    auto batch = make_gpu_batch(stream);
+    {
+      auto mut = batch->to_mutable();
+      mut.convert_to<cucascade::host_data_representation>(
+        sirius::converter_registry::get(), host0, stream);
+    }
+    stream.sync();
+    return batch;
+  }
+};
 
 /// Initializes the process-global converter registry unless it is already initialized. Tests that
 /// cache a memory manager across test cases call this on every access, since other tests may shut
@@ -130,7 +239,7 @@ inline cucascade::memory::memory_space* get_default_gpu_space()
   return const_cast<cucascade::memory::memory_space*>(
     manager->get_memory_space(cucascade::memory::Tier::GPU, 0));
 }
-inline rmm::device_async_resource_ref get_resource_ref(cucascade::memory::memory_space& space)
+inline ::cuda::mr::device_resource_ref get_resource_ref(cucascade::memory::memory_space& space)
 {
   return space.get_default_allocator();
 }
@@ -343,8 +452,8 @@ inline std::shared_ptr<cucascade::data_batch> make_numeric_batch_with_nulls(
 inline std::unique_ptr<cudf::column> with_nulls(
   std::unique_ptr<cudf::column> column,
   std::vector<bool> const& valid,
-  ::cuda::stream_ref stream         = cudf::get_default_stream(),
-  rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref())
+  ::cuda::stream_ref stream          = cudf::get_default_stream(),
+  ::cuda::mr::device_resource_ref mr = cudf::get_current_device_resource_ref())
 {
   REQUIRE(static_cast<std::size_t>(column->size()) == valid.size());
   auto valid_column = sirius::test::vector_to_cudf_column<gpu_type_traits<bool>>(valid, stream, mr);
@@ -355,7 +464,7 @@ inline std::unique_ptr<cudf::column> with_nulls(
 
 inline std::unique_ptr<cudf::column> make_string_column(const std::vector<std::string>& values,
                                                         ::cuda::stream_ref stream,
-                                                        rmm::device_async_resource_ref mr)
+                                                        ::cuda::mr::device_resource_ref mr)
 {
   auto const strings_count = static_cast<cudf::size_type>(values.size());
 

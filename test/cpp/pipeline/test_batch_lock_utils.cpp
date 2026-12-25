@@ -30,6 +30,7 @@
 #include "compression/device_compressed_blob.hpp"
 #include "data/data_batch_utils.hpp"
 #include "data/sirius_converter_registry.hpp"
+#include "data/spill_io_stats.hpp"
 #include "memory/sirius_memory_reservation_manager.hpp"
 #include "op/scan/scan_output_operator_data.hpp"
 #include "op/scan/sirius_gpu_scan_operator_data.hpp"
@@ -66,6 +67,8 @@
 #include <memory>
 #include <numeric>
 #include <optional>
+#include <stdexcept>
+#include <stop_token>
 #include <string>
 #include <utility>
 #include <vector>
@@ -437,6 +440,8 @@ TEST_CASE("lock_or_prepare_batch host to GPU keeps move semantics", "[batch_lock
     mut.convert_to<cucascade::host_data_representation>(registry, f.host0, stream);
   }
   stream.synchronize();
+  auto const host_bytes = batch->to_read_only().get_data()->get_size_in_bytes();
+  auto const before     = sirius::spill::io_stats::get().snapshot();
 
   auto prepared = sirius::pipeline::lock_and_prepare_batch(batch, f.gpu0, stream);
   REQUIRE(prepared.has_value());
@@ -445,6 +450,15 @@ TEST_CASE("lock_or_prepare_batch host to GPU keeps move semantics", "[batch_lock
   // read-locked by the returned accessor (no clone was made).
   REQUIRE(std::holds_alternative<sirius::pipeline::lock_to_existing_batch>(*prepared));
   auto lock = std::get<sirius::pipeline::lock_to_existing_batch>(*prepared);
+
+  // The upgrade is counted as one read from host, in the bytes the host tier held.
+  auto const after = sirius::spill::io_stats::get().snapshot();
+  CHECK(after.from_host_batches - before.from_host_batches == 1);
+  CHECK(after.from_host_stored_bytes - before.from_host_stored_bytes == host_bytes);
+  CHECK(after.from_host_device_bytes - before.from_host_device_bytes ==
+        lock.ro_lock.get_data()->get_size_in_bytes());
+  CHECK(after.from_host_compressed_batches == before.from_host_compressed_batches);
+  CHECK(after.from_disk_batches == before.from_disk_batches);
 
   REQUIRE(lock.ro_lock.get_batch_id() == source_id);
   REQUIRE(lock.ro_lock.get_current_tier() == cucascade::memory::Tier::GPU);
@@ -929,4 +943,52 @@ TEST_CASE("compressed cached scan without a copy layout is refused on another GP
   scan->prepare_for_processing(f.gpu0, source_stream);
   CHECK(scan->gpu_memory_space == f.gpu0);
   source_stream.synchronize();
+}
+
+TEST_CASE("an upgrade parked behind a retained reader ends when its query stops",
+          "[batch_lock_utils][unsafe_completion]")
+{
+  using namespace std::chrono_literals;
+  batch_lock_utils_fixture f;
+  REQUIRE(f.setup(1));
+
+  rmm::cuda_stream stream;
+  auto batch     = f.make_gpu_batch(kNumRows, *f.gpu0, stream);
+  auto& registry = sirius::converter_registry::get();
+  {
+    auto mut = batch->to_mutable();
+    mut.convert_to<cucascade::host_data_representation>(registry, f.host0, stream);
+  }
+  stream.synchronize();
+
+  // An input whose GPU completion was never confirmed keeps its shared lock.
+  std::optional<cucascade::read_only_data_batch> retained = batch->to_read_only();
+  std::stop_source query_stop;
+  rmm::cuda_stream upgrade_stream;
+  auto upgrade = std::async(std::launch::async, [&] {
+    return sirius::pipeline::lock_and_prepare_batch(
+      batch, f.gpu0, upgrade_stream, query_stop.get_token());
+  });
+  CHECK(upgrade.wait_for(100ms) == std::future_status::timeout);
+  query_stop.request_stop();
+  auto const status = upgrade.wait_for(5s);
+  // Unblock a regressed implementation before its thread leaves the fixture.
+  if (status != std::future_status::ready) { retained.reset(); }
+  REQUIRE(status == std::future_status::ready);
+  CHECK_THROWS_AS(upgrade.get(), std::runtime_error);
+
+  // The stopped task took nothing with it: the reader still holds the batch on the host.
+  REQUIRE(retained.has_value());
+  CHECK_FALSE(batch->try_to_mutable().has_value());
+  CHECK(retained->get_current_tier() == cucascade::memory::Tier::HOST);
+
+  // Once the reader releases, the same call upgrades in place even though stop was requested.
+  retained.reset();
+  auto prepared =
+    sirius::pipeline::lock_and_prepare_batch(batch, f.gpu0, stream, query_stop.get_token());
+  REQUIRE(prepared.has_value());
+  REQUIRE(std::holds_alternative<sirius::pipeline::lock_to_existing_batch>(*prepared));
+  CHECK(std::get<sirius::pipeline::lock_to_existing_batch>(*prepared).ro_lock.get_current_tier() ==
+        cucascade::memory::Tier::GPU);
+  stream.synchronize();
 }

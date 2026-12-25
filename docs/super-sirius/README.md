@@ -28,7 +28,7 @@ defaults, call order) can lag the source, so check those against the code.
 | Expressions | `src/expression_evaluator/`, `src/expression/` | [Expression Evaluator](expression-executor.md) |
 | Task scheduling, GPU executors | `src/pipeline/` | [Pipeline Execution](pipeline-execution.md), [Data Size Estimation](data-size-estimation.md) |
 | Task creation | `src/creator/` | [Task Creator](task-creator.md) |
-| Scans and I/O | `src/op/scan/`, `src/scan_manager/`, `src/io/` | [Scan](scan.md), [Scan Contracts](scan-contracts-design.md) |
+| Scans and I/O | `src/op/scan/`, `src/scan_manager/`, `src/io/` | [Scan](scan.md), [Scan Contracts](scan-contracts-design.md), [Lake Scan Request](lake-scan.md) |
 | Dynamic filters | `src/op/dynamic_filter/` | [Dynamic Filters](dynamic-filters.md) |
 | Late materialization | `src/late_mat/` | [Late Materialization](late-materialization.md) |
 | Memory tiers, reservations, spilling | `src/memory/`, `src/downgrade/` | [Memory Management](memory-management.md) |
@@ -39,6 +39,6 @@ defaults, call order) can lag the source, so check those against the code.
 | Fragments, streaming, embedder API | `src/exec/`, `src/sirius_ffi.cpp` | [Streaming Sessions](streaming-sessions.md), [Streaming Fragments](streaming-fragments.md) |
 | Parquet `COPY` output | `src/output/` | [Parquet Output](parquet-output.md) |
 | Configuration and settings | `src/config/`, `src/sirius_config.*` | [Configuration](configuration.md) |
-| Telemetry | `src/telemetry/` | [Quent Telemetry](quent-telemetry.md) |
+| Telemetry | `src/telemetry/`, `rust/crates/telemetry/` | [Quent Telemetry](quent-telemetry.md) |
 | Performance work | cross-cutting | [Optimizations](optimizations.md) |
 | Sanitizers, core dumps | tooling | [Debugging](debugging.md) |

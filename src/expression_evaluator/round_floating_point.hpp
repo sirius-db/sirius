@@ -20,9 +20,8 @@
 #include <cudf/column/column.hpp>
 #include <cudf/column/column_view.hpp>
 
-// rmm
-#include <rmm/resource_ref.hpp>
-
+// cuda
+#include <cuda/memory_resource>
 #include <cuda/stream>
 
 // standard library
@@ -53,6 +52,6 @@ namespace sirius {
 std::unique_ptr<cudf::column> round_floating_point(cudf::column_view const& input,
                                                    int32_t precision,
                                                    ::cuda::stream_ref stream,
-                                                   rmm::device_async_resource_ref mr);
+                                                   ::cuda::mr::device_resource_ref mr);
 
 }  // namespace sirius

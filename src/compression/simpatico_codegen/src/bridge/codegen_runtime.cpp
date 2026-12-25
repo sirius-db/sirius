@@ -39,6 +39,7 @@
 #include "decode/decode_session.hpp"
 
 #include <cuda.h>
+#include <cuda/memory_resource>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -265,7 +266,7 @@ std::unique_ptr<cudf::column> compact_bitpack_packed(cudf::column const& chunk_c
                                                      std::int32_t stride_words,
                                                      std::int64_t live_packed_bytes,
                                                      ::cuda::stream_ref stream,
-                                                     rmm::device_async_resource_ref mr,
+                                                     ::cuda::mr::device_resource_ref mr,
                                                      rmm::device_buffer& word_offsets_out)
 {
   auto check_rc = [](int rc, const char* what) {
@@ -345,7 +346,7 @@ std::unique_ptr<cudf::column> compact_bitpack_packed(cudf::column const& chunk_c
 
 std::vector<std::size_t> keep_bitpack_word_offsets(compressed_table& table,
                                                    ::cuda::stream_ref stream,
-                                                   rmm::device_async_resource_ref mr)
+                                                   ::cuda::mr::device_resource_ref mr)
 {
   std::vector<std::size_t> kept(table.columns.size(), 0);
   for (std::size_t c = 0; c < table.columns.size(); ++c) {
@@ -1428,7 +1429,7 @@ int launch_encode_measure_pack(const simpatico::CodegenHead& head,
                                std::uintptr_t data_ptr,
                                simpatico::fused_leaf_builder* builder,
                                ::cuda::stream_ref stream,
-                               rmm::device_async_resource_ref mr)
+                               ::cuda::mr::device_resource_ref mr)
 {
   const auto nc = static_cast<std::size_t>(num_chunks);
 
@@ -1484,7 +1485,7 @@ int launch_encode_measure_pack(const simpatico::CodegenHead& head,
     bool has_divisors{false};
     rmm::device_buffer offsets;
     simpatico::column_data_buffer dense;
-    packed_output(::cuda::stream_ref stream, rmm::device_async_resource_ref mr)
+    packed_output(::cuda::stream_ref stream, ::cuda::mr::device_resource_ref mr)
       : dense(simpatico::make_column_data_buffer(0, stream, mr))
     {
     }
@@ -1565,7 +1566,7 @@ int launch_encode_measure_pack(const simpatico::CodegenHead& head,
   struct raw_output {
     std::size_t rows{0};
     simpatico::column_data_buffer data;
-    raw_output(::cuda::stream_ref stream, rmm::device_async_resource_ref mr)
+    raw_output(::cuda::stream_ref stream, ::cuda::mr::device_resource_ref mr)
       : data(simpatico::make_column_data_buffer(0, stream, mr))
     {
     }
@@ -1732,7 +1733,7 @@ static int launch_encode_fused_tree_impl(const simpatico::CodegenHead& head,
                                          std::uintptr_t data_ptr,
                                          simpatico::fused_leaf_builder* builder,
                                          ::cuda::stream_ref stream,
-                                         rmm::device_async_resource_ref mr)
+                                         ::cuda::mr::device_resource_ref mr)
 {
   if (builder == nullptr || cxx_dtype == nullptr) { return -1; }
 
@@ -2310,7 +2311,7 @@ namespace simpatico {
 bool launch_encode_fused_tree(CodegenHead const& head,
                               cudf::column_view const& input_col,
                               ::cuda::stream_ref stream,
-                              rmm::device_async_resource_ref const& mr,
+                              ::cuda::mr::device_resource_ref const& mr,
                               fused_leaf_builder& builder,
                               std::string* error_out)
 {
@@ -2396,7 +2397,7 @@ bool encode_fused_subtree(PlanTree const& tree,
                           NodeId start_node,
                           cudf::column_view input_col,
                           ::cuda::stream_ref stream,
-                          rmm::device_async_resource_ref mr,
+                          ::cuda::mr::device_resource_ref mr,
                           fused_leaf_builder& builder,
                           std::string* error_out,
                           CodegenHead* head_out)

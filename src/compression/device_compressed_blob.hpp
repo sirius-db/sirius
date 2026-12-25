@@ -41,8 +41,8 @@ namespace sirius {
 /// payload buffer owns the backing memory). Intended solely for read_compressed_table_from_memory
 /// so the reconstructed leaf channels reference slices of the payload without copying.
 ///
-/// The advance cursor is held BY POINTER, not by value: rmm's device_async_resource_ref copies
-/// the resource by value on each allocation, so an inline cursor would reset to 0 every call
+/// The advance cursor is held BY POINTER, not by value: buffers can copy the resource behind
+/// a `cuda::mr::device_resource_ref`, so an inline cursor would reset to 0 every call
 /// (every leaf would alias offset 0). The cursor lives in the owning compressed_device_blob and
 /// is shared across all copies.
 struct slab_memory_resource {

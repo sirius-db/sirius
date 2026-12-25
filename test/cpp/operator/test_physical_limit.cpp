@@ -157,15 +157,11 @@ TEMPLATE_TEST_CASE("sirius_physical_streaming_limit limits rows in data_batch",
     input_batch = make_numeric_batch<typename Traits::type>(*space, values, Traits::cudf_type);
   }
 
-  auto limit_node  = duckdb::BoundLimitNode::ConstantValue(3);
-  auto offset_node = duckdb::BoundLimitNode::ConstantValue(2);
-
   duckdb::vector<duckdb::LogicalType> types;
   types.push_back(Traits::logical_type());
 
   sirius_physical_streaming_limit limiter(sirius::from_duckdb_vec(std::move(types)),
-                                          std::move(limit_node),
-                                          std::move(offset_node),
+                                          limit_spec{.limit = 3, .offset = 2},
                                           values.size(),
                                           false);
 
@@ -220,11 +216,8 @@ TEST_CASE("streaming_limit caps total rows across multiple batches",
   duckdb::vector<duckdb::LogicalType> types;
   types.push_back(duckdb::LogicalType(duckdb::LogicalTypeId::BIGINT));
 
-  sirius_physical_streaming_limit limiter(sirius::from_duckdb_vec(std::move(types)),
-                                          duckdb::BoundLimitNode::ConstantValue(5),
-                                          duckdb::BoundLimitNode(),
-                                          30,
-                                          true);
+  sirius_physical_streaming_limit limiter(
+    sirius::from_duckdb_vec(std::move(types)), limit_spec{.limit = 5}, 30, true);
 
   auto outputs = run_limit(limiter, batches);
   auto rows =
@@ -250,11 +243,8 @@ TEST_CASE("streaming_limit spans across two batches returning correct data",
   duckdb::vector<duckdb::LogicalType> types;
   types.push_back(duckdb::LogicalType(duckdb::LogicalTypeId::BIGINT));
 
-  sirius_physical_streaming_limit limiter(sirius::from_duckdb_vec(std::move(types)),
-                                          duckdb::BoundLimitNode::ConstantValue(200),
-                                          duckdb::BoundLimitNode(),
-                                          300,
-                                          true);
+  sirius_physical_streaming_limit limiter(
+    sirius::from_duckdb_vec(std::move(types)), limit_spec{.limit = 200}, 300, true);
 
   auto outputs = run_limit(limiter, batches);
   auto rows =
@@ -284,11 +274,8 @@ TEST_CASE("streaming_limit offset spans across multiple batches", "[physical_lim
   types.push_back(duckdb::LogicalType(duckdb::LogicalTypeId::BIGINT));
 
   // offset=15 skips all of batch 1 (10 rows) + 5 rows of batch 2, limit=5
-  sirius_physical_streaming_limit limiter(sirius::from_duckdb_vec(std::move(types)),
-                                          duckdb::BoundLimitNode::ConstantValue(5),
-                                          duckdb::BoundLimitNode::ConstantValue(15),
-                                          30,
-                                          true);
+  sirius_physical_streaming_limit limiter(
+    sirius::from_duckdb_vec(std::move(types)), limit_spec{.limit = 5, .offset = 15}, 30, true);
 
   auto outputs = run_limit(limiter, batches);
   auto rows =
@@ -310,11 +297,8 @@ TEST_CASE("streaming_limit with separate execute calls enforces global limit",
   types.push_back(duckdb::LogicalType(duckdb::LogicalTypeId::BIGINT));
 
   // limit=5 shared across multiple execute() calls (simulating concurrent tasks)
-  sirius_physical_streaming_limit limiter(sirius::from_duckdb_vec(std::move(types)),
-                                          duckdb::BoundLimitNode::ConstantValue(5),
-                                          duckdb::BoundLimitNode(),
-                                          30,
-                                          true);
+  sirius_physical_streaming_limit limiter(
+    sirius::from_duckdb_vec(std::move(types)), limit_spec{.limit = 5}, 30, true);
 
   // First call with batch [0..9]
   std::vector<std::shared_ptr<data_batch>> batch1{make_range_batch(*space, 0, 10)};
@@ -349,8 +333,7 @@ TEST_CASE("ordered limit claims sparse positions before reverse execution",
   repo.add_data_batch_at_position(make_range_batch(*space, 20, 10), 5);
   sirius_physical_streaming_limit limiter(
     sirius::from_duckdb_vec(duckdb::vector<duckdb::LogicalType>{duckdb::LogicalType::BIGINT}),
-    duckdb::BoundLimitNode::ConstantValue(12),
-    duckdb::BoundLimitNode::ConstantValue(8),
+    limit_spec{.limit = 12, .offset = 8},
     30,
     true);
   limiter.add_port("default",
@@ -401,8 +384,7 @@ TEST_CASE("unordered limit execution claims offset and limit and drops positions
   auto* space  = manager->get_memory_space(Tier::GPU, 0);
   sirius_physical_unordered_streaming_limit limit(
     {sirius::from_duckdb(duckdb::LogicalType::BIGINT)},
-    BoundLimitNode::ConstantValue(7),
-    BoundLimitNode::ConstantValue(12),
+    limit_spec{.limit = 7, .offset = 12},
     100,
     true);
   std::vector<int64_t> rows;
@@ -467,8 +449,7 @@ TEST_CASE("whole-batch LIMIT protects GPU input against a previously selected sp
   {
     limit = std::make_unique<sirius_physical_streaming_limit>(
       duckdb::vector<sirius::logical_type>{sirius::from_duckdb(LogicalType::BIGINT)},
-      BoundLimitNode::ConstantValue(10),
-      BoundLimitNode(),
+      limit_spec{.limit = 10},
       10,
       true);
     data_repository repo;
@@ -483,8 +464,7 @@ TEST_CASE("whole-batch LIMIT protects GPU input against a previously selected sp
   {
     limit = std::make_unique<sirius_physical_unordered_streaming_limit>(
       duckdb::vector<sirius::logical_type>{sirius::from_duckdb(LogicalType::BIGINT)},
-      BoundLimitNode::ConstantValue(10),
-      BoundLimitNode(),
+      limit_spec{.limit = 10},
       10,
       true);
     input = std::make_unique<pipelineable_operator_data>(std::vector{batch}, 7);
@@ -514,8 +494,7 @@ TEST_CASE("unordered limit zero produces an empty GPU batch", "[physical_limit][
   auto* space  = manager->get_memory_space(Tier::GPU, 0);
   auto batch   = make_range_batch(*space, 0, 10);
   sirius_physical_unordered_streaming_limit zero({sirius::from_duckdb(duckdb::LogicalType::BIGINT)},
-                                                 BoundLimitNode::ConstantValue(0),
-                                                 BoundLimitNode::ConstantValue(0),
+                                                 limit_spec{.limit = 0, .offset = 0},
                                                  100,
                                                  true);
   CHECK_FALSE(zero.is_limit_exhausted());
@@ -546,7 +525,7 @@ TEST_CASE("unordered limit execute refunds its claim when output construction fa
     return std::make_unique<pipelineable_operator_data>(std::vector{std::move(batch)});
   };
   sirius_physical_unordered_streaming_limit limit(
-    {}, BoundLimitNode::ConstantValue(27), BoundLimitNode::ConstantValue(13), 100, true);
+    {}, limit_spec{.limit = 27, .offset = 13}, 100, true);
   auto input = make_input(20);
   // A disk representation supplies valid row metadata but cannot supply a GPU table view.
   // This exception occurs inside execute after quota reservation, before any CUDA operation.
@@ -566,7 +545,7 @@ static_assert(!std::is_move_constructible_v<unordered_claim>);
 TEST_CASE("unordered limit refunds quota during OOM unwinding", "[unordered_limit_cpu]")
 {
   sirius_physical_unordered_streaming_limit limit(
-    {}, BoundLimitNode::ConstantValue(7), BoundLimitNode::ConstantValue(3), 100, true);
+    {}, limit_spec{.limit = 7, .offset = 3}, 100, true);
   auto fail = [&] {
     unordered_claim request(limit, 10);
     CHECK_FALSE(limit.is_limit_exhausted());
@@ -584,7 +563,7 @@ TEST_CASE("unordered limit refunds quota during OOM unwinding", "[unordered_limi
 TEST_CASE("unordered limit rollback preserves concurrent approvals", "[unordered_limit_cpu]")
 {
   sirius_physical_unordered_streaming_limit limit(
-    {}, BoundLimitNode::ConstantValue(10), BoundLimitNode::ConstantValue(5), 100, true);
+    {}, limit_spec{.limit = 10, .offset = 5}, 100, true);
   {
     unordered_claim failed(limit, 8);
     CHECK(failed.slice_begin() == 5);
@@ -607,8 +586,7 @@ TEST_CASE("unordered limit rollback preserves concurrent approvals", "[unordered
 TEST_CASE("unordered limit exhaustion does not wait for overlapping zero-row claims",
           "[unordered_limit_cpu]")
 {
-  sirius_physical_unordered_streaming_limit limit(
-    {}, BoundLimitNode::ConstantValue(5), BoundLimitNode(), 100, true);
+  sirius_physical_unordered_streaming_limit limit({}, limit_spec{.limit = 5}, 100, true);
   unordered_claim final_rows(limit, 5);
   CHECK_FALSE(limit.is_limit_exhausted());
   {
@@ -632,7 +610,7 @@ TEST_CASE("unordered limit exhaustion still waits for refundable offset quota",
           "[unordered_limit_cpu]")
 {
   sirius_physical_unordered_streaming_limit limit(
-    {}, BoundLimitNode::ConstantValue(5), BoundLimitNode::ConstantValue(3), 100, true);
+    {}, limit_spec{.limit = 5, .offset = 3}, 100, true);
   unordered_claim offset(limit, 3);
   CHECK(offset.slice_begin() == 3);
   CHECK(offset.slice_count() == 0);
@@ -645,8 +623,7 @@ TEST_CASE("unordered limit exhaustion still waits for refundable offset quota",
 
 TEST_CASE("unordered limit zero requires a successful output", "[unordered_limit_cpu]")
 {
-  sirius_physical_unordered_streaming_limit limit(
-    {}, BoundLimitNode::ConstantValue(0), BoundLimitNode(), 100, true);
+  sirius_physical_unordered_streaming_limit limit({}, limit_spec{.limit = 0}, 100, true);
   {
     unordered_claim failed(limit, 0);
     CHECK_FALSE(limit.is_limit_exhausted());
@@ -661,7 +638,7 @@ TEST_CASE("unordered limit zero requires a successful output", "[unordered_limit
 TEST_CASE("unordered limit concurrent failures return quota for retry", "[unordered_limit_cpu]")
 {
   sirius_physical_unordered_streaming_limit limit(
-    {}, BoundLimitNode::ConstantValue(127), BoundLimitNode::ConstantValue(23), 1000, true);
+    {}, limit_spec{.limit = 127, .offset = 23}, 1000, true);
   std::vector<std::future<std::pair<std::size_t, std::size_t>>> tasks;
   for (int i = 0; i < 32; ++i) {
     tasks.push_back(std::async(std::launch::async, [&, i] {
@@ -697,8 +674,7 @@ TEST_CASE("full-barrier limit drains trailing spilled batches without scheduling
     unused.push_back(inputs.add(100, position));
   }
   auto selected = inputs.add(100, 1);
-  sirius_physical_streaming_limit limit(
-    {}, BoundLimitNode::ConstantValue(10), BoundLimitNode(), 500, true);
+  sirius_physical_streaming_limit limit({}, limit_spec{.limit = 10}, 500, true);
   inputs.attach_to(limit);
   auto task = limit.get_next_task_input_data();
   REQUIRE(task);
@@ -733,8 +709,7 @@ TEST_CASE("full-barrier limit skips offset-only inputs without GPU tasks", "[ord
   auto prefix   = inputs.add(100, positioned ? std::optional<std::size_t>{2} : std::nullopt);
   auto selected = inputs.add(100, positioned ? std::optional<std::size_t>{5} : std::nullopt);
   auto trailing = inputs.add(100, positioned ? std::optional<std::size_t>{9} : std::nullopt);
-  sirius_physical_streaming_limit limit(
-    {}, BoundLimitNode::ConstantValue(50), BoundLimitNode::ConstantValue(150), 300, true);
+  sirius_physical_streaming_limit limit({}, limit_spec{.limit = 50, .offset = 150}, 300, true);
   inputs.attach_to(limit);
   auto task = limit.get_next_task_input_data();
   REQUIRE(task);
@@ -757,11 +732,8 @@ TEST_CASE("full-barrier limit keeps one empty-output task when no rows are selec
   limit_metadata_inputs inputs;
   auto first  = inputs.add(100, positioned ? std::optional<std::size_t>{2} : std::nullopt);
   auto second = inputs.add(100, positioned ? std::optional<std::size_t>{9} : std::nullopt);
-  sirius_physical_streaming_limit limit({},
-                                        BoundLimitNode::ConstantValue(limit_rows),
-                                        BoundLimitNode::ConstantValue(limit_rows == 0 ? 0 : 250),
-                                        200,
-                                        true);
+  sirius_physical_streaming_limit limit(
+    {}, limit_spec{.limit = limit_rows, .offset = limit_rows == 0 ? 0 : 250}, 200, true);
   inputs.attach_to(limit);
   auto task = limit.get_next_task_input_data();
   REQUIRE(task);
@@ -782,11 +754,11 @@ TEST_CASE("full-barrier limit zero and offset past input produce one empty GPU b
   auto manager          = sirius::test::operator_utils::initialize_memory_manager();
   auto* space           = manager->get_memory_space(Tier::GPU, 0);
   REQUIRE(space);
-  sirius_physical_streaming_limit limit({sirius::from_duckdb(duckdb::LogicalType::BIGINT)},
-                                        BoundLimitNode::ConstantValue(limit_rows),
-                                        BoundLimitNode::ConstantValue(limit_rows == 0 ? 0 : 250),
-                                        200,
-                                        true);
+  sirius_physical_streaming_limit limit(
+    {sirius::from_duckdb(duckdb::LogicalType::BIGINT)},
+    limit_spec{.limit = limit_rows, .offset = limit_rows == 0 ? 0 : 250},
+    200,
+    true);
   auto result =
     run_limit(limit, {make_range_batch(*space, 0, 100), make_range_batch(*space, 100, 100)});
   const auto& batches = dynamic_cast<const pipelineable_operator_data&>(*result).get_data_batches();

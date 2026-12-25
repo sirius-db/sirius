@@ -31,6 +31,7 @@
 #include "planner/sirius_plan_sort_exchange.hpp"
 #include "sirius_config.hpp"
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -46,31 +47,31 @@ namespace sirius::planner {
 // The fields beyond function and argument_slot describe the expression for later window stages.
 struct whole_partition_expression {
   aggregate_id function;
-  duckdb::idx_t argument_slot;
+  std::size_t argument_slot;
   duckdb::LogicalType argument_type;
   // Keep DuckDB's exact result type, including HUGEINT and DECIMAL(38, scale).
   duckdb::LogicalType result_type;
   duckdb::WindowBoundary start;
   duckdb::WindowBoundary end;
-  duckdb::idx_t output_slot;
+  std::size_t output_slot;
 };
 
 struct ranking_window_expression {
   op::ranking_function function;
   duckdb::LogicalType result_type;
-  duckdb::idx_t output_slot;
+  std::size_t output_slot;
 };
 
 // An aggregate over a frame that is not the whole partition, evaluated over input sorted on the
 // partition and order keys.
 struct framed_window_expression {
   aggregate_id function;
-  duckdb::idx_t argument_slot;
+  std::size_t argument_slot;
   duckdb::LogicalType argument_type;
   // DuckDB's exact result type, as for whole_partition_expression.
   duckdb::LogicalType result_type;
   op::window_frame frame;
-  duckdb::idx_t output_slot;
+  std::size_t output_slot;
 };
 
 /// The kinds of window expression. A stage holds one kind.
@@ -84,10 +85,10 @@ enum class window_kind : std::uint8_t { whole_partition, ranking, cumulative, fr
 // `order` (the frame `ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW`), or `framed` with
 // aggregates over other frames of `order`.
 struct window_plan {
-  duckdb::idx_t input_width;
+  std::size_t input_width;
   duckdb::vector<duckdb::LogicalType> prepared_types;
   duckdb::vector<duckdb::LogicalType> output_types;
-  std::vector<duckdb::idx_t> partition_slots;
+  std::vector<std::size_t> partition_slots;
   std::vector<std::unique_ptr<ast::node>> hidden_expressions;
   std::vector<whole_partition_expression> expressions;
   // How the evaluator computes `expressions`, set for aggregates over the whole partition.
@@ -172,7 +173,7 @@ duckdb::unique_ptr<op::sirius_physical_operator> build_window_input(
 // after compressed-schema propagation, alongside the other pipeline wrapper insertions.
 duckdb::unique_ptr<op::sirius_physical_operator> build_window_exchange(
   duckdb::unique_ptr<op::sirius_physical_operator> child,
-  std::vector<duckdb::idx_t> const& partition_slots,
+  std::vector<std::size_t> const& partition_slots,
   std::size_t estimated_cardinality,
   uint64_t hash_partition_bytes);
 
@@ -214,7 +215,7 @@ duckdb::unique_ptr<op::sirius_physical_operator> build_window_exchange(
  */
 duckdb::unique_ptr<op::sirius_physical_operator> build_window_sort_exchange(
   duckdb::unique_ptr<op::sirius_physical_operator> child,
-  std::vector<duckdb::idx_t> const& partition_slots,
+  std::vector<std::size_t> const& partition_slots,
   op::window_order const& order,
   std::size_t estimated_cardinality,
   sort_exchange_options options,

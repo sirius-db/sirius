@@ -7,7 +7,7 @@ use std::{cell::Cell, fs, io, path::Path};
 
 use quent_browser_bundle::Capabilities;
 use quent_browser_bundle_build::{BuildOptions, Error, GenerationSummary};
-use sirius_telemetry_store::{EngineEvent, SCHEMA_DIGEST, Sirius, SiriusEvent};
+use sirius_telemetry_analyzer::schema::{EngineEvent, SCHEMA_DIGEST, Sirius, SiriusEvent};
 
 use crate::{MODEL_NAME, engine_id};
 
@@ -20,15 +20,33 @@ pub const ANALYZER_REVISION: &str = match option_env!("QUENT_SOURCE_COMMIT") {
     None => concat!("unknown+", env!("CARGO_PKG_VERSION")),
 };
 
-/// Convert a completed collector directory or Quent ZIP to a browser bundle.
+/// Convert a completed collector directory or Quent ZIP to a new browser bundle.
 ///
 /// The input must contain an engine initialization, and all workers must refer to that
-/// same engine. Every context directory under the input root is included.
+/// same engine. Every context directory under the input root is included. Returns an
+/// error if the output already exists.
 pub fn generate_bundle(input: &Path, output: &Path) -> Result<GenerationSummary, Error> {
+    generate_bundle_with_overwrite(input, output, false)
+}
+
+/// Like [`generate_bundle`], but allow replacing an existing file after successful
+/// conversion when `overwrite` is true.
+pub fn generate_bundle_with_overwrite(
+    input: &Path,
+    output: &Path,
+    overwrite: bool,
+) -> Result<GenerationSummary, Error> {
     // Quent checks that all reported IDs agree. A worker can report an ID even
-    // if the engine init is missing, so stage the bundle until we check for it.
-    let staging = tempfile::tempdir()?;
-    let staged_output = staging.path().join("trace.quent-browser");
+    // if the engine init is missing. Stage on the destination filesystem so we
+    // can publish the completed bundle without copying it.
+    let parent = output
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    fs::create_dir_all(parent)?;
+    let staging = tempfile::tempdir_in(parent)?;
+    let staged_output =
+        tempfile::TempPath::try_from_path(staging.path().join("trace.quent-browser"))?;
     let saw_engine_init = Cell::new(false);
     let summary = quent_browser_bundle_build::generate_bundle::<Sirius>(
         input,
@@ -54,13 +72,12 @@ pub fn generate_bundle(input: &Path, output: &Path) -> Result<GenerationSummary,
         return Err(Error::UnexpectedEngineCount { found: 0 });
     }
 
-    if let Some(parent) = output.parent().filter(|path| !path.as_os_str().is_empty()) {
-        fs::create_dir_all(parent)?;
+    if overwrite {
+        staged_output.persist(output)
+    } else {
+        staged_output.persist_noclobber(output)
     }
-    io::copy(
-        &mut fs::File::open(&staged_output)?,
-        &mut fs::File::create(output)?,
-    )?;
+    .map_err(io::Error::from)?;
     Ok(summary)
 }
 
@@ -93,24 +110,20 @@ mod tests {
         let mut engine = context.observer::<instrumentation::Engine>().handle();
         engine.init(Some("Sirius".into())).unwrap();
         let mut group = context.observer::<instrumentation::QueryGroup>().handle();
-        group
-            .declaration("group".into(), engine.as_entity_ref())
-            .unwrap();
+        group.declaration("group", engine.as_entity_ref()).unwrap();
         let query = context
             .observer::<instrumentation::Query>()
             .handle()
-            .init("select".into(), group.as_entity_ref())
+            .init("select", group.as_entity_ref())
             .planning()
             .executing()
             .finished();
         let mut worker = context.observer::<instrumentation::Worker>().handle();
-        worker
-            .init(engine.as_entity_ref(), "42".into(), "worker".into())
-            .unwrap();
+        worker.init(engine.as_entity_ref(), "42", "worker").unwrap();
         let mut plan = context.observer::<instrumentation::Plan>().handle();
         plan.declaration(
             query.as_entity_ref(),
-            "plan".into(),
+            "plan",
             vec![],
             Some(worker.as_entity_ref()),
         )
@@ -125,8 +138,8 @@ mod tests {
             .handle()
             .init(
                 instrumentation::EntityRef::new(engine_id, ()),
-                "43".into(),
-                "remote".into(),
+                "43",
+                "remote",
             )
             .unwrap();
     }
@@ -203,7 +216,7 @@ mod tests {
         let output = temp.path().join("trace.quent-browser");
         fs::write(&output, b"existing output").unwrap();
 
-        let error = generate_bundle(temp.path(), &output).unwrap_err();
+        let error = generate_bundle_with_overwrite(temp.path(), &output, true).unwrap_err();
         assert!(matches!(error, Error::UnexpectedEngineCount { found: 0 }));
         assert_eq!(fs::read(&output).unwrap(), b"existing output");
     }

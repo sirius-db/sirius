@@ -57,7 +57,7 @@ TEST_CASE("Footer reads start bounded with no per-file or reference cache capaci
   operator_params const params;
   CHECK(params.parquet_footer_statistics_max_remote_reads == 1024);
   CHECK(params.parquet_footer_statistics_max_local_reads == 16384);
-  CHECK_FALSE(scan_manager::scan_manager_config{}.httpfs_external_file_cache);
+  CHECK(scan_manager::scan_manager_config{}.httpfs_external_file_cache);
   using sirius::transparent::detail::unbounded;
   CHECK(unbounded == std::numeric_limits<std::size_t>::max());
   auto const capacities = sirius::transparent::detail::default_cache_capacities;
@@ -100,7 +100,8 @@ TEST_CASE("Footer policy YAML distinguishes omitted keys from compatibility sett
         (rollback ? -1 : 1024));
   CHECK(cfg.get_operator_params().parquet_footer_statistics_max_local_reads ==
         (rollback ? -1 : 16384));
-  CHECK(cfg.get_scan_manager_config().httpfs_external_file_cache == rollback);
+  // The byte cache is on both by default and in the compatibility settings.
+  CHECK(cfg.get_scan_manager_config().httpfs_external_file_cache);
 }
 
 TEST_CASE("Footer admission YAML loads limits and rejects unsupported negative values",

@@ -53,42 +53,54 @@ impl Request {
     }
 }
 
-/// Service response before it is wrapped back into a PRPC frame.
-#[derive(Clone, Debug)]
-pub(crate) struct Response {
-    /// Protobuf-encoded method response body.
-    pub(crate) body: Vec<u8>,
-    /// Optional response attachment. The current CN plan path does not use it.
-    pub(crate) attachment: Vec<u8>,
-}
+/// Local-only completion. Dropping it without calling it drops the captured
+/// resources, including any unsettled result ticket.
+struct OnWritten(Box<dyn FnOnce() + Send>);
 
-impl Response {
-    /// Builds a response whose protobuf body is accompanied by an optional BRPC attachment.
-    /// Result-bearing RPCs such as `fetch_data` ship the serialized `TResultBatch` here; other
-    /// RPCs pass an empty attachment.
-    pub(crate) fn with_attachment(body: Vec<u8>, attachment: Vec<u8>) -> Self {
-        Self { body, attachment }
+impl std::fmt::Debug for OnWritten {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OnWritten")
     }
 }
+
+/// A service reply with its protobuf body encoded for the transport.
+pub(crate) type Response = Reply<Vec<u8>>;
 
 /// A typed RPC handler result: the protobuf response message plus an optional BRPC attachment.
 ///
 /// Every StarRocks BRPC reply may carry an attachment, so the generated service trait returns
 /// this wrapper. Handlers that have no attachment return the bare message via `.into()`.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub(crate) struct Reply<M> {
     /// Protobuf response message.
-    pub(crate) message: M,
+    pub(crate) body: M,
     /// Optional response attachment bytes.
     pub(crate) attachment: Vec<u8>,
+    on_written: Option<OnWritten>,
 }
 
 impl<M> Reply<M> {
     /// Builds a reply whose message is accompanied by an attachment.
-    pub(crate) fn with_attachment(message: M, attachment: Vec<u8>) -> Self {
+    pub(crate) fn with_attachment(body: M, attachment: Vec<u8>) -> Self {
         Self {
-            message,
+            body,
             attachment,
+            on_written: None,
+        }
+    }
+
+    pub(crate) fn on_written(mut self, callback: impl FnOnce() + Send + 'static) -> Self {
+        self.on_written = Some(OnWritten(Box::new(callback)));
+        self
+    }
+}
+
+impl<M: Message> Reply<M> {
+    pub(crate) fn into_response(self) -> Response {
+        Response {
+            body: self.body.encode_to_vec(),
+            attachment: self.attachment,
+            on_written: self.on_written,
         }
     }
 }
@@ -96,10 +108,7 @@ impl<M> Reply<M> {
 impl<M> From<M> for Reply<M> {
     /// Wraps a bare protobuf message as an attachment-less reply.
     fn from(message: M) -> Self {
-        Self {
-            message,
-            attachment: Vec::new(),
-        }
+        Self::with_attachment(message, Vec::new())
     }
 }
 
@@ -170,6 +179,7 @@ pub(crate) struct Frame {
     body: Vec<u8>,
     /// Optional raw attachment bytes following the protobuf body.
     attachment: Vec<u8>,
+    on_written: Option<OnWritten>,
 }
 
 impl Frame {
@@ -199,9 +209,9 @@ impl Frame {
         correlation_id: Option<i64>,
         response: std::result::Result<Response, Error>,
     ) -> Self {
-        let (error_code, error_text, body, attachment) = match response {
-            Ok(response) => (PRPC_SUCCESS, None, response.body, response.attachment),
-            Err(error) => (error.code, Some(error.text), Vec::new(), Vec::new()),
+        let (error_code, error_text, response) = match response {
+            Ok(response) => (PRPC_SUCCESS, None, response),
+            Err(error) => (error.code, Some(error.text), Response::from(Vec::new())),
         };
         Self {
             meta: RpcMeta {
@@ -218,8 +228,9 @@ impl Frame {
                 stream_settings: None,
                 user_fields: Default::default(),
             },
-            body,
-            attachment,
+            body: response.body,
+            attachment: response.attachment,
+            on_written: response.on_written,
         }
     }
 
@@ -255,7 +266,13 @@ impl Frame {
             },
             body,
             attachment,
+            on_written: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn response_payload(&self) -> (&[u8], &[u8]) {
+        (&self.body, &self.attachment)
     }
 
     /// Reads one PRPC frame from a stream, returning `None` on normal connection close.
@@ -306,8 +323,8 @@ impl Frame {
     }
 
     /// Writes this encoded PRPC frame to an async stream.
-    pub(crate) async fn write_async(&self, stream: &mut (impl AsyncWrite + Unpin)) -> Result<()> {
-        let bytes = self.encode();
+    pub(crate) async fn write_async(self, stream: &mut (impl AsyncWrite + Unpin)) -> Result<()> {
+        let bytes = self.encode()?;
         stream
             .write_all(&bytes)
             .await
@@ -316,24 +333,30 @@ impl Frame {
             .flush()
             .await
             .context("failed to flush PRPC response")?;
+        if let Some(OnWritten(callback)) = self.on_written {
+            callback();
+        }
         Ok(())
     }
 
     /// Encodes this PRPC frame as `PRPC` magic, message size, metadata size, and body.
-    pub(crate) fn encode(&self) -> Vec<u8> {
+    pub(crate) fn encode(&self) -> Result<Vec<u8>> {
         let mut meta = self.meta.clone();
-        meta.attachment_size = Some(self.attachment.len().min(i32::MAX as usize) as i32);
-        let meta_bytes = meta.encode_to_vec();
-        let message_size = meta_bytes.len() + self.body.len() + self.attachment.len();
-
-        let mut bytes = Vec::with_capacity(PRPC_HEAD_SIZE + message_size);
+        meta.attachment_size = Some(attachment_size(self.attachment.len())?);
+        let (message_size, meta_size, frame_size) =
+            frame_lengths(meta.encoded_len(), self.body.len(), self.attachment.len())?;
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(frame_size)
+            .context("cannot allocate PRPC frame")?;
         bytes.extend_from_slice(PRPC_MAGIC);
-        bytes.extend_from_slice(&(message_size as i32).to_be_bytes());
-        bytes.extend_from_slice(&(meta_bytes.len() as i32).to_be_bytes());
-        bytes.extend_from_slice(&meta_bytes);
+        bytes.extend_from_slice(&message_size.to_be_bytes());
+        bytes.extend_from_slice(&meta_size.to_be_bytes());
+        meta.encode(&mut bytes)
+            .context("cannot encode PRPC metadata")?;
         bytes.extend_from_slice(&self.body);
         bytes.extend_from_slice(&self.attachment);
-        bytes
+        Ok(bytes)
     }
 
     /// Decodes a complete PRPC payload after the fixed header has been parsed.
@@ -377,6 +400,7 @@ impl Frame {
             meta,
             body,
             attachment,
+            on_written: None,
         })
     }
 }
@@ -410,6 +434,26 @@ fn read_payload_sync(stream: &mut impl Read, len: usize) -> Result<Vec<u8>> {
             .context("failed to read PRPC body")?;
     }
     Ok(payload)
+}
+
+fn attachment_size(len: usize) -> Result<i32> {
+    i32::try_from(len).context("PRPC attachment exceeds protobuf int32")
+}
+
+fn frame_lengths(meta: usize, body: usize, attachment: usize) -> Result<(u32, u32, usize)> {
+    let message = meta
+        .checked_add(body)
+        .and_then(|n| n.checked_add(attachment))
+        .context("PRPC message size overflow")?;
+    let frame = PRPC_HEAD_SIZE
+        .checked_add(message)
+        .context("PRPC frame size overflow")?;
+    // BRPC's header fields are uint32, but the FE's RpcDataPackageDecoder
+    // adds the 12-byte header to messageSize in a signed Java int.
+    let message = u32::try_from(message).context("PRPC message exceeds uint32")?;
+    let meta = u32::try_from(meta).context("PRPC metadata exceeds uint32")?;
+    i32::try_from(frame).context("PRPC frame exceeds FE signed length")?;
+    Ok((message, meta, frame))
 }
 
 /// Decoded payload sizes from the fixed PRPC header.
@@ -460,6 +504,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn fetch_delivery_frame_size_boundaries() {
+        let max = i32::MAX as usize;
+        assert_eq!(attachment_size(max).unwrap(), i32::MAX);
+        assert!(attachment_size(max + 1).is_err());
+
+        let payload = max - PRPC_HEAD_SIZE;
+        assert_eq!(
+            frame_lengths(4, 1, payload - 5).unwrap(),
+            (payload as u32, 4, max)
+        );
+        assert!(frame_lengths(4, 1, payload - 4).is_err());
+        assert!(frame_lengths(max + 1, 0, 0).is_err());
+        assert!(frame_lengths(1, usize::MAX, 0).is_err());
+        assert!(frame_lengths(0, usize::MAX, 1).is_err());
+        assert!(frame_lengths(0, usize::MAX, 0).is_err());
+        // The read-side allocation cap is not a send-side business limit.
+        assert!(frame_lengths(4, MAX_PRPC_MESSAGE_SIZE, 0).is_ok());
+    }
+
+    #[test]
+    fn response_frame_round_trip_without_attachment() {
+        let response = Frame::response_frame(Some(42), Ok(Response::from(vec![1, 2])));
+        let bytes = response.encode().unwrap();
+        let decoded = Frame::read(&mut bytes.as_slice()).unwrap().unwrap();
+        assert_eq!(decoded.correlation_id(), Some(42));
+        assert_eq!(decoded.meta.attachment_size, Some(0));
+        assert_eq!(decoded.body, [1, 2]);
+        assert!(decoded.attachment.is_empty());
+    }
+
+    #[test]
     fn frame_round_trip_preserves_attachment_and_correlation() {
         // StarRocks uses the PRPC correlation id to match responses, while
         // FE-to-CN plan fragments travel in the attachment bytes.
@@ -471,7 +546,7 @@ mod tests {
             Some(42),
         );
 
-        let bytes = request.encode();
+        let bytes = request.encode().unwrap();
         let server = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = server.local_addr().unwrap();
         let join = thread::spawn(move || {

@@ -30,6 +30,7 @@
 #include "scan_manager/preparation_identity.hpp"
 #include "scan_manager/preparation_slot.hpp"
 #include "scan_manager/preparation_test_support.hpp"
+#include "sirius/exception.hpp"
 #include "sirius_context.hpp"
 #include "transparent/plan_source_policy.hpp"
 #include "transparent/read_view_registry.hpp"
@@ -2366,8 +2367,14 @@ TEST_CASE("Arrow failed completion retains real backing and its caller resource 
     // Reuse the scan retirement fault seam. It reports a failed join only after
     // real completion, so the test can eventually destroy retained resources safely.
     sirius::op::scan::detail::read_retirement_test_hooks hooks(std::nullopt, true);
-    CHECK_THROWS_AS(h->driver->materialize_metadata_to_table(*input, *space, caller->stream),
-                    sirius::unjoined_gpu_work);
+    try {
+      (void)h->driver->materialize_metadata_to_table(*input, *space, caller->stream);
+      FAIL("expected unconfirmed completion");
+    } catch (sirius::unjoined_gpu_work const& error) {
+      // The real barrier succeeded, so the error names the stage without a CUDA status.
+      CHECK(error.point() == sirius::gpu_completion_point::scan_read);
+      CHECK(error.error_code() == cudaSuccess);
+    }
     REQUIRE(hooks.retained.has_value());
     input.reset();
     h->driver->stop_preparation();
@@ -2557,8 +2564,7 @@ TEST_CASE("Arrow in-flight reads preserve coordinator stop intent", "[arrow_driv
   CHECK(publications == 1);
   CHECK(completion.has_error() == (read_fails || reason != sm::stop_reason::normal_eos));
   if (reason == sm::stop_reason::user_cancel)
-    CHECK_THROWS_AS(std::rethrow_exception(completion.terminal_error()),
-                    duckdb::InterruptException);
+    CHECK_THROWS_AS(std::rethrow_exception(completion.terminal_error()), sirius::query_interrupted);
   if (reason == sm::stop_reason::failure_induced)
     CHECK_THROWS_WITH(std::rethrow_exception(completion.terminal_error()), "original failure");
   CHECK(failures == (push && read_fails ? 1 : 0));
@@ -2740,7 +2746,9 @@ TEST_CASE("Arrow legacy pull interrupts after an observed stop follow coordinato
   REQUIRE(entered);
   CHECK(publications == 1);
   CHECK(completion.has_error() == (which != mode::normal_eos));
-  if (which == mode::user_cancel || which == mode::no_token_interrupt)
+  if (which == mode::user_cancel)
+    CHECK_THROWS_AS(std::rethrow_exception(completion.terminal_error()), sirius::query_interrupted);
+  if (which == mode::no_token_interrupt)
     CHECK_THROWS_AS(std::rethrow_exception(completion.terminal_error()),
                     duckdb::InterruptException);
   if (which == mode::failure_induced)

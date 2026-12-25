@@ -16,6 +16,7 @@ import argparse
 import csv
 import datetime as datetime_module
 import glob
+import hashlib
 import json
 import math
 import os
@@ -33,6 +34,7 @@ import duckdb
 from comparison_report import write_comparison
 from parquet_output import copy_statements, export_metadata, compare_exports
 from queries import (
+    QUERY_SET,
     queries_for_scale_factor,
     scale_factor_metadata_value,
 )
@@ -279,9 +281,13 @@ def setup_benchmark_dir(
 
     query_sql_dir = os.path.join(benchmark_dir, "queries")
     os.makedirs(query_sql_dir, exist_ok=True)
-    for qnum in queries:
-        with open(os.path.join(query_sql_dir, f"{query_name(qnum)}.sql"), "w") as f:
-            f.write(query_texts[query_name(qnum)].rstrip().rstrip(";") + ";\n")
+    effective_sql = {
+        query_name(qnum): query_texts[query_name(qnum)].rstrip().rstrip(";") + ";\n"
+        for qnum in queries
+    }
+    for name, sql in effective_sql.items():
+        with open(os.path.join(query_sql_dir, f"{name}.sql"), "w") as f:
+            f.write(sql)
 
     runtime_csv = os.path.join(csv_dir, "runtimes.csv")
 
@@ -300,6 +306,11 @@ def setup_benchmark_dir(
         "scale_factor": scale_factor,
         "data_source": data_source,
         "queries": [query_name(q) for q in queries],
+        # Times of runs with another query set or other texts are not comparable.
+        "query_set": QUERY_SET if benchmark == "tpch" else benchmark,
+        "queries_sha256": hashlib.sha256(
+            json.dumps(effective_sql, sort_keys=True).encode()
+        ).hexdigest(),
         "pin": pin,
         "compression_plan_dir": PIN_COMPRESSION_PLAN_DIR,
         "precmd": precmd,

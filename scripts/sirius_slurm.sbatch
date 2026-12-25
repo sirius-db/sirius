@@ -5,11 +5,12 @@
 # Each task is one worker on one GPU: --ntasks-per-node is the number of GPUs used on each node.
 # The gateway is named after the job, so jobs never share one. It serves until the job ends.
 # Needs $HOME shared by the nodes (the gateway writes ~/.sirius/gateways/<job id>/gateway.conf).
+# PIXI_HOME, when set, is the folder whose bin/pixi to use instead of ~/.pixi/bin/pixi.
 #SBATCH --job-name=sirius
 #SBATCH --ntasks-per-node=4
 #SBATCH --gpus-per-task=1
 set -euo pipefail
-export PATH="$HOME/.pixi/bin:$PATH"
+export PATH="${PIXI_HOME:-$HOME/.pixi}/bin:$PATH"
 cd "$SLURM_SUBMIT_DIR"
 [ -f scripts/sirius_node.sh ] || {
   echo "submit from the Sirius checkout: sbatch scripts/sirius_slurm.sbatch" >&2

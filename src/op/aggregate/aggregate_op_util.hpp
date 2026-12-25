@@ -29,8 +29,7 @@
 #include <cudf/table/table_view.hpp>
 #include <cudf/types.hpp>
 
-#include <rmm/resource_ref.hpp>
-
+#include <cuda/memory_resource>
 #include <cuda/stream>
 
 #include <algorithm>
@@ -72,6 +71,11 @@ std::optional<cudf::aggregation::Kind> to_cudf_aggregation_kind(sirius::aggregat
 /// DECIMAL128 with scale 0 and takes the decimal SUM path.
 bool is_wide_integer_sum(sirius::aggregate_id id, sirius::logical_type const& input_type);
 
+/// Whether a SUM or AVG reads DECIMAL128 values (HUGEINT or DECIMAL with precision above 18).
+/// Only those inputs need a 128-bit overflow check at merge. Narrower inputs can also produce
+/// DECIMAL128 partials after widening.
+bool sums_decimal128_input(sirius::ast::aggregate const& aggregate);
+
 /// The type a SUM over a column of type @p type is computed in when it must not overflow the
 /// input width: the next wider decimal type for DECIMAL32 and DECIMAL64, nullopt otherwise.
 std::optional<cudf::data_type> widened_decimal_sum_type(cudf::data_type type);
@@ -94,7 +98,7 @@ std::optional<cudf::data_type> widened_sum_type(cudf::data_type type);
 std::unordered_set<int> sums_needing_widening(cudf::table_view const& table,
                                               std::vector<int> const& candidates,
                                               ::cuda::stream_ref stream,
-                                              rmm::device_async_resource_ref mr);
+                                              ::cuda::mr::device_resource_ref mr);
 
 /// |v| as an unsigned 64-bit magnitude; the most negative value's 2^63 fits.
 constexpr std::uint64_t decimal_magnitude(std::int64_t v)
@@ -123,15 +127,17 @@ struct sum_candidate {
 std::unordered_set<int> sums_to_widen(cudf::table_view const& table,
                                       std::vector<sum_candidate> const& candidates,
                                       ::cuda::stream_ref stream,
-                                      rmm::device_async_resource_ref mr);
+                                      ::cuda::mr::device_resource_ref mr);
 
-/// Throws not_implemented_exception, falling back to DuckDB, unless summing all of @p partials
-/// provably stays below 2^127: the bound is the sum of rows x max |v| over the DECIMAL128 columns
-/// (others are skipped). cuDF's SUM wraps where DuckDB raises an overflow error. Synchronizes
-/// @p stream once per checked column.
+/// Throws not_implemented_exception, falling back to DuckDB, unless every group's sum stays
+/// below 2^127 in magnitude. At most @p max_rows_per_key rows per batch can contribute to one
+/// group. Zero means the producer gives no guarantee, so every row counts.
+/// The fast bound uses one synchronization for the maxima of all DECIMAL128 partials.
+/// If inconclusive, check the exact sum of their magnitudes before falling back.
 void require_decimal128_partial_sums_in_range(std::vector<cudf::column_view> const& partials,
                                               ::cuda::stream_ref stream,
-                                              rmm::device_async_resource_ref mr);
+                                              ::cuda::mr::device_resource_ref mr,
+                                              std::size_t max_rows_per_key = 0);
 
 /// Whether summing @p column (INT64 partial sums of a wide integer SUM, nulls skipped) can
 /// overflow INT64 in any group: true unless sum(|value|) over the whole column provably stays
@@ -140,7 +146,7 @@ void require_decimal128_partial_sums_in_range(std::vector<cudf::column_view> con
 /// double, whose relative error is far inside the factor-two margin. Synchronizes @p stream.
 bool partial_sums_may_overflow(cudf::column_view const& column,
                                ::cuda::stream_ref stream,
-                               rmm::device_async_resource_ref mr);
+                               ::cuda::mr::device_resource_ref mr);
 
 /// The final value of an aggregate whose result is HUGEINT: @p column in HUGEINT's carrier,
 /// DECIMAL128 with scale 0. An INT64 column (a SUM that was accumulated in 64 bits) is widened; a
@@ -148,7 +154,7 @@ bool partial_sums_may_overflow(cudf::column_view const& column,
 /// other type.
 std::unique_ptr<cudf::column> to_hugeint_carrier(std::unique_ptr<cudf::column> column,
                                                  ::cuda::stream_ref stream,
-                                                 rmm::device_async_resource_ref mr);
+                                                 ::cuda::mr::device_resource_ref mr);
 
 /// The narrower type a SUM over a column of type @p type can be computed in when the batch's values
 /// are small enough: DECIMAL64 at the same scale for DECIMAL128, nullopt otherwise.
@@ -170,7 +176,7 @@ std::optional<cudf::data_type> narrowed_decimal_sum_type(cudf::data_type type);
 std::unordered_set<int> decimal_sums_to_narrow(cudf::table_view const& table,
                                                std::vector<sum_candidate> const& candidates,
                                                ::cuda::stream_ref stream,
-                                               rmm::device_async_resource_ref mr);
+                                               ::cuda::mr::device_resource_ref mr);
 
 /** @brief An aggregate answered by one cuDF request whose partial is also its output. */
 struct plain_slot {
@@ -181,19 +187,16 @@ struct plain_slot {
   /// True if the aggregate's DuckDB result is HUGEINT. Its partials may be INT64; the merge
   /// finalizes them to DECIMAL128 with scale 0 (to_hugeint_carrier).
   bool returns_hugeint = false;
-  /// True if this SUM reads a HUGEINT input: its DECIMAL128 partials can
-  /// approach 2^127, so the merge checks their total cannot pass it
-  /// (require_decimal128_partial_sums_in_range).
-  bool sums_hugeint_input = false;
+  /// Check the partial sums for 128-bit overflow at merge (sums_decimal128_input).
+  bool sums_decimal128_input = false;
 };
 
 /** @brief AVG: SUM at `sum_idx` and COUNT_VALID at `sum_idx + 1`, divided at the merge. */
 struct avg_slot {
   std::size_t sum_idx{};                              ///< Index of the SUM in cudf_aggregates
   cudf::data_type output_type{cudf::type_id::EMPTY};  ///< Quotient type: FLOAT64 or DECIMAL
-  bool is_wide_integer_sum = false;  ///< True if the SUM is a wide integer SUM, as in plain_slot
-  /// True if the SUM reads a HUGEINT input; its partials need a 128-bit overflow check at merge.
-  bool sums_hugeint_input = false;
+  bool is_wide_integer_sum   = false;  ///< True if the SUM is a wide integer SUM, as in plain_slot
+  bool sums_decimal128_input = false;  ///< As in plain_slot, for the SUM in AVG.
 };
 
 /** @brief COUNT(DISTINCT): COLLECT_SET locally and MERGE_SETS at the merge, then counted. */

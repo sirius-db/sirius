@@ -28,6 +28,7 @@
 #include <rmm/device_buffer.hpp>
 #include <rmm/error.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda_runtime_api.h>
 
 #include <catch.hpp>
@@ -51,7 +52,7 @@ using sirius::op::scan::detail::read_retirement_test_hooks;
 namespace {
 
 ::cuda::stream_ref test_stream() { return cudf::get_default_stream(); }
-rmm::device_async_resource_ref test_mr() { return cudf::get_current_device_resource_ref(); }
+::cuda::mr::device_resource_ref test_mr() { return cudf::get_current_device_resource_ref(); }
 
 // Build an INT32 column whose single value tags the column for identification.
 std::unique_ptr<cudf::column> tagged_column(std::int32_t tag)
@@ -351,7 +352,7 @@ owning_table_view reclaimable_table(std::shared_ptr<reclaim_probe> const& probe,
 }
 
 struct copy_resource_state {
-  rmm::device_async_resource_ref upstream{test_mr()};
+  ::cuda::mr::device_resource_ref upstream{test_mr()};
   std::size_t allocation_calls{};
   std::size_t live_allocations{};
   std::size_t fail_at{};
@@ -407,7 +408,7 @@ struct copy_resource {
 };
 
 static_assert(std::copyable<copy_resource>);
-static_assert(std::constructible_from<rmm::device_async_resource_ref, copy_resource&>);
+static_assert(std::constructible_from<::cuda::mr::device_resource_ref, copy_resource&>);
 
 }  // namespace
 

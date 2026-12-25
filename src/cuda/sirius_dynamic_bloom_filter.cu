@@ -26,12 +26,12 @@
 #include <rmm/cuda_stream.hpp>
 #include <rmm/device_buffer.hpp>
 #include <rmm/error.hpp>
-#include <rmm/resource_ref.hpp>
 
 #include <cuco/bloom_filter.cuh>
 #include <cuco/bloom_filter_policy.cuh>
 #include <cuco/bloom_filter_ref.cuh>
 #include <cuda/dynamic_filter_fused_probe.cuh>
+#include <cuda/memory_resource>
 #include <cuda/sirius_rmm_cuco_allocator.cuh>
 #include <cuda/std/cstddef>
 #include <cuda/stream>
@@ -87,7 +87,7 @@ using bloom_storage = std::variant<bloom_owner<sirius_bloom<std::int32_t>>,
 
 template <class Filter>
 bloom_owner<Filter> make_bloom(std::size_t num_blocks,
-                               rmm::device_async_resource_ref mr,
+                               ::cuda::mr::device_resource_ref mr,
                                ::cuda::stream_ref stream)
 {
   return bloom_owner<Filter>(
@@ -121,7 +121,7 @@ template <class Filter>
 bloom_owner<Filter> build_bloom(membership_key_domain const& domain,
                                 cudf::column_view const& keys,
                                 std::size_t num_blocks,
-                                rmm::device_async_resource_ref mr,
+                                ::cuda::mr::device_resource_ref mr,
                                 ::cuda::stream_ref stream)
 {
   using key_type = typename Filter::key_type;
@@ -171,7 +171,7 @@ std::unique_ptr<bloom_replica> build_bloom_replica(int device_id,
                                                    membership_key_domain const& domain,
                                                    cudf::column_view const& keys,
                                                    std::size_t num_blocks,
-                                                   rmm::device_async_resource_ref mr,
+                                                   ::cuda::mr::device_resource_ref mr,
                                                    ::cuda::stream_ref stream)
 {
   return std::make_unique<bloom_replica>(
@@ -400,7 +400,7 @@ std::size_t sirius_dynamic_bloom_filter::estimated_bytes(std::size_t num_keys) n
 
 sirius_dynamic_bloom_filter::sirius_dynamic_bloom_filter(cudf::column_view const& keys,
                                                          ::cuda::stream_ref stream,
-                                                         rmm::device_async_resource_ref mr)
+                                                         ::cuda::mr::device_resource_ref mr)
   : sirius_dynamic_bloom_filter(keys, 0, stream, mr)
 {
 }
@@ -408,7 +408,7 @@ sirius_dynamic_bloom_filter::sirius_dynamic_bloom_filter(cudf::column_view const
 sirius_dynamic_bloom_filter::sirius_dynamic_bloom_filter(cudf::column_view const& keys,
                                                          std::size_t capacity_keys,
                                                          ::cuda::stream_ref stream,
-                                                         rmm::device_async_resource_ref mr)
+                                                         ::cuda::mr::device_resource_ref mr)
 {
   // Classifies, checks the DECIMAL128 fit, compacts null build keys out, and names the source
   // device; `build.compacted` stays alive until add_async is queued on `stream`.
@@ -627,7 +627,7 @@ std::unique_ptr<cudf::column> sirius_dynamic_bloom_filter::compute_mask(
   std::uint32_t const* prior_mask_words,
   int device_id,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr) const
+  ::cuda::mr::device_resource_ref mr) const
 {
   return compute_mask_impl(probe, prior_mask_words, nullptr, device_id, stream, mr);
 }
@@ -637,7 +637,7 @@ std::unique_ptr<cudf::column> sirius_dynamic_bloom_filter::compute_mask_if(
   cudf::column_view const& prior_keep,
   int device_id,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr) const
+  ::cuda::mr::device_resource_ref mr) const
 {
   return compute_mask_impl(
     probe, nullptr, detail::checked_prior_keep(probe, prior_keep), device_id, stream, mr);
@@ -649,7 +649,7 @@ std::unique_ptr<cudf::column> sirius_dynamic_bloom_filter::compute_mask_impl(
   bool const* prior_keep,
   int device_id,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr) const
+  ::cuda::mr::device_resource_ref mr) const
 {
   return detail::compute_membership_mask(_impl.get(),
                                          _domain,
@@ -1102,7 +1102,7 @@ bool accumulated_bloom_builder::enqueue_add(cudf::table_view const& input,
 std::optional<accumulated_bloom_builder::publication> accumulated_bloom_builder::finish(
   rmm::cuda_device_id root_device,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref scratch_mr)
+  ::cuda::mr::device_resource_ref scratch_mr)
 {
   return finish_impl(root_device, stream, scratch_mr, false, nullptr);
 }
@@ -1110,7 +1110,7 @@ std::optional<accumulated_bloom_builder::publication> accumulated_bloom_builder:
 std::optional<accumulated_bloom_builder::publication> accumulated_bloom_builder::finish_impl(
   rmm::cuda_device_id root_device,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref scratch_mr,
+  ::cuda::mr::device_resource_ref scratch_mr,
   bool force_host,
   workspace_observation* observation)
 {

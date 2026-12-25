@@ -19,11 +19,13 @@
 #include "catch.hpp"
 #include "sirius_context.hpp"
 #include "utils/compressed_materialization_recorder.hpp"
+#include "utils/scoped_sirius_setting.hpp"
 
 #include <duckdb.hpp>
 
 #include <cstdint>
 #include <ostream>
+#include <string>
 #include <string_view>
 
 namespace sirius::test {
@@ -78,6 +80,21 @@ inline void require_transparent_execution_delta(
   REQUIRE(after.runtime_fallbacks == before.runtime_fallbacks + expected_runtime_fallback_delta);
   REQUIRE(after.late_failure_no_replay == before.late_failure_no_replay);
   REQUIRE(after.lease_held_at_replay == before.lease_held_at_replay);
+}
+
+/// Run a reference query on DuckDB and verify that Sirius never intercepted it.
+inline duckdb::unique_ptr<duckdb::QueryResult> run_cpu_query(duckdb::Connection& con,
+                                                             const std::string& query)
+{
+  INFO(query);
+  scoped_sirius_setting const cpu{con, "gpu_execution", false};
+  auto const before = get_transparent_execution_stats(con);
+  auto result       = con.Query(query);
+  REQUIRE(result);
+  if (result->HasError()) { UNSCOPED_INFO("DuckDB CPU query error: " << result->GetError()); }
+  REQUIRE_FALSE(result->HasError());
+  require_transparent_execution_delta(before, get_transparent_execution_stats(con), 0, 0, 0);
+  return result;
 }
 
 /**

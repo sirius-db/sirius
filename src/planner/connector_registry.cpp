@@ -20,9 +20,11 @@
 #include "log/logging.hpp"
 #include "op/scan/duckdb_native_metadata.hpp"
 #include "op/scan/dynamic_filter_merge.hpp"
+#include "op/scan/generator/generate_function.hpp"
 #include "op/sirius_physical_table_scan.hpp"
 #include "planner/connector_reference_cache.hpp"
 #include "planner/duckdb_host.hpp"
+#include "planner/lake_scan_source.hpp"
 #include "sirius_registration.hpp"
 
 #include <dlfcn.h>
@@ -56,6 +58,7 @@
 #include <memory>
 #include <mutex>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 #include <tuple>
 #include <typeinfo>
@@ -404,12 +407,49 @@ connector make_sirius_stream_source_connector()
           .certify                    = nullptr};
 }
 
-std::array<connector, 6> const entries{make_seq_scan_connector(),
+// No bytes are read and the table function's CPU body only throws, so the generator shares the
+// stream source's byte class and replay veto.
+connector make_sirius_generate_connector()
+{
+  return {.function_name              = op::scan::generator::kGenerateFunctionName,
+          .kind                       = kind::generator,
+          .registry_profile           = "sirius.generate.v1",
+          .bind_data_matches          = matches_bind<op::scan::generator::GenerateFunctionData>,
+          .lower                      = nullptr,
+          .filter_mode                = mode::MEMBERSHIP_MASKS_ONLY,
+          .byte_source                = bytes::stream,
+          .permits_cpu_replay         = false,
+          .selector_outside_bind_data = false,
+          .decline_reason             = nullptr,
+          .provider                   = std::nullopt,
+          .certify                    = nullptr};
+}
+
+connector make_sirius_lake_scan_connector()
+{
+  return {.function_name              = std::string(k_lake_scan_function),
+          .kind                       = kind::lake_scan,
+          .registry_profile           = "sirius.lake_scan.v1",
+          .bind_data_matches          = matches_bind<lake_scan_bind_data>,
+          .lower                      = lower_lake_scan,
+          .filter_mode                = mode::MEMBERSHIP_MASKS_ONLY,
+          .byte_source                = bytes::declared_scan,
+          .permits_cpu_replay         = false,
+          .selector_outside_bind_data = false,
+          .decline_reason             = nullptr,
+          .provider                   = std::nullopt,
+          .certify                    = certify_lake_scan,
+          .capture                    = capture_lake_scan};
+}
+
+std::array<connector, 8> const entries{make_seq_scan_connector(),
                                        make_parquet_scan_connector(),
                                        make_read_parquet_connector(),
                                        make_sirius_read_parquet_connector(),
                                        make_iceberg_scan_connector(),
-                                       make_sirius_stream_source_connector()};
+                                       make_sirius_stream_source_connector(),
+                                       make_sirius_generate_connector(),
+                                       make_sirius_lake_scan_connector()};
 
 duckdb::vector<duckdb::TableFunction> copy_functions(duckdb::TableFunctionSet const& functions)
 {
@@ -532,6 +572,9 @@ duckdb::vector<duckdb::TableFunction> reference_functions(std::string const& nam
   }
   if (name == "sirius_read_parquet") return {duckdb::GetSiriusReadParquetFunction()};
   if (name == "sirius_stream_source") return {exec::get_stream_source_function()};
+  if (name == op::scan::generator::kGenerateFunctionName)
+    return {op::scan::generator::get_generate_function()};
+  if (name == k_lake_scan_function) return {make_lake_scan_function()};
   // Iceberg is initialized at extension load, never during a planning lookup.
   return {};
 }
@@ -803,6 +846,46 @@ bool verified_parquet_interface(duckdb::FunctionData const* data, duckdb::Client
     if (verified_callbacks(reference).matches_info(&candidate, 0)) return true;
   }
   return false;
+}
+
+bool has_default_parquet_reader_options(duckdb::FunctionData const& bind_data)
+{
+  auto const& options = duckdb::ParquetScanFunction::GetFileOptions(bind_data);
+  duckdb::ParquetOptions const defaults;
+  return options.binary_as_string == defaults.binary_as_string &&
+         options.variant_legacy_encoding == defaults.variant_legacy_encoding &&
+         !options.encryption_config &&
+         options.explicit_cardinality == defaults.explicit_cardinality &&
+         options.can_have_nan == defaults.can_have_nan &&
+         options.prefetch_strategy == defaults.prefetch_strategy &&
+         options.utf8_validation_option == defaults.utf8_validation_option &&
+         options.int96_as == defaults.int96_as;
+}
+
+duckdb::unique_ptr<duckdb::QueryResult> query_host_parquet(duckdb::DatabaseInstance& db,
+                                                           std::string const& sql,
+                                                           duckdb::Value const& files)
+{
+#ifdef SIRIUS_TEST_CONNECTOR_OVERRIDES
+  ++testing::host_parquet_queries;
+#endif
+  // Built once, from the first host that asks: every host in a process shares one Parquet
+  // reader. Never destroyed, so no exit-time destructor order applies to it.
+  static duckdb::DuckDB* const reader = [&]() -> duckdb::DuckDB* {
+    auto init = host_parquet_descriptor(db);
+    if (!init) return nullptr;
+    duckdb::DBConfig config;
+    config.options.load_extensions = false;
+    config.options.maximum_threads = 1;
+    auto* instance                 = new duckdb::DuckDB(nullptr, &config);
+    instance->LoadStaticExtension(init);
+    return instance;
+  }();
+  if (reader == nullptr) return nullptr;
+  duckdb::Connection connection(*reader);
+  auto result = connection.Query(sql, files);
+  if (result->HasError()) return nullptr;
+  return result;
 }
 
 template <class Function>

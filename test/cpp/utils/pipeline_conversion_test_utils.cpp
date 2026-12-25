@@ -286,7 +286,7 @@ void with_initialized_engine(duckdb::Connection& con,
       std::move(extracted.prepared), std::move(sirius_plan));
     auto collector =
       duckdb::make_uniq_base<op::sirius_physical_result_collector,
-                             op::sirius_physical_materialized_collector>(*prepared, context);
+                             op::sirius_physical_materialized_collector>(prepared, context);
 
     sirius_engine engine(context, *query_id);
     engine.initialize(std::move(collector));
@@ -400,10 +400,10 @@ std::string convert_query_to_raw_schedule(duckdb::Connection& con, const std::st
 std::filesystem::path tpch_queries_dir()
 {
 #ifdef SIRIUS_PROJECT_ROOT
-  return std::filesystem::path(SIRIUS_PROJECT_ROOT) / "test/performance/tpch_queries/orig";
+  return std::filesystem::path(SIRIUS_PROJECT_ROOT) / "test/performance/tpch_queries";
 #else
   return std::filesystem::path(__FILE__).parent_path().parent_path().parent_path().parent_path() /
-         "test/performance/tpch_queries/orig";
+         "test/performance/tpch_queries";
 #endif
 }
 

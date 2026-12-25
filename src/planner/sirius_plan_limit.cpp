@@ -14,34 +14,13 @@
  * limitations under the License.
  */
 
+#include "duckdb/common/exception.hpp"
 #include "duckdb/planner/operator/logical_limit.hpp"
 #include "helper/type_conversions.hpp"
 #include "op/sirius_physical_limit.hpp"
 #include "planner/sirius_physical_plan_generator.hpp"
 
 namespace sirius::planner {
-
-// bool use_batch_limit(duckdb::BoundLimitNode &limit_val, duckdb::BoundLimitNode &offset_val) {
-// #ifdef DUCKDB_ALTERNATIVE_VERIFY
-// 	return true;
-// #else
-// 	// we only use batch limit when we are computing a small amount of values
-// 	// as the batch limit materializes this many rows PER thread
-// 	static constexpr const std::size_t BATCH_LIMIT_THRESHOLD = 10000;
-
-// 	if (limit_val.Type() != duckdb::LimitNodeType::CONSTANT_VALUE) {
-// 		return false;
-// 	}
-// 	if (offset_val.Type() == duckdb::LimitNodeType::EXPRESSION_VALUE) {
-// 		return false;
-// 	}
-// 	std::size_t total_offset = limit_val.GetConstantValue();
-// 	if (offset_val.Type() == duckdb::LimitNodeType::CONSTANT_VALUE) {
-// 		total_offset += offset_val.GetConstantValue();
-// 	}
-// 	return total_offset <= BATCH_LIMIT_THRESHOLD;
-// #endif
-// }
 
 duckdb::unique_ptr<sirius::op::sirius_physical_operator>
 sirius_physical_plan_generator::create_plan(duckdb::LogicalLimit& op)
@@ -50,27 +29,28 @@ sirius_physical_plan_generator::create_plan(duckdb::LogicalLimit& op)
 
   auto plan = create_plan(*op.children[0]);
 
-  duckdb::unique_ptr<sirius::op::sirius_physical_operator> limit;
-  switch (op.limit_val.Type()) {
-    case duckdb::LimitNodeType::EXPRESSION_PERCENTAGE:
-    case duckdb::LimitNodeType::CONSTANT_PERCENTAGE:
-      throw duckdb::NotImplementedException("Percentage limit not supported in GPU");
-      // limit = duckdb::make_uniq<PhysicalLimitPercent>(op.types, std::move(op.limit_val),
-      // std::move(op.offset_val),
-      //                                         op.estimated_cardinality);
-      break;
-    default:
-      // Start with the general implementation. GPU expansion selects the inline unordered
-      // variant only after the child's global ordering is known.
-      limit = duckdb::make_uniq<sirius::op::sirius_physical_streaming_limit>(
-        sirius::from_duckdb_vec(op.types),
-        std::move(op.limit_val),
-        std::move(op.offset_val),
-        op.estimated_cardinality,
-        true);
-      break;
+  using duckdb::LimitNodeType;
+  if (op.limit_val.Type() == LimitNodeType::CONSTANT_PERCENTAGE ||
+      op.limit_val.Type() == LimitNodeType::EXPRESSION_PERCENTAGE) {
+    throw duckdb::NotImplementedException("Percentage limit not supported in GPU");
+  }
+  if (op.limit_val.Type() == LimitNodeType::UNSET) {
+    throw duckdb::NotImplementedException("OFFSET without LIMIT is not supported on the GPU");
+  }
+  if (op.limit_val.Type() != LimitNodeType::CONSTANT_VALUE ||
+      (op.offset_val.Type() != LimitNodeType::CONSTANT_VALUE &&
+       op.offset_val.Type() != LimitNodeType::UNSET)) {
+    throw duckdb::NotImplementedException("Streaming limit requires constant limit/offset");
   }
 
+  sirius::op::limit_spec spec{.limit = op.limit_val.GetConstantValue()};
+  if (op.offset_val.Type() == LimitNodeType::CONSTANT_VALUE) {
+    spec.offset = op.offset_val.GetConstantValue();
+  }
+
+  // GPU expansion selects the inline variant once the child's output order is known.
+  auto limit = duckdb::make_uniq<sirius::op::sirius_physical_streaming_limit>(
+    sirius::from_duckdb_vec(op.types), spec, op.estimated_cardinality, true);
   limit->children.push_back(std::move(plan));
   return limit;
 }

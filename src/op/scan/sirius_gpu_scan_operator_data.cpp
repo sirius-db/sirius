@@ -21,6 +21,8 @@
 #include <cudf/table/table.hpp>
 #include <cudf/utilities/error.hpp>
 
+#include <cuda/memory_resource>
+
 #include <compression/decompression_pushdown_policy.hpp>
 #include <cucascade/cudf/gpu_data_representation.hpp>
 #include <data/sirius_converter_registry.hpp>
@@ -93,7 +95,7 @@ membership_snapshot snapshot_membership_probes(decode_selection const& selection
       {[f = filter, applicable](cudf::column_view const& keys,
                                 std::uint32_t const* prior_mask_words,
                                 ::cuda::stream_ref stream,
-                                rmm::device_async_resource_ref mr) {
+                                ::cuda::mr::device_resource_ref mr) {
          return applicable->compute_mask(keys, prior_mask_words, use_current_device, stream, mr);
        },
        0,
@@ -309,7 +311,8 @@ void scan_operator_input::prepare_for_processing(
       // clone path: keep shared pin storage on its original GPU, and bind only
       // this input to the copy on the executor's device. The helper rechecks
       // residency under its lock and waits for the source writer before copying.
-      auto prepared = pipeline::lock_and_prepare_batch(batch, requested_memory_space, stream);
+      auto prepared =
+        pipeline::lock_and_prepare_batch(batch, requested_memory_space, stream, preparation_stop());
       if (!prepared) throw std::runtime_error("Cannot prepare cached scan on its assigned GPU");
       std::visit(
         [&](auto& locked) {
@@ -324,7 +327,8 @@ void scan_operator_input::prepare_for_processing(
     }
     if (needs_upload && requested_memory_space) {
       auto& registry = ::sirius::converter_registry::get();
-      auto mut       = batch->to_mutable();
+      // Only this exclusive wait observes the query's stop; the shared lock above still blocks.
+      auto mut = pipeline::acquire_mutable_batch(batch, preparation_stop());
       // Prefetch can finish between the read-only check and this exclusive lock.
       bool const converted_here =
         mut.get_current_tier() != ::cucascade::memory::Tier::GPU ||
@@ -573,7 +577,7 @@ std::unique_ptr<cudf::table> scan_operator_input::transactionally_steal_converte
   // Keep the exclusive lock and the complete source table through every potentially allocating
   // builder operation. In particular, rmm::out_of_memory unwinds only the replacement columns and
   // this lock; the wrapper still owns every source column for the scheduler's retry.
-  auto mut      = batch->to_mutable();
+  auto mut      = pipeline::acquire_mutable_batch(batch, execution.stop);
   auto* gpu_rep = dynamic_cast<::cucascade::gpu_table_representation*>(mut.get_data());
   if (gpu_rep == nullptr) { return nullptr; }
 

@@ -42,12 +42,15 @@ struct placement {
 
 /**
  * @brief Hands to Meld each aggregate, grouped or not, whose input is filters and projections over
- * a table scan, where Meld takes the plan.
+ * a table scan, and the filters and projections over a table scan or the merge of an aggregate's
+ * partials that feed a partition, a concat, a sort or the result, where Meld takes the plan.
  *
  * A Meld aggregate whose Meld unit computes the per-batch partial takes the aggregate's place, and
- * the scan becomes its child in place of the operators the unit computes. What Meld refuses stays
- * as it was. Runs before the plan's parents are set. Answers what became of every operator of a
- * kind Meld is to take.
+ * a Meld filter or projection answering the rows takes the place of the top filter or projection.
+ * What the unit reads becomes its child in place of the operators the unit computes. The root
+ * projection the result collector holds stays, passing on the columns of the Meld projection below
+ * it. What Meld refuses stays as it was. Runs before the plan's parents are set. Answers what
+ * became of every operator of a kind Meld is to take.
  */
 std::vector<placement> place_meld_units(op::sirius_physical_operator& plan);
 

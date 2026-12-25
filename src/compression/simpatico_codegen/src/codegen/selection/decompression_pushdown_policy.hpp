@@ -24,7 +24,7 @@ struct fused_scan_policy {
   double index_walk_max_selectivity = 0.15;
   /// Maximum join probes carried into wave 1, ordered strongest first.
   /// Dropping the tail only under-filters: the join remains authoritative.
-  std::size_t max_membership_sources = 1;
+  std::size_t max_membership_sources = 3;
 };
 
 }  // namespace sirius::codegen

@@ -70,12 +70,11 @@ namespace {
 // ── RMM pool guard ────────────────────────────────────────────────────────────
 
 struct pool_mr_guard {
-  rmm::mr::cuda_async_memory_resource mr{};
-  std::optional<::cuda::mr::any_resource<::cuda::mr::device_accessible>> previous;
+  std::optional<::cuda::mr::any_device_resource> previous;
 
   void install()
   {
-    previous.emplace(cudf::set_current_device_resource(rmm::device_async_resource_ref{mr}));
+    previous.emplace(cudf::set_current_device_resource(rmm::mr::cuda_async_memory_resource{}));
   }
   ~pool_mr_guard()
   {

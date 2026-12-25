@@ -42,7 +42,7 @@ typedef struct sirius_expression sirius_expression;
 typedef struct sirius_plan sirius_plan;
 /** Fixed-width physical operator kind. Zero is reserved for null-handle inspection. */
 typedef uint32_t sirius_plan_node_kind;
-enum { SIRIUS_NODE_PARQUET_SCAN = 1, SIRIUS_NODE_FILTER = 2 };
+enum { SIRIUS_NODE_PARQUET_SCAN = 1, SIRIUS_NODE_FILTER = 2, SIRIUS_NODE_OUTPUT = 12 };
 /** Fixed-width comparison selector. Comparisons do not implicitly coerce types. */
 typedef uint32_t sirius_comparison;
 enum {
@@ -147,6 +147,17 @@ SIRIUS_EXPORT sirius_status sirius_plan_filter(const sirius_plan_node* input,
                                                const sirius_expression* predicate,
                                                sirius_plan_node** out_node,
                                                sirius_error** out_error) SIRIUS_C_NOEXCEPT;
+/** Create a named local output terminal, preserving the input schema. The name is copied
+ * and must be nonempty UTF-8 without embedded NUL bytes.
+ * Prepare requires this node at the root. input must be a nonterminal node.
+ * The terminal retains its input. For counts-only execution, select SIRIUS_OUTPUT_DISCARD
+ * with sirius_prepare_options_create_with_output_delivery() before preparing the plan.
+ */
+SIRIUS_EXPORT sirius_status sirius_plan_output(const sirius_plan_node* input,
+                                               const char* name,
+                                               size_t name_size,
+                                               sirius_plan_node** out_node,
+                                               sirius_error** out_error) SIRIUS_C_NOEXCEPT;
 /** Return the expression result type; zero for NULL.
  * @code{.c}
  * sirius_data_type type = sirius_expression_type(predicate);
@@ -168,8 +179,8 @@ SIRIUS_EXPORT uint32_t sirius_expression_nullable(const sirius_expression* expre
  */
 SIRIUS_EXPORT sirius_plan_node_kind sirius_plan_node_get_kind(const sirius_plan_node* node)
   SIRIUS_C_NOEXCEPT;
-/** Borrow the input of a filter; NULL for a scan or NULL node. The returned node is
- * owned by node. Retain it before releasing node if it is needed independently.
+/** Borrow the input of a filter or output terminal; NULL for a scan or NULL node. The
+ * returned node is owned by node. Retain it before releasing node if it is needed independently.
  * @code{.c}
  * sirius_plan_node *input = sirius_plan_node_input(filtered);
  * @endcode
@@ -202,10 +213,18 @@ SIRIUS_EXPORT sirius_status sirius_plan_from_root(const sirius_plan_node* root,
  * out must not be NULL and is cleared before work. data may be NULL only when size is zero.
  * Encoded input is limited to 16 MiB. Decoder allocations have no separate budget, and
  * exhaustion during decoding can abort the process. On success, release *out with
- * sirius_plan_release. On failure, *out is NULL and the common diagnostic rules apply.
+ * sirius_plan_release(). On failure, *out is NULL and the common diagnostic rules apply.
  * Native allocation failures preserve SIRIUS_ALLOCATION_FAILURE; unexpected failures,
  * including caught Rust panics, return SIRIUS_INTERNAL_ERROR. No exceptions or panics cross
  * the ABI. Thread safety and output-slot rules are those of sirius_plan_node.
+ *
+ * @code{.c}
+ * sirius_plan *plan = NULL;
+ * sirius_error *error = NULL;
+ * sirius_status status = sirius_plan_from_substrait(data, size, &plan, &error);
+ * if (status == SIRIUS_SUCCESS) { sirius_plan_release(plan); }
+ * sirius_error_destroy(error);
+ * @endcode
  */
 SIRIUS_EXPORT sirius_status sirius_plan_from_substrait(const uint8_t* data,
                                                        size_t size,

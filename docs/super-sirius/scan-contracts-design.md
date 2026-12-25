@@ -89,6 +89,15 @@ Unbounded inputs, the statement deletion-vector limit, or insufficient host capa
 
 Cancellation closes admission and publication and wakes blocked work. Completion waits for workers, queued results, query-owned callbacks, and published consumers to drain. GPU completion alone cannot report success while preparation is still open.
 
+The preparation publication gate and explicit coordinator user stop report
+`sirius::query_interrupted`. The completion observer recognizes both Sirius and
+DuckDB interruption while other producers are migrated. The first terminal result
+is retained. When cancellation wins, the completion observer requests `user_cancel`.
+DuckDB execution translates the core exception into a real DuckDB interrupt, including
+when mandatory window
+cleanup rethrows an earlier cancellation. Native `ActiveQuery` callers retain the
+Sirius type for this migrated path.
+
 ### Arrow scan integration
 
 The [Arrow input contract](scan.md#arrow-input-contract) defines supported types,

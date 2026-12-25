@@ -21,8 +21,8 @@
 #include <cudf/types.hpp>
 
 #include <rmm/device_buffer.hpp>
-#include <rmm/resource_ref.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda/stream>
 
 #include <cstdint>
@@ -47,6 +47,12 @@ struct validity_sidecar {
 
   /// True when there is nothing to reattach (the common, all-valid case).
   bool empty() const { return kind == validity_kind::all_valid; }
+
+  /// The stored bitmask as 32-bit words, or null when none is stored (all_valid, all_null).
+  std::uint32_t const* words() const
+  {
+    return kind == validity_kind::mask ? static_cast<std::uint32_t const*>(mask.data()) : nullptr;
+  }
 };
 
 /// Detach @p input's validity into @p out and return the same column with its
@@ -59,7 +65,7 @@ struct validity_sidecar {
 cudf::column_view strip_validity(cudf::column_view input,
                                  validity_sidecar& out,
                                  ::cuda::stream_ref stream,
-                                 rmm::device_async_resource_ref mr);
+                                 ::cuda::mr::device_resource_ref mr);
 
 /// Reattach @p v to a freshly decoded column. A no-op when @p v is all_valid.
 /// @p v is not consumed: a PlanTree can be decoded more than once, so the mask
@@ -67,6 +73,6 @@ cudf::column_view strip_validity(cudf::column_view input,
 void attach_validity(cudf::column& col,
                      validity_sidecar const& v,
                      ::cuda::stream_ref stream,
-                     rmm::device_async_resource_ref mr);
+                     ::cuda::mr::device_resource_ref mr);
 
 }  // namespace simpatico

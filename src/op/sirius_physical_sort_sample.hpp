@@ -21,13 +21,14 @@
 #include "op/sirius_physical_order.hpp"
 #include "op/sort_key_sample.hpp"
 #include "op/sort_range_layout.hpp"
+#include "pipeline/data_size_estimator.hpp"
 #include "sirius_config.hpp"
 
 #include <cudf/column/column.hpp>
 #include <cudf/table/table.hpp>
 #include <cudf/types.hpp>
 
-#include <rmm/resource_ref.hpp>
+#include <cuda/memory_resource>
 
 #include <algorithm>
 #include <atomic>
@@ -221,10 +222,17 @@ class sirius_physical_sort_sample : public sirius_physical_operator {
   //!
   //! When splitting equal keys, get_equal_key_fractions() gives the fraction of matching rows
   //! preceding each boundary. Repeated boundaries are then different cuts and all of them stay.
+  //! Boundaries that share one sampled key can share its row: see get_boundary_rows().
   const cudf::table& get_partition_boundaries() const { return *_layout->partition_boundaries(); }
   [[nodiscard]] std::vector<double> const& get_equal_key_fractions() const noexcept
   {
     return _layout->equal_key_fractions();
+  }
+  //! For each of the P-1 boundaries, the row of get_partition_boundaries() that is its key. Empty
+  //! when that table holds one row for each boundary in order.
+  [[nodiscard]] std::vector<cudf::size_type> const& get_boundary_rows() const noexcept
+  {
+    return _layout->boundary_rows();
   }
 
   //! Get the computed number of partitions
@@ -274,7 +282,7 @@ class sirius_physical_sort_sample : public sirius_physical_operator {
   //! A device INT32 column holding @p indices.
   static std::unique_ptr<cudf::column> index_column(std::vector<int32_t> const& indices,
                                                     ::cuda::stream_ref stream,
-                                                    rmm::device_async_resource_ref mr);
+                                                    ::cuda::mr::device_resource_ref mr);
 
   //! The row boundary @p i of @p parts is picked from, among @p rows rows that start at
   //! @p first: first + i * rows / parts.
@@ -293,7 +301,7 @@ class sirius_physical_sort_sample : public sirius_physical_operator {
                                                     cudf::size_type rows,
                                                     std::size_t parts,
                                                     ::cuda::stream_ref stream,
-                                                    rmm::device_async_resource_ref mr);
+                                                    ::cuda::mr::device_resource_ref mr);
 
   //! The rows of a sorted table equal to one key: [first, past).
   struct equal_key_run {
@@ -308,7 +316,7 @@ class sirius_physical_sort_sample : public sirius_physical_operator {
     std::vector<cudf::order> const& column_order,
     std::vector<cudf::null_order> const& null_precedence,
     ::cuda::stream_ref stream,
-    rmm::device_async_resource_ref mr);
+    ::cuda::mr::device_resource_ref mr);
 
   //! For each of the @p boundaries evenly_spaced() picks with the same @p first, @p rows and
   //! @p parts: how far through the rows equal to it the picked row sits, 0 for the first of them.
@@ -322,7 +330,7 @@ class sirius_physical_sort_sample : public sirius_physical_operator {
     std::vector<cudf::order> const& column_order,
     std::vector<cudf::null_order> const& null_precedence,
     ::cuda::stream_ref stream,
-    rmm::device_async_resource_ref mr);
+    ::cuda::mr::device_resource_ref mr);
 
  private:
   //! Evenly spaced boundaries for @p num_parts partitions from this operator's own sorted
@@ -349,17 +357,21 @@ class sirius_physical_sort_sample : public sirius_physical_operator {
     bool upstream_finished = false;
     bool complete_input    = false;
     //! Projected bytes of the whole input, while upstream is still running.
-    std::optional<std::size_t> projected_bytes;
+    std::optional<pipeline::data_size_estimate> projection;
   };
   //! Whether the boundary task may start on @p input: the input has ended, or a batch waits and
   //! key rows of sort_sample_bytes() of input were added. At 0 it waits for the end of the input.
   [[nodiscard]] bool boundary_input_ready(port const& input) const;
 
   struct range_sizing {
+    std::size_t estimated_total_rows  = 0;
     std::size_t num_parts             = 1;
     std::size_t target_range_bytes    = 0;
     std::size_t estimated_total_bytes = 0;
     std::string_view est_source       = "observed";
+    //! Whether the estimate is the planner's cardinality, which covers every worker of a
+    //! distributed sort, scaled by the rows read.
+    bool from_planner = false;
   };
   //! The number of ranges for the input @p summary describes.
   [[nodiscard]] range_sizing size_ranges(sample_summary const& summary,

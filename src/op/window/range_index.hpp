@@ -22,8 +22,7 @@
 #include <cudf/table/table_view.hpp>
 #include <cudf/types.hpp>
 
-#include <rmm/resource_ref.hpp>
-
+#include <cuda/memory_resource>
 #include <cuda/stream_ref>
 
 #include <cstddef>
@@ -138,6 +137,6 @@ resolve_batch_slices_on_device(window_range_descriptor const& source_desc,
                                framed_window_plan const& plan,
                                cudf::table_view active_batch_table,
                                ::cuda::stream_ref stream,
-                               rmm::device_async_resource_ref mr);
+                               ::cuda::mr::device_resource_ref mr);
 
 }  // namespace sirius::op

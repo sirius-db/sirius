@@ -21,8 +21,7 @@
 #include <cudf/column/column.hpp>
 #include <cudf/column/column_view.hpp>
 
-#include <rmm/resource_ref.hpp>
-
+#include <cuda/memory_resource>
 #include <cuda/stream_ref>
 
 #include <memory>
@@ -63,7 +62,7 @@ struct nan_free_argument {
  */
 nan_free_argument make_nan_free_argument(cudf::column_view values,
                                          ::cuda::stream_ref stream,
-                                         rmm::device_async_resource_ref mr);
+                                         ::cuda::mr::device_resource_ref mr);
 
 /**
  * @brief Put NaN back into a `min` or `max` taken over the NaN free copy of its argument.
@@ -80,6 +79,6 @@ std::unique_ptr<cudf::column> restore_nan(std::unique_ptr<cudf::column> result,
                                           cudf::column_view any_nan,
                                           aggregate_id function,
                                           ::cuda::stream_ref stream,
-                                          rmm::device_async_resource_ref mr);
+                                          ::cuda::mr::device_resource_ref mr);
 
 }  // namespace sirius::op

@@ -4,6 +4,8 @@
 #include "op/scan/arrow/arrow_input_profile.hpp"
 #include "op/scan/materialization_contract.hpp"
 
+#include <cuda/memory_resource>
+
 #include <duckdb/common/arrow/arrow.hpp>
 
 #include <cstddef>
@@ -47,7 +49,7 @@ class owned_arrow_batch {
   friend materialized_batch import_arrow_host(std::shared_ptr<owned_arrow_batch>,
                                               materialization_program const&,
                                               exec::retire_lane&,
-                                              rmm::device_async_resource_ref);
+                                              ::cuda::mr::device_resource_ref);
   ArrowSchema schema{};
   ArrowArray array{};
   // Destroyed last, after root callbacks, leases, staging and backing owners.
@@ -79,7 +81,7 @@ std::size_t arrow_import_staging_bytes(ArrowArray const&, std::span<cudf::data_t
 materialized_batch import_arrow_host(std::shared_ptr<owned_arrow_batch>,
                                      materialization_program const&,
                                      exec::retire_lane&,
-                                     rmm::device_async_resource_ref);
+                                     ::cuda::mr::device_resource_ref);
 
 struct arrow_stream_batch {
   std::shared_ptr<owned_arrow_batch> input;
@@ -111,7 +113,7 @@ using arrow_batch_sink = std::function<void(materialized_batch&&)>;
 arrow_stream_result materialize_arrow_stream(arrow_batch_source&,
                                              materialization_program const&,
                                              exec::retire_lane&,
-                                             rmm::device_async_resource_ref,
+                                             ::cuda::mr::device_resource_ref,
                                              arrow_batch_sink,
                                              arrow_stream_limits = {});
 }  // namespace sirius::op::scan
