@@ -2228,19 +2228,22 @@ TEST_CASE("sort sizing holds a worker's ranges to its part of the sample and kee
 TEST_CASE("five workers that share a query-wide planner estimate of ten ranges keep two each",
           "[exchange][collectives]")
 {
-  // The regression of #2792. The plan estimates 1,000 rows over every worker. Each worker has
-  // read one batch of 100 rows when it sizes its ranges, its input has not ended, and a range
-  // holds one batch. One process alone keeps ten ranges. Five workers that each kept ten would
-  // cut their share of the rows into ranges a fifth of the size asked for.
-  worker_t const world          = 5;
-  constexpr int rows            = 100;
-  constexpr std::size_t planned = 1'000;
+  // The regression of #2792. The plan estimates ten batches over every worker. Each worker has
+  // read one batch when it sizes its ranges, its input has not ended, and a range holds one
+  // batch. One process alone keeps ten ranges. Five workers that each kept ten would cut their
+  // share of the rows into ranges a fifth of the size asked for.
+  worker_t const world = 5;
+  // The merge cuts add up one rounded share of the load per row. With an 80-bit long double the
+  // shares of 160 rows add up to just over two ranges, with a 128-bit one those of 100 rows do.
+  int const rows            = GENERATE(100, 160);
+  std::size_t const planned = 10 * static_cast<std::size_t>(rows);
+  CAPTURE(rows);
   workers c(world);
 
   std::vector<std::vector<std::shared_ptr<cucascade::data_batch>>> inputs(world);
   for (worker_t r = 0; r < world; ++r) {
-    // Worker r reads keys r, r + 5, ...: together the workers hold 0 to 499 once each, so every
-    // worker receives 100 rows.
+    // Worker r reads keys r, r + 5, ...: together the workers hold every key below 5 * rows once,
+    // so every worker receives one batch of rows.
     inputs[r].push_back(keys_batch(r, world, rows));
   }
   std::size_t batch_bytes = 0;
@@ -2294,9 +2297,9 @@ TEST_CASE("five workers that share a query-wide planner estimate of ten ranges k
     CHECK(stats.target_range_bytes == batch_bytes);
     // It keeps two: its fifth of the plan's rows.
     REQUIRE(samples[r]->get_num_partitions() == 2);
-    // Its range of the 500 sample rows is 100 r to 100 r + 99, cut in the middle.
+    // Its range of the sample is rows * r to rows * (r + 1) - 1, cut in the middle.
     CHECK(keys_of(samples[r]->get_partition_boundaries()) ==
-          std::vector<std::int64_t>{100 * std::int64_t{r} + 50});
+          std::vector<std::int64_t>{rows * std::int64_t{r} + rows / 2});
   }
 }
 
