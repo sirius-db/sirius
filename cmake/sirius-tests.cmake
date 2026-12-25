@@ -22,7 +22,8 @@ add_executable(sirius_unittest ${TEST_SOURCES} src/sirius_extension_entry.cpp
 # Export DuckDB's host API for third-party extensions such as Iceberg.
 foreach(_feature NATIVE_SCAN DV MOR)
   if(SIRIUS_PAIMON_${_feature})
-    target_compile_definitions(sirius_unittest PRIVATE SIRIUS_PAIMON_${_feature}=1)
+    target_compile_definitions(sirius_unittest
+                               PRIVATE SIRIUS_PAIMON_${_feature}=1)
   endif()
 endforeach()
 

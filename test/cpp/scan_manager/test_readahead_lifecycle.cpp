@@ -503,8 +503,8 @@ TEST_CASE("stop interrupts an idle-polling eager worker without waiting out 10 m
 
   auto const before = std::chrono::steady_clock::now();
   m.stop();
-  auto const elapsed =
-    std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - before);
+  auto const elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
+    std::chrono::steady_clock::now() - before);
   INFO("stop() elapsed_us=" << elapsed.count());
   CHECK(elapsed < std::chrono::milliseconds{5});
   CHECK_FALSE(m.is_running());

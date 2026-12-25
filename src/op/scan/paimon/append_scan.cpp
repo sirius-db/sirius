@@ -265,7 +265,8 @@ owning_table_view visible(std::unique_ptr<decoded_group> data,
                           std::stop_token stop)
 {
   auto const& g = data->source();
-  if (g.selected_rows > g.charge.rows) throw std::logic_error("Pruned Paimon DV group exceeds grant");
+  if (g.selected_rows > g.charge.rows)
+    throw std::logic_error("Pruned Paimon DV group exceeds grant");
   auto const selected_rows = g.selected_rows;
   auto emit_trace          = [&](cudf::size_type vis_rows) {
     if (auto path = std::getenv("SIRIUS_PAIMON_TRACE"); path && *path) {
@@ -599,10 +600,10 @@ class append_source final : public gpu_ingestible {
                   }
                 }
                 row_lineage sub_pos{row_position_state::identity, std::move(sub_dom)};
-                auto seg_timings =
-                  timings.empty() ? std::span<dv::read_timing>{}
-                                  : std::span<dv::read_timing>{timings}.subspan(rel_offset, seg_files);
-                auto part = read_sdk_deletions(plan->descriptor(seg),
+                auto seg_timings = timings.empty() ? std::span<dv::read_timing>{}
+                                                   : std::span<dv::read_timing>{timings}.subspan(
+                                                       rel_offset, seg_files);
+                auto part        = read_sdk_deletions(plan->descriptor(seg),
                                                0,
                                                sub_pos,
                                                remaining_budget,

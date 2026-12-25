@@ -16,15 +16,15 @@
 #include "op/scan/paimon/append_packing.hpp"
 #include "op/scan/paimon/field_mapping.hpp"
 
-#include <deque>
-#include <unordered_map>
-#include <variant>
-
 #include <cudf/ast/ast_operator.hpp>
 #include <cudf/ast/expressions.hpp>
 #include <cudf/column/column_factories.hpp>
 #include <cudf/fixed_point/fixed_point.hpp>
 #include <cudf/scalar/scalar.hpp>
+
+#include <deque>
+#include <unordered_map>
+#include <variant>
 #ifdef SIRIUS_PAIMON_MOR
 #include "op/scan/paimon/merge_admission.hpp"
 #endif
@@ -329,11 +329,13 @@ bool row_group_may_match(filter_node const& node,
     case op::greater_than: return high > node.literals.front().unscaled;
     case op::greater_or_equal: return high >= node.literals.front().unscaled;
     case op::in_list:
-      return std::ranges::any_of(
-        node.literals, [low, high](auto const& l) { return low <= l.unscaled && l.unscaled <= high; });
+      return std::ranges::any_of(node.literals, [low, high](auto const& l) {
+        return low <= l.unscaled && l.unscaled <= high;
+      });
     case op::not_in_list:
       if (low != high) return true;
-      return std::ranges::none_of(node.literals, [low](auto const& l) { return l.unscaled == low; });
+      return std::ranges::none_of(node.literals,
+                                  [low](auto const& l) { return l.unscaled == low; });
     default: return true;
   }
 }
@@ -471,7 +473,7 @@ std::unique_ptr<prepared_group> prepare_reserved(group_owner owner,
       }
     }
     bool const can_split = packed && keep != 0;
-    bool fits            = !can_split || (src.metadata->schema == sources.front().metadata->schema &&
+    bool fits = !can_split || (src.metadata->schema == sources.front().metadata->schema &&
                                f.pushdown_filter == files.front().pushdown_filter);
     bool const same_schema = fits;
     if (t) {
@@ -497,20 +499,17 @@ std::unique_ptr<prepared_group> prepare_reserved(group_owner owner,
       range ? select_groups(*split, *range, order, *src.metadata, options) : std::nullopt;
     bool const allow_filter_prune =
       f.pushdown_filter.has_value() && split->admission != append_split::eligibility::merge;
-    auto const chunk_map = allow_filter_prune
-                             ? build_physical_chunk_map(*src.metadata, *split, f)
-                             : std::unordered_map<int32_t, size_t>{};
+    auto const chunk_map   = allow_filter_prune ? build_physical_chunk_map(*src.metadata, *split, f)
+                                                : std::unordered_map<int32_t, size_t>{};
     size_t selected_cursor = 0;
     cudf::size_type index  = 0;
     for (auto const& rg : src.metadata->row_groups) {
-      bool const in_range =
-        !selected ||
-        (selected_cursor < selected->row_groups.size() &&
-         selected->row_groups[selected_cursor] == index);
+      bool const in_range = !selected || (selected_cursor < selected->row_groups.size() &&
+                                          selected->row_groups[selected_cursor] == index);
       if (selected && in_range) ++selected_cursor;
       bool const read =
-        in_range &&
-        (!allow_filter_prune || row_group_may_match(*f.pushdown_filter, *src.metadata, rg, chunk_map));
+        in_range && (!allow_filter_prune ||
+                     row_group_may_match(*f.pushdown_filter, *src.metadata, rg, chunk_map));
       check_stop(stop);
       // This decoder requires a nonempty lineage run for each row group.
       if (rg.num_rows <= 0 || rg.num_rows > f.row_count - offset ||
@@ -549,8 +548,7 @@ std::unique_ptr<prepared_group> prepare_reserved(group_owner owner,
       if (read) {
         src.row_group_indices.push_back(index);
         if (dv) {
-          if (!domain->file_runs.empty() &&
-              domain->file_runs.back().file == domain->files.size() &&
+          if (!domain->file_runs.empty() && domain->file_runs.back().file == domain->files.size() &&
               domain->file_runs.back().first + domain->file_runs.back().count == offset) {
             domain->file_runs.back().count += rg.num_rows;
           } else {
@@ -1219,8 +1217,8 @@ struct decoded_group::assembly {
 decoded_group::~decoded_group() = default;
 
 namespace {
-std::unordered_map<int32_t, std::string> build_reader_filter_columns(
-  prepared_group const& data, file_mapping const& mapping)
+std::unordered_map<int32_t, std::string> build_reader_filter_columns(prepared_group const& data,
+                                                                     file_mapping const& mapping)
 {
   std::unordered_map<int32_t, std::string> out;
   auto const& opt_names = data.options.get_column_names();
@@ -1285,8 +1283,8 @@ cudf::ast::expression const* build_cudf_reader_filter(
       auto& s = filter_i64.emplace_back(lit.unscaled, true, stream, scratch_mr);
       return filter_tree.emplace<cudf::ast::literal>(s);
     }
-    auto& s = filter_dec64.emplace_back(
-      lit.unscaled, numeric::scale_type{-2}, true, stream, scratch_mr);
+    auto& s =
+      filter_dec64.emplace_back(lit.unscaled, numeric::scale_type{-2}, true, stream, scratch_mr);
     return filter_tree.emplace<cudf::ast::literal>(s);
   };
   if (node.operation == op::in_list || node.operation == op::not_in_list) {
@@ -1294,8 +1292,7 @@ cudf::ast::expression const* build_cudf_reader_filter(
     auto const comb_op = node.operation == op::in_list ? ast_op::LOGICAL_OR : ast_op::LOGICAL_AND;
     cudf::ast::expression const* acc = nullptr;
     for (auto const& lit : node.literals) {
-      auto const& term =
-        filter_tree.emplace<cudf::ast::operation>(cmp_op, col_ref, make_lit(lit));
+      auto const& term = filter_tree.emplace<cudf::ast::operation>(cmp_op, col_ref, make_lit(lit));
       acc = acc ? &filter_tree.emplace<cudf::ast::operation>(comb_op, *acc, term) : &term;
     }
     return acc;
@@ -1359,9 +1356,9 @@ std::unique_ptr<decoded_group> decode(std::unique_ptr<prepared_group> group,
     ranges.push_back(data.fadvise_hints()[i].ranges);
   }
   check_stop(stop);
-  auto unjoined       = detail::prepare_unjoined_failure();
-  auto trace          = std::getenv("SIRIUS_PAIMON_TRACE");
-  auto metrics        = trace && *trace ? &result->input->metrics : nullptr;
+  auto unjoined                = detail::prepare_unjoined_failure();
+  auto trace                   = std::getenv("SIRIUS_PAIMON_TRACE");
+  auto metrics                 = trace && *trace ? &result->input->metrics : nullptr;
   auto const& first_input_file = data.split->files.at(data.first_file);
   auto const& mapping          = first_input_file.mapping;
   auto resource                = ::cuda::mr::device_resource_ref{result->device};
@@ -1413,10 +1410,9 @@ std::unique_ptr<decoded_group> decode(std::unique_ptr<prepared_group> group,
       };
       // With only constants, assembly is the first GPU submission.
       if (metrics && data.order.empty()) metrics->decode_begin = parquet_read_metrics::clock::now();
-      assemble_columns(
-        mapping, data.order, work.decoded, work.output, out_rows, constant, [&] {
-          check_stop(stop);
-        });
+      assemble_columns(mapping, data.order, work.decoded, work.output, out_rows, constant, [&] {
+        check_stop(stop);
+      });
     }
     detail::check_read_checkpoint(detail::read_checkpoint::BATCH);
   } catch (...) {

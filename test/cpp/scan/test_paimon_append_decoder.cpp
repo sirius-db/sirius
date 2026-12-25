@@ -365,7 +365,7 @@ TEST_CASE("Paimon append prunes Parquet row groups and applies reader pushdown f
   fixture f;
   // 5000 monotone keys across 3 row groups ([0..2047], [2048..4095], [4096..4999]).
   f.write(5000, "ZSTD", "i");
-  auto& target_file = f.split->files.front();
+  auto& target_file   = f.split->files.front();
   target_file.mapping = {
     {f.split->fields[0], f.split->fields[0]},
     {f.split->fields[1], f.split->fields[1]},
@@ -415,7 +415,8 @@ TEST_CASE("Paimon append prunes Parquet row groups and applies reader pushdown f
       -1,
       {},
       {
-        filter_node{filter_node::op::greater_or_equal, 41, {{filter_literal::kind::bigint, 4990}}, {}},
+        filter_node{
+          filter_node::op::greater_or_equal, 41, {{filter_literal::kind::bigint, 4990}}, {}},
         filter_node{filter_node::op::is_null, 11, {}, {}},
       }};
     auto prepared = f.open(0);
