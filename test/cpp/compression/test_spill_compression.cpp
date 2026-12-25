@@ -405,6 +405,10 @@ TEST_CASE("spill compression: default plans follow the column type and a sample"
   CHECK(plan(doubles->view()) == plan(decimals->view()));
   CHECK(contains(plan(doubles->view()), "bitpack"));
   CHECK_FALSE(contains(plan(doubles->view()), "delta"));
+  // Except BOOL8, which bitpack does not take.
+  auto const flags = numeric_column(
+    cudf::data_type{cudf::type_id::BOOL8}, std::vector<std::uint8_t>(10'000, 1), stream);
+  CHECK(contains(plan(flags->view()), "identity"));
 
   std::vector<std::string> repeated(10'000), unique(10'000);
   for (std::size_t i = 0; i < repeated.size(); ++i) {
@@ -494,6 +498,32 @@ TEST_CASE("spill compression: GPU -> compressed host -> GPU", "[compression][spi
 
   move_to(batch, env().gpu);
   REQUIRE(holds<cucascade::gpu_table_representation>(*batch));
+  CHECK(digest(*batch) == expected);
+}
+
+TEST_CASE("spill compression: a BOOL8 column does not keep its batch uncompressed",
+          "[compression][spill]")
+{
+  if (!has_gpu()) { return; }
+  scoped_settings settings(enabled_settings());
+  auto stream                = utils::default_stream();
+  constexpr std::size_t rows = 200'000;
+  std::vector<std::int64_t> keys(rows);
+  std::iota(keys.begin(), keys.end(), std::int64_t{1'000'000});
+  std::vector<std::uint8_t> matched(rows);
+  for (std::size_t i = 0; i < rows; ++i) {
+    matched[i] = i % 3 == 0 ? 1 : 0;
+  }
+  std::vector<std::unique_ptr<cudf::column>> columns;
+  columns.push_back(numeric_column(cudf::data_type{cudf::type_id::INT64}, keys, stream));
+  columns.push_back(numeric_column(cudf::data_type{cudf::type_id::BOOL8}, matched, stream));
+  null_every_seventh(*columns.back(), stream);
+  auto batch          = gpu_batch(std::make_unique<cudf::table>(std::move(columns)));
+  auto const expected = digest(*batch);
+
+  move_to(batch, env().host);
+  REQUIRE(holds<sirius::compressed_host_representation>(*batch));
+  move_to(batch, env().gpu);
   CHECK(digest(*batch) == expected);
 }
 

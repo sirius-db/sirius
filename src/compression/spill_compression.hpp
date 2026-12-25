@@ -76,8 +76,8 @@ void apply_spill_compression_config(compression_config const& config);
 /**
  * @brief Automatic per-column plan for spilling, chosen from type and sample.
  *
- * Fixed-width columns (including decimals and chrono types) up to 8 GiB are bitpacked;
- * larger ones exceed bitpack's encode scratch and are stored as is. Integer-valued
+ * Fixed-width columns (including decimals and chrono types, but not BOOL8) up to 8 GiB are
+ * bitpacked; larger ones exceed bitpack's encode scratch and are stored as is. Integer-valued
  * columns up to 64 bits (integers, decimals, chrono types) instead use delta -> bitpack
  * or delta -> rle -> bitpack when a size estimate on a prefix sample says that saves at
  * least 10%. A string
