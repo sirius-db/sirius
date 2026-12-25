@@ -28,11 +28,11 @@
 // materialize_compressed picks between four routes and cannot be asked which one
 // it took, so each case pins the choice from below: it calls the simpatico decode
 // the route rests on and asserts it serves (or refuses) for that plan, then goes
-// through materialize() for the values and validity. A nullable column reports
-// the full route whatever its plan (simpatico::probe_column), so every nullable
-// case falls to the full decode; the non-nullable plans classify differently — a
-// bitpack root takes the sparse walk, a delta root has no random access and
-// falls to the mask route, and an ANS root has no compacted route at all.
+// through materialize() for the values and validity. Validity does not change
+// the classification: a bitpack root takes the sparse walk, a delta root has no
+// random access and falls to the mask route, and an ANS root has no compacted
+// route at all. A compacting route returns the stored sidecar for the caller to
+// compact, which is where a nullable column's validity can part from its values.
 
 #include "operator/operator_test_utils.hpp"
 
@@ -424,7 +424,7 @@ TEST_CASE("the dense route decodes a whole nullable batch", "[late_mat][material
   check_against_ids(pin.view, batch_rows, ids, /*nullable=*/true, /*sorted_unique=*/true, stream);
 }
 
-TEST_CASE("a nullable bitpack column takes the full decode and keeps the selected rows' validity",
+TEST_CASE("a nullable bitpack column takes the sparse walk and keeps the selected rows' validity",
           "[late_mat][materialize_compressed]")
 {
   auto const stream = ::cuda::stream_ref{cudaStream_t{}};
@@ -435,18 +435,23 @@ TEST_CASE("a nullable bitpack column takes the full decode and keeps the selecte
   std::vector<std::int64_t> const rows{5, 1023, 1024, 2050, 3000, 4095};
   device_row_set const set(rows, 4 * kChunk, stream);
 
-  // A nullable column reports the full route, so the sparse walk declines it
-  // whether or not the caller would take the sidecar, and the cascade falls
-  // through to the full decode, which reattaches validity before its gather.
-  for (bool const take_sidecar : {false, true}) {
-    CAPTURE(take_sidecar);
+  // The sparse walk serves a nullable column only to a caller that takes the sidecar, since it
+  // returns the selected values without their validity.
+  {
+    std::string err;
+    REQUIRE(simpatico::decompress_column_rows(pin.table(), 0, set.view, stream, mr, &err) ==
+            nullptr);
+    REQUIRE(err.find("stripped_validity") != std::string::npos);
+  }
+  {
     std::string err;
     simpatico::validity_sidecar const* validity = nullptr;
-    auto declined                               = simpatico::decompress_column_rows(
-      pin.table(), 0, set.view, stream, mr, &err, take_sidecar ? &validity : nullptr);
-    REQUIRE(declined == nullptr);
-    REQUIRE(err.find("random-access") != std::string::npos);
-    REQUIRE(validity == nullptr);
+    auto sparse =
+      simpatico::decompress_column_rows(pin.table(), 0, set.view, stream, mr, &err, &validity);
+    REQUIRE(sparse != nullptr);
+    REQUIRE(sparse->size() == static_cast<cudf::size_type>(rows.size()));
+    REQUIRE(sparse->null_count() == 0);
+    REQUIRE(validity == simpatico::column_validity(pin.table(), 0));
   }
 
   std::vector<std::uint64_t> ids;
@@ -456,7 +461,7 @@ TEST_CASE("a nullable bitpack column takes the full decode and keeps the selecte
   check_against_ids(pin.view, batch_rows, ids, /*nullable=*/true, /*sorted_unique=*/true, stream);
 }
 
-TEST_CASE("a nullable delta column is offered no compacted route and keeps its validity",
+TEST_CASE("a nullable delta column takes the mask route and keeps its validity",
           "[late_mat][materialize_compressed]")
 {
   auto const stream = ::cuda::stream_ref{cudaStream_t{}};
@@ -474,16 +479,16 @@ TEST_CASE("a nullable delta column is offered no compacted route and keeps its v
   REQUIRE(declined == nullptr);
   REQUIRE(err.find("random-access") != std::string::npos);
 
-  // Sparse enough that materialize_compressed tries the mask route first, which
-  // a nullable column declines too.
+  // Sparse enough that materialize_compressed takes the mask route next, which serves the values
+  // and hands back the sidecar for the caller to compact.
   REQUIRE(static_cast<double>(rows.size()) / static_cast<double>(4 * kChunk) < 0.35);
   auto const mask = mask_over(set, 4 * kChunk, stream, mr);
   std::string mask_err;
   auto compacted = simpatico::decompress_column_compacted(
     pin.table(), 0, mask.view, stream, mr, &mask_err, &validity);
-  REQUIRE(compacted == nullptr);
-  REQUIRE(mask_err.find("no compacted route") != std::string::npos);
-  REQUIRE(validity == nullptr);
+  REQUIRE(compacted != nullptr);
+  REQUIRE(compacted->size() == static_cast<cudf::size_type>(rows.size()));
+  REQUIRE(validity == simpatico::column_validity(pin.table(), 0));
 
   std::vector<std::uint64_t> ids;
   for (auto const r : rows) {

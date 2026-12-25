@@ -313,7 +313,7 @@ class sirius_physical_plan_generator {
   //! deduplication a distinct `UNION`, `EXCEPT` or `INTERSECT` applies to its result.
   static duckdb::unique_ptr<sirius::op::sirius_physical_operator> plan_full_row_dedup(
     duckdb::unique_ptr<sirius::op::sirius_physical_operator> child,
-    duckdb::idx_t estimated_cardinality);
+    std::size_t estimated_cardinality);
 
   //! Whether `plan_union` / `plan_except_intersect` end the plan of @p op with
   //! `plan_full_row_dedup`, so its rows are already distinct. A `LogicalDistinct` over such a set

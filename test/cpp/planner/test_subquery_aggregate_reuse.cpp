@@ -415,7 +415,7 @@ TEST_CASE_METHOD(
   "subquery aggregate reuse: TPC-H Q18 sums the IN-subquery's sums and scans lineitem once",
   "[planner][subquery_aggregate_reuse]")
 {
-  auto const outcome = rewrite(sirius::test::kTpchQ18);
+  auto const outcome = rewrite(sirius::test::read_tpch_query_file(18));
   require_reused(outcome);
   // The outer SUM reads the subquery's sum, carried up through the converted join.
   auto* outer = outer_aggregate(*outcome.plan);
@@ -1018,7 +1018,8 @@ TEST_CASE_METHOD(subquery_aggregate_reuse_fixture,
   SECTION("Q18 is reused before the pushdown sees it")
   {
     // The fixture checks every binding of the plan as the pushdown leaves it.
-    require_reused(rewrite(sirius::test::kTpchQ18, {.push_partial_aggregates = true}));
+    require_reused(
+      rewrite(sirius::test::read_tpch_query_file(18), {.push_partial_aggregates = true}));
   }
   SECTION("a sum of orders, which reuse leaves alone, is pushed below the join with customer")
   {

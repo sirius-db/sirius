@@ -11,9 +11,14 @@ extern "C" {
 /** Fixed-width primitive type identifier. Unknown identifiers are rejected by construction. */
 typedef uint32_t sirius_data_type;
 enum { SIRIUS_TYPE_BOOLEAN = 1, SIRIUS_TYPE_INT64 = 2 };
+/** Fixed-width schema-field nullability. SIRIUS_FIELD_REQUIRED requires a value in every row;
+ * SIRIUS_FIELD_NULLABLE permits SQL NULL values. The values remain 0 and 1 for compatibility with
+ * existing descriptors. Unknown values are rejected by schema construction. */
+typedef uint32_t sirius_nullability;
+enum { SIRIUS_FIELD_REQUIRED = 0, SIRIUS_FIELD_NULLABLE = 1 };
 /** Borrowed field descriptor. Names are nonempty UTF-8 without NUL and must be unique
- * within a schema by byte equality (case-sensitive). nullable is exactly 0 or 1. Factories copy
- * names; inspection borrows them.
+ * within a schema by byte equality (case-sensitive). nullable is SIRIUS_FIELD_REQUIRED or
+ * SIRIUS_FIELD_NULLABLE. Factories copy names; inspection borrows them.
  * @par Thread safety
  * Concurrent reads are allowed; do not mutate a descriptor or its name during a call.
  */
@@ -21,7 +26,7 @@ typedef struct sirius_field {
   const char* name;
   size_t name_size;
   sirius_data_type type;
-  uint32_t nullable;
+  sirius_nullability nullable;
 } sirius_field;
 /** An immutable ordered schema. All handles in this API are immutable and own their metadata.
  * Construction performs no I/O, hardware discovery, planning, or optimization. Successful
@@ -43,7 +48,7 @@ typedef struct sirius_field {
 typedef struct sirius_schema sirius_schema;
 /** Copy a nonempty array of fields into an owned schema. fields and out_schema must not be NULL.
  * @code{.c}
- * sirius_field field = {"id", 2, SIRIUS_TYPE_INT64, 1};
+ * sirius_field field = {"id", 2, SIRIUS_TYPE_INT64, SIRIUS_FIELD_NULLABLE};
  * sirius_schema *schema = NULL;
  * sirius_status status = sirius_schema_create(&field, 1, &schema, NULL);
  * @endcode

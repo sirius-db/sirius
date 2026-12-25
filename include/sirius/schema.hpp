@@ -83,7 +83,7 @@ class Schema {
         descriptors.push_back({field.name.data(),
                                field.name.size(),
                                static_cast<sirius_data_type>(field.type),
-                               field.nullable});
+                               field.nullable ? SIRIUS_FIELD_NULLABLE : SIRIUS_FIELD_REQUIRED});
       sirius_schema* result    = nullptr;
       sirius_error* diagnostic = nullptr;
       const auto status =
@@ -119,7 +119,7 @@ class Schema {
     try {
       return Field{std::string(value.name, value.name_size),
                    static_cast<DataType>(value.type),
-                   value.nullable != 0};
+                   value.nullable == SIRIUS_FIELD_NULLABLE};
     } catch (const std::bad_alloc&) {
       return std::unexpected(Error{ErrorCode::allocation_failure, {}});
     } catch (const std::length_error&) {

@@ -136,7 +136,9 @@ class plan_builder {
 
   meld_plan build(meld_chain const& chain)
   {
-    if (chain.partials.empty()) { refuse("Meld does not support an aggregate of no measures"); }
+    if (chain.aggregate && chain.aggregate->partials.empty()) {
+      refuse("Meld does not support an aggregate of no measures");
+    }
     meld_plan result;
     mlir::OwningOpRef<mlir::meld::PlanOp> plan = mlir::meld::PlanOp::create(
       _builder, _loc, substrait_major_version, substrait_minor_version, substrait_patch_version);
@@ -144,21 +146,12 @@ class plan_builder {
     _root = mlir::meld::RootOp::create(_builder, _loc, _builder.getArrayAttr({}));
     _builder.createBlock(&_root.getBody());
 
-    std::vector<mlir::Type> field_types;
-    for (std::size_t i = 0; i < chain.input_types.size(); ++i) {
-      if (chain.input_types[i].id() == type_id::BOOLEAN) {
-        refuse("Meld does not support reading a BOOLEAN column of a batch");
-      }
-      field_types.push_back(meld_type(chain.input_types[i], true));
-      result.column_names.push_back(std::format("c{}", i));
+    auto table = read_table("batch", chain.input_types, result.column_names);
+    if (chain.join) {
+      table = build_join(*chain.join,
+                         table,
+                         read_table("build", chain.join->build_types, result.build_column_names));
     }
-    relation table{
-      mlir::meld::NamedTableOp::create(_builder,
-                                       _loc,
-                                       mlir::meld::RelationType::get(&_context, field_types),
-                                       strings({"sirius", "batch"}),
-                                       strings(result.column_names)),
-      chain.input_types};
 
     for (auto const& step : chain.steps) {
       if (auto const* filter = std::get_if<meld_chain::filter>(&step)) {
@@ -167,7 +160,9 @@ class plan_builder {
         table = build_project(std::get<meld_chain::projection>(step).expressions, table);
       }
     }
-    table = build_aggregate(chain.keys, chain.partials, table);
+    if (chain.aggregate) {
+      table = build_aggregate(chain.aggregate->keys, chain.aggregate->partials, table);
+    }
     mlir::meld::YieldOp::create(_builder, _loc, table.ir);
 
     std::vector<std::string> root_names;
@@ -194,6 +189,28 @@ class plan_builder {
   {
     std::vector<llvm::StringRef> refs(parts.begin(), parts.end());
     return _builder.getStrArrayAttr(refs);
+  }
+
+  /// The table @p name, a batch of @p types whose columns it names in @p column_names.
+  relation read_table(char const* name,
+                      std::vector<sirius::logical_type> const& types,
+                      std::vector<std::string>& column_names)
+  {
+    std::vector<mlir::Type> field_types;
+    for (std::size_t i = 0; i < types.size(); ++i) {
+      if (types[i].id() == type_id::BOOLEAN) {
+        refuse("Meld does not support reading a BOOLEAN column of a batch");
+      }
+      field_types.push_back(meld_type(types[i], true));
+      column_names.push_back(std::format("c{}", i));
+    }
+    auto table =
+      mlir::meld::NamedTableOp::create(_builder,
+                                       _loc,
+                                       mlir::meld::RelationType::get(&_context, field_types),
+                                       strings({"sirius", name}),
+                                       strings(column_names));
+    return {table, types};
   }
 
   mlir::Type meld_type(sirius::logical_type const& type, bool nullable)
@@ -657,20 +674,24 @@ class plan_builder {
     }
 
     // Floating point and decimals only: integer arithmetic overflows differently in Meld than in
-    // DuckDB, and DuckDB divides by zero to NULL. A decimal result is typed wide enough for its
-    // operands, so it does not overflow, unless DuckDB capped it and checks it: a product of
-    // operands of up to 18 digits at 18, which Meld checks as DuckDB does, as it checks any result
-    // typed narrower than its operands; or a result at 38, which stays on Sirius.
+    // DuckDB. A decimal result is typed wide enough for its operands, so it does not overflow,
+    // unless DuckDB capped it and checks it: a product of operands of up to 18 digits at 18, which
+    // Meld checks as DuckDB does, as it checks any result typed narrower than its operands; or a
+    // result at 38, which stays on Sirius. Division is of floating point only, which divides by
+    // zero as IEEE 754 says, as cuDF does and as DuckDB does with ieee_floating_point_ops on, its
+    // default. With it off DuckDB answers NULL; Sirius does not read the setting.
     static std::map<sirius::function_id, char const*> const names = {
       {sirius::function_id::add, "add"},
       {sirius::function_id::sub, "subtract"},
       {sirius::function_id::mul, "multiply"},
+      {sirius::function_id::div, "divide"},
     };
     auto found = names.find(fn.function());
+    bool const decimal =
+      is_decimal(fn.return_type()) && fn.function() != sirius::function_id::div &&
+      fn.return_type().decimal_precision() < logical_type::decimal_max_precision_int128;
     if (found == names.end() || fn.arguments().size() != 2 ||
-        !(is_float(fn.return_type()) ||
-          (is_decimal(fn.return_type()) &&
-           fn.return_type().decimal_precision() < logical_type::decimal_max_precision_int128))) {
+        !(is_float(fn.return_type()) || decimal)) {
       refuse("Meld does not support the function {}",
              sirius::to_duckdb_function_name(fn.function()));
     }
@@ -728,6 +749,71 @@ class plan_builder {
     std::vector<value> outputs;
     for (auto const* projection : projections) {
       outputs.push_back(emit(*projection));
+    }
+    mlir::meld::YieldOp::create(_builder, _loc, mlir_values_of(outputs));
+    project.getResult().setType(relation_type(outputs));
+    return {project, types_of(outputs)};
+  }
+
+  /// Whether Meld hashes a join on a key of @p type, rather than pairing every row with every row.
+  static bool is_hashed_key(sirius::logical_type const& type)
+  {
+    switch (type.id()) {
+      case type_id::TINYINT:
+      case type_id::SMALLINT:
+      case type_id::INTEGER:
+      case type_id::BIGINT:
+      case type_id::DATE: return true;
+      default: return false;
+    }
+  }
+
+  /// The pairs of @p probe and @p build that @p join's conditions hold for, as the columns it
+  /// yields of them.
+  relation build_join(meld_chain::inner_join const& join,
+                      relation const& probe,
+                      relation const& build)
+  {
+    auto const probe_width = probe.types.size();
+    auto both_types        = probe.types;
+    both_types.insert(both_types.end(), build.types.begin(), build.types.end());
+    relation const paired{mlir::meld::CrossJoinOp::create(_builder, _loc, probe.ir, build.ir),
+                          both_types};
+
+    auto filter = mlir::meld::FilterOp::create(_builder, _loc, paired.ir);
+    {
+      mlir::OpBuilder::InsertionGuard guard(_builder);
+      open_region(filter.getCondition(), paired);
+      std::vector<value> const probe_scope(_scope.begin(), _scope.begin() + probe_width);
+      std::vector<value> const build_scope(_scope.begin() + probe_width, _scope.end());
+      std::vector<value> holds;
+      bool hashed = false;
+      for (auto const* condition : join.conditions) {
+        _scope     = probe_scope;
+        auto left  = emit(*condition->left);
+        _scope     = build_scope;
+        auto right = emit(*condition->right);
+        hashed |= condition->comparison == sirius::comparison_type::equal &&
+                  condition->left->holds<sirius::ast::reference>() &&
+                  condition->right->holds<sirius::ast::reference>() && is_hashed_key(left.type) &&
+                  meld_type(left.type, false) == meld_type(right.type, false);
+        holds.push_back(comparison(condition->comparison, std::move(left), std::move(right)));
+      }
+      if (!hashed) { refuse("Meld hashes a join on integer and date keys only"); }
+      mlir::meld::YieldOp::create(_builder, _loc, logical("and", holds).ir);
+    }
+
+    auto project = mlir::meld::ProjectOp::create(_builder, _loc, paired.ir.getType(), filter);
+    mlir::OpBuilder::InsertionGuard guard(_builder);
+    open_region(project.getExpressions(), {filter, both_types});
+    std::vector<value> outputs;
+    for (auto column : join.probe_columns) {
+      if (column >= probe_width) { refuse("no column {} of the batch to yield", column); }
+      outputs.push_back(_scope[column]);
+    }
+    for (auto column : join.build_columns) {
+      if (column >= build.types.size()) { refuse("no column {} of the build to yield", column); }
+      outputs.push_back(_scope[probe_width + column]);
     }
     mlir::meld::YieldOp::create(_builder, _loc, mlir_values_of(outputs));
     project.getResult().setType(relation_type(outputs));

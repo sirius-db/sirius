@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <initializer_list>
 #include <latch>
@@ -34,6 +35,22 @@ static_assert(!std::is_constructible_v<parquet_scan, parquet_scan::source_type>)
 static_assert(!std::is_constructible_v<parquet_scan, local_file>);
 static_assert(!std::is_constructible_v<parquet_scan, s3_object>);
 
+// The public descriptor must retain the layout of callers built with the original header.
+struct legacy_field {
+  const char* name;
+  size_t name_size;
+  sirius_data_type type;
+  uint32_t nullable;
+};
+static_assert(std::is_same_v<sirius_nullability, uint32_t>);
+static_assert(sizeof(sirius_field) == sizeof(legacy_field));
+static_assert(alignof(sirius_field) == alignof(legacy_field));
+static_assert(offsetof(sirius_field, name) == offsetof(legacy_field, name));
+static_assert(offsetof(sirius_field, name_size) == offsetof(legacy_field, name_size));
+static_assert(offsetof(sirius_field, type) == offsetof(legacy_field, type));
+static_assert(offsetof(sirius_field, nullable) == offsetof(legacy_field, nullable));
+static_assert(SIRIUS_FIELD_REQUIRED == 0 && SIRIUS_FIELD_NULLABLE == 1);
+
 constexpr std::string_view redacted_scan_line = "ParquetScan(uri=\"s3://<redacted>\")\n";
 
 template <class T, auto Drop>
@@ -45,8 +62,8 @@ using plan_handle       = handle<sirius_plan, sirius_plan_release>;
 
 schema_handle schema()
 {
-  const sirius_field fields[] = {{"id", 2, SIRIUS_TYPE_INT64, 1},
-                                 {"active", 6, SIRIUS_TYPE_BOOLEAN, 0}};
+  const sirius_field fields[] = {{"id", 2, SIRIUS_TYPE_INT64, SIRIUS_FIELD_NULLABLE},
+                                 {"active", 6, SIRIUS_TYPE_BOOLEAN, SIRIUS_FIELD_REQUIRED}};
   sirius_schema* out          = nullptr;
   REQUIRE(sirius_schema_create(fields, 2, &out, nullptr) == SIRIUS_SUCCESS);
   return {out, sirius_schema_release};
@@ -281,7 +298,7 @@ TEST_CASE("C Parquet scans reject malformed locations without echoing input", "[
 TEST_CASE("C plan construction owns schemas and paths without opening sources", "[public_plan]")
 {
   char name[] = "id";
-  sirius_field field{name, 2, SIRIUS_TYPE_INT64, 1};
+  sirius_field field{name, 2, SIRIUS_TYPE_INT64, SIRIUS_FIELD_NULLABLE};
   sirius_schema* raw_schema = nullptr;
   REQUIRE(sirius_schema_create(&field, 1, &raw_schema, nullptr) == SIRIUS_SUCCESS);
   schema_handle owned_schema(raw_schema, sirius_schema_release);
@@ -318,7 +335,7 @@ TEST_CASE("C plan construction owns schemas and paths without opening sources", 
   REQUIRE(sirius_schema_field(output, 0, &observed, nullptr) == SIRIUS_SUCCESS);
   CHECK(std::string(observed.name, observed.name_size) == "id");
   CHECK(observed.type == SIRIUS_TYPE_INT64);
-  CHECK(observed.nullable == 1);
+  CHECK(observed.nullable == SIRIUS_FIELD_NULLABLE);
   auto description = std::string(sirius_plan_describe(result.get()));
   if (remote) {
     CHECK(description.find("ParquetScan(uri=\"s3://<redacted>\")\n") != std::string::npos);
@@ -387,7 +404,7 @@ TEST_CASE("Plan descriptions escape literal path bytes", "[public_plan]")
 
 TEST_CASE("Plan descriptions escape UTF-8 names and adjacent hexadecimal digits", "[public_plan]")
 {
-  const sirius_field field{"\xc3\xa9", 2, SIRIUS_TYPE_INT64, 0};
+  const sirius_field field{"\xc3\xa9", 2, SIRIUS_TYPE_INT64, SIRIUS_FIELD_REQUIRED};
   sirius_schema* raw_schema = nullptr;
   REQUIRE(sirius_schema_create(&field, 1, &raw_schema, nullptr) == SIRIUS_SUCCESS);
   schema_handle fields(raw_schema, sirius_schema_release);
@@ -479,24 +496,25 @@ TEST_CASE("C schemas reject malformed names and field descriptors", "[public_pla
                                                   "\xe2\x82",
                                                   "\x80"};
   for (const auto& name : invalid_names) {
-    sirius_field field{name.data(), name.size(), SIRIUS_TYPE_INT64, 0};
+    sirius_field field{name.data(), name.size(), SIRIUS_TYPE_INT64, SIRIUS_FIELD_REQUIRED};
     sirius_schema* out = nullptr;
     CHECK(sirius_schema_create(&field, 1, &out, nullptr) == SIRIUS_INVALID_ARGUMENT);
     CHECK(out == nullptr);
   }
   for (const auto& name :
        {std::string("\xc3\xa9"), std::string("\xe2\x82\xac"), std::string("\xf0\x9f\x98\x80")}) {
-    sirius_field field{name.data(), name.size(), SIRIUS_TYPE_BOOLEAN, 0};
+    sirius_field field{name.data(), name.size(), SIRIUS_TYPE_BOOLEAN, SIRIUS_FIELD_REQUIRED};
     sirius_schema* out = nullptr;
     REQUIRE(sirius_schema_create(&field, 1, &out, nullptr) == SIRIUS_SUCCESS);
     sirius_schema_release(out);
   }
-  const sirius_field case_distinct[] = {{"id", 2, SIRIUS_TYPE_INT64, 0},
-                                        {"ID", 2, SIRIUS_TYPE_INT64, 0}};
+  const sirius_field case_distinct[] = {{"id", 2, SIRIUS_TYPE_INT64, SIRIUS_FIELD_REQUIRED},
+                                        {"ID", 2, SIRIUS_TYPE_INT64, SIRIUS_FIELD_REQUIRED}};
   sirius_schema* case_schema         = nullptr;
   REQUIRE(sirius_schema_create(case_distinct, 2, &case_schema, nullptr) == SIRIUS_SUCCESS);
   sirius_schema_release(case_schema);
-  sirius_field fields[] = {{"same", 4, SIRIUS_TYPE_INT64, 0}, {"same", 4, SIRIUS_TYPE_BOOLEAN, 1}};
+  sirius_field fields[] = {{"same", 4, SIRIUS_TYPE_INT64, SIRIUS_FIELD_REQUIRED},
+                           {"same", 4, SIRIUS_TYPE_BOOLEAN, SIRIUS_FIELD_NULLABLE}};
   sirius_schema* out    = nullptr;
   CHECK(sirius_schema_create(fields, 2, &out, nullptr) == SIRIUS_INVALID_ARGUMENT);
   fields[0].type = UINT32_MAX;
@@ -572,7 +590,7 @@ TEST_CASE("C plan failures clear outputs and provide optional diagnostics", "[pu
   sirius_plan* result = reinterpret_cast<sirius_plan*>(uintptr_t{1});
   CHECK(sirius_plan_from_root(nullptr, &result, nullptr) == SIRIUS_INVALID_ARGUMENT);
   CHECK(result == nullptr);
-  sirius_field field{"stale", 5, SIRIUS_TYPE_INT64, 1};
+  sirius_field field{"stale", 5, SIRIUS_TYPE_INT64, SIRIUS_FIELD_NULLABLE};
   CHECK(sirius_schema_field(fields.get(), 99, &field, nullptr) == SIRIUS_INVALID_ARGUMENT);
   CHECK(field.name == nullptr);
   CHECK(field.name_size == 0);
@@ -748,4 +766,32 @@ TEST_CASE("C shared handles can lose their final references on worker threads", 
     start.count_down();
   }
   CHECK(failures == 0);
+}
+
+TEST_CASE("Named and legacy numeric schema nullability values round trip", "[public_plan]")
+{
+  // Both source forms remain valid for existing C callers.
+  for (sirius_nullability nullable :
+       std::array<sirius_nullability, 4>{SIRIUS_FIELD_REQUIRED, SIRIUS_FIELD_NULLABLE, 0u, 1u}) {
+    const sirius_field field = {"id", 2, SIRIUS_TYPE_INT64, nullable};
+    sirius_schema* raw       = nullptr;
+    REQUIRE(sirius_schema_create(&field, 1, &raw, nullptr) == SIRIUS_SUCCESS);
+    schema_handle fields(raw, sirius_schema_release);
+    sirius_field inspected{};
+    REQUIRE(sirius_schema_field(fields.get(), 0, &inspected, nullptr) == SIRIUS_SUCCESS);
+    CHECK(inspected.nullable == nullable);
+    auto source = scan(fields.get());
+    CHECK(sirius_expression_nullable(column(source.get(), 0).get()) == nullable);
+  }
+  // 256 and 257 would become valid 0/1 if narrowed to a byte before validation.
+  for (sirius_nullability invalid : {2u, 256u, 257u, std::numeric_limits<uint32_t>::max()}) {
+    const sirius_field field = {"id", 2, SIRIUS_TYPE_INT64, invalid};
+    sirius_schema* out       = reinterpret_cast<sirius_schema*>(uintptr_t{1});
+    sirius_error* error      = nullptr;
+    CHECK(sirius_schema_create(&field, 1, &out, &error) == SIRIUS_INVALID_ARGUMENT);
+    CHECK(out == nullptr);
+    REQUIRE(error != nullptr);
+    CHECK(sirius_error_message_size(error) > 0);
+    sirius_error_destroy(error);
+  }
 }

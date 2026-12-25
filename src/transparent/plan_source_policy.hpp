@@ -34,7 +34,8 @@ enum class byte_source_class : uint8_t {
   duckdb_native,
   stream,
   unclassified,
-  native_reader
+  native_reader,
+  declared_scan
 };
 struct scan_source_policy {
   std::string function_name;

@@ -19,10 +19,7 @@
 #include <utility>
 
 namespace simpatico {
-namespace {
 
-// Retag a decoded column with its stored logical type when only the interpretation of identical
-// bits differs, for example the INT64 storage of a DECIMAL64 column. No bytes change.
 std::unique_ptr<cudf::column> restore_type(std::unique_ptr<cudf::column> column,
                                            cudf::data_type stored)
 {
@@ -35,8 +32,6 @@ std::unique_ptr<cudf::column> restore_type(std::unique_ptr<cudf::column> column,
   return std::make_unique<cudf::column>(
     stored, rows, std::move(*contents.data), std::move(mask), nulls, std::move(contents.children));
 }
-
-}  // namespace
 
 //===----------------------------------------------------------------------===//
 // decode_frame

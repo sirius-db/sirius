@@ -34,9 +34,16 @@ pub type sirius_data_type = u32;
 pub const SIRIUS_TYPE_BOOLEAN: _bindgen_ty_2 = 1;
 pub const SIRIUS_TYPE_INT64: _bindgen_ty_2 = 2;
 pub type _bindgen_ty_2 = ::core::ffi::c_uint;
+/** Fixed-width schema-field nullability. SIRIUS_FIELD_REQUIRED requires a value in every row;
+ SIRIUS_FIELD_NULLABLE permits SQL NULL values. The values remain 0 and 1 for compatibility with
+ existing descriptors. Unknown values are rejected by schema construction.*/
+pub type sirius_nullability = u32;
+pub const SIRIUS_FIELD_REQUIRED: _bindgen_ty_3 = 0;
+pub const SIRIUS_FIELD_NULLABLE: _bindgen_ty_3 = 1;
+pub type _bindgen_ty_3 = ::core::ffi::c_uint;
 /** Borrowed field descriptor. Names are nonempty UTF-8 without NUL and must be unique
- within a schema by byte equality (case-sensitive). nullable is exactly 0 or 1. Factories copy
- names; inspection borrows them.
+ within a schema by byte equality (case-sensitive). nullable is SIRIUS_FIELD_REQUIRED or
+ SIRIUS_FIELD_NULLABLE. Factories copy names; inspection borrows them.
  @par Thread safety
  Concurrent reads are allowed; do not mutate a descriptor or its name during a call.*/
 #[repr(C)]
@@ -44,7 +51,7 @@ pub struct sirius_field {
     pub name: *const ::core::ffi::c_char,
     pub name_size: usize,
     pub type_: sirius_data_type,
-    pub nullable: u32,
+    pub nullable: sirius_nullability,
 }
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
@@ -65,19 +72,19 @@ const _: () = {
 };
 /// Fixed-width physical operator kind. Zero is reserved for null-handle inspection.
 pub type sirius_plan_node_kind = u32;
-pub const SIRIUS_NODE_PARQUET_SCAN: _bindgen_ty_3 = 1;
-pub const SIRIUS_NODE_FILTER: _bindgen_ty_3 = 2;
-pub const SIRIUS_NODE_OUTPUT: _bindgen_ty_3 = 12;
-pub type _bindgen_ty_3 = ::core::ffi::c_uint;
+pub const SIRIUS_NODE_PARQUET_SCAN: _bindgen_ty_4 = 1;
+pub const SIRIUS_NODE_FILTER: _bindgen_ty_4 = 2;
+pub const SIRIUS_NODE_OUTPUT: _bindgen_ty_4 = 12;
+pub type _bindgen_ty_4 = ::core::ffi::c_uint;
 /// Fixed-width comparison selector. Comparisons do not implicitly coerce types.
 pub type sirius_comparison = u32;
-pub const SIRIUS_COMPARISON_EQUAL: _bindgen_ty_4 = 0;
-pub const SIRIUS_COMPARISON_NOT_EQUAL: _bindgen_ty_4 = 1;
-pub const SIRIUS_COMPARISON_LESS: _bindgen_ty_4 = 2;
-pub const SIRIUS_COMPARISON_LESS_EQUAL: _bindgen_ty_4 = 3;
-pub const SIRIUS_COMPARISON_GREATER: _bindgen_ty_4 = 4;
-pub const SIRIUS_COMPARISON_GREATER_EQUAL: _bindgen_ty_4 = 5;
-pub type _bindgen_ty_4 = ::core::ffi::c_uint;
+pub const SIRIUS_COMPARISON_EQUAL: _bindgen_ty_5 = 0;
+pub const SIRIUS_COMPARISON_NOT_EQUAL: _bindgen_ty_5 = 1;
+pub const SIRIUS_COMPARISON_LESS: _bindgen_ty_5 = 2;
+pub const SIRIUS_COMPARISON_LESS_EQUAL: _bindgen_ty_5 = 3;
+pub const SIRIUS_COMPARISON_GREATER: _bindgen_ty_5 = 4;
+pub const SIRIUS_COMPARISON_GREATER_EQUAL: _bindgen_ty_5 = 5;
+pub type _bindgen_ty_5 = ::core::ffi::c_uint;
 pub const SIRIUS_BINDGEN_ABI_VERSION: u32 = 0;
 unsafe extern "C" {
     /** Acquire another owning reference without allocating. A null handle is allowed.
@@ -174,7 +181,7 @@ unsafe extern "C" {
     ) -> sirius_status;
     /** Copy a nonempty array of fields into an owned schema. fields and out_schema must not be NULL.
  ```c
- sirius_field field = {"id", 2, SIRIUS_TYPE_INT64, 1};
+ sirius_field field = {"id", 2, SIRIUS_TYPE_INT64, SIRIUS_FIELD_NULLABLE};
  sirius_schema *schema = NULL;
  sirius_status status = sirius_schema_create(&field, 1, &schema, NULL);
  ```*/

@@ -428,7 +428,7 @@ scan::filtered_table arrow_import_ingestible::materialize_metadata_to_table(
     // Test-owned retention is allowed only after a real successful barrier.
     if (status == cudaSuccess) scan::detail::no_retirement_faults::retain(imported);
     imported.release();
-    std::rethrow_exception(unjoined);
+    sirius::rethrow_unjoined(unjoined, status, sirius::gpu_completion_point::scan_read);
   };
   try {
     if (arrow.rootless()) {

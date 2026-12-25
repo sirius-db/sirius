@@ -76,7 +76,8 @@ void pipelineable_operator_data::adopt_row_identity(pipelineable_operator_data c
       "pipelineable_operator_data: a row-preserving replacement must replace each batch in place");
   }
   if (auto const device = source.get_preferred_device_id()) { set_preferred_device_id(*device); }
-  _position = source._position;
+  _position         = source._position;
+  _whole_row_groups = source._whole_row_groups;
   // The replacement holds the same rows for the same consumer, so it is read the same way.
   _materialize_on_gpu = source._materialize_on_gpu;
   _replaced_batch_ids.clear();
@@ -193,7 +194,8 @@ void pipelineable_operator_data::prepare_for_processing(
       // cross-GPU clone.
       if (std::optional<pipeline::lock_and_prepare_batch_result> maybe_result =
             _materialize_on_gpu
-              ? pipeline::lock_and_prepare_batch(batch, requested_memory_space, stream)
+              ? pipeline::lock_and_prepare_batch(
+                  batch, requested_memory_space, stream, preparation_stop())
               : pipeline::lock_batch_in_place(batch, requested_memory_space, stream)) {
         std::visit(
           cucascade::utils::overloaded{
@@ -222,18 +224,31 @@ void pipelineable_operator_data::prepare_for_processing(
           static_cast<int>(batch->get_state()));
       }
     } catch (const rmm::out_of_memory&) {
-      SIRIUS_LOG_ERROR(
-        "pipelineable_operator_data: OOM at batch {} preparing for processing, state: {}",
-        batch->get_batch_id(),
-        static_cast<int>(batch->get_state()));
+      // A diagnostic that throws must not replace the exception being rethrown.
+      log::log_noexcept([&] {
+        SIRIUS_LOG_ERROR(
+          "pipelineable_operator_data: OOM at batch {} preparing for processing, state: {}",
+          batch->get_batch_id(),
+          static_cast<int>(batch->get_state()));
+      });
+      throw;
+    } catch (const sirius::wait_stopped& e) {
+      // The query already failed or was cancelled; this task only stopped waiting for a batch.
+      log::log_noexcept([&] {
+        SIRIUS_LOG_DEBUG("pipelineable_operator_data: stopped preparing batch {}: {}",
+                         batch->get_batch_id(),
+                         e.what());
+      });
       throw;
     } catch (const std::exception& e) {
-      SIRIUS_LOG_ERROR(
-        "pipelineable_operator_data: Unknown error at batch {} preparing for processing, "
-        "state: {}: {}",
-        batch->get_batch_id(),
-        static_cast<int>(batch->get_state()),
-        e.what());
+      log::log_noexcept([&] {
+        SIRIUS_LOG_ERROR(
+          "pipelineable_operator_data: Unknown error at batch {} preparing for processing, "
+          "state: {}: {}",
+          batch->get_batch_id(),
+          static_cast<int>(batch->get_state()),
+          e.what());
+      });
       throw;
     }
   }

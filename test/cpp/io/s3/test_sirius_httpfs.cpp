@@ -716,7 +716,7 @@ void check_footer_cache_fallback(std::optional<bool> policy, std::string const& 
   if (shape == "large_footer") {
     CHECK(std::find(ranges.begin(), ranges.end(), "bytes=-8") != ranges.end());
   }
-  if (!policy.value_or(false)) { CHECK(httpfs_cached_bytes(fixture.con, uri) == 0); }
+  if (!policy.value_or(true)) { CHECK(httpfs_cached_bytes(fixture.con, uri) == 0); }
   WARN("footer-cache shape=" << shape
                              << " policy=" << (policy ? (*policy ? "true" : "false") : "default")
                              << " GETs=" << ranges.size() << " HEADs=" << server.head_count()
@@ -734,13 +734,13 @@ TEST_CASE("Sirius filesystem deadline probe reaches LIST binds and Parquet delet
   check_footer_cache_consumers(bypass, validate, statistics, footer_cache_fixture_mode::probe);
 }
 
-TEST_CASE("Sirius HTTPFS bypasses cached bytes by default and preserves validators",
+TEST_CASE("Sirius HTTPFS keeps cached bytes by default and preserves validators",
           "[.][s3][integration][filesystem][footer_defaults]")
 {
   auto const validate   = GENERATE(false, true);
   auto const statistics = GENERATE(false, true);
   check_footer_cache_consumers(
-    true, validate, statistics, footer_cache_fixture_mode::engine_default);
+    false, validate, statistics, footer_cache_fixture_mode::engine_default);
 }
 
 TEST_CASE("Sirius HTTPFS startup cache policy governs bind and delete reads",
@@ -752,7 +752,7 @@ TEST_CASE("Sirius HTTPFS startup cache policy governs bind and delete reads",
   check_footer_cache_consumers(bypass, validate, statistics, footer_cache_fixture_mode::configured);
 }
 
-TEST_CASE("Sirius HTTPFS reads fallback footer shapes without retaining bytes by default",
+TEST_CASE("Sirius HTTPFS reads fallback footer shapes with the default cache policy",
           "[.][s3][integration][filesystem][footer_defaults]")
 {
   auto const shape = std::string(GENERATE("large_footer", "no_list_size", "unusable_suffix"));

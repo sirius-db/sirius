@@ -305,11 +305,11 @@ class s3_tpch_suite {
   void compare_query(sirius::test::tpch_query_spec const& query)
   {
     auto const before = sirius::test::get_transparent_execution_stats(*gpu_connection_);
-    auto gpu_result   = run_gpu_query(std::string{query.sql});
+    auto gpu_result   = run_gpu_query(query.sql());
     auto const after  = sirius::test::get_transparent_execution_stats(*gpu_connection_);
     sirius::test::require_transparent_execution_delta(before, after, 1, 0, 1);
 
-    auto cpu_result = cpu_connection_.Query(std::string{query.sql});
+    auto cpu_result = cpu_connection_.Query(query.sql());
     REQUIRE(cpu_result);
     if (cpu_result->HasError()) UNSCOPED_INFO(cpu_result->GetError());
     REQUIRE_FALSE(cpu_result->HasError());

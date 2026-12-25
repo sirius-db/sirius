@@ -85,6 +85,7 @@ set(TEST_SOURCES
     test/cpp/exchange/test_exchange_nixl.cpp
     test/cpp/exchange/test_exchange_operators.cpp
     test/cpp/exchange/test_exchange_path.cpp
+    test/cpp/exchange/test_exchange_plan_ends.cpp
     test/cpp/exchange/test_exchange_plan_reuse.cpp
     test/cpp/exchange/test_exchange_query_windows.cpp
     test/cpp/exchange/test_exchange_service_behavior.cpp
@@ -94,6 +95,7 @@ set(TEST_SOURCES
     test/cpp/exec/test_batch_stream.cpp
     test/cpp/exec/test_bounded_thread_pool.cpp
     test/cpp/exec/test_inspectable_mpsc.cpp
+    test/cpp/exec/test_gpu_completion_lifetime.cpp
     test/cpp/exec/test_query_lifecycle_registry.cpp
     test/cpp/exec/test_query_admission.cpp
     test/cpp/exec/test_scoped_dispatcher.cpp
@@ -151,6 +153,7 @@ set(TEST_SOURCES
     test/cpp/expression_evaluator/test_nonduckdb_frontend_proof.cpp
     test/cpp/helper/test_column_data_buffer.cpp
     test/cpp/helper/test_cudf_utils.cpp
+    test/cpp/helper/test_database_bound_collection.cpp
     test/cpp/helper/test_dictionary_carrier.cpp
     test/cpp/helper/test_logical_type.cpp
     test/cpp/helper/test_numeric_narrowing.cpp
@@ -482,6 +485,8 @@ set(TEST_SOURCES
     test/cpp/scan/test_gpu_decode_strings.cpp
     test/cpp/scan/test_host_keep_mask.cpp
     test/cpp/scan/test_key_range_pruning.cpp
+    test/cpp/scan/test_lake_scan_request.cpp
+    test/cpp/scan/test_lake_scan_source.cpp
     test/cpp/scan/test_gpu_native_decode.cpp
     test/cpp/scan/test_owning_table_view.cpp
     test/cpp/scan/test_parquet_byte_range.cpp

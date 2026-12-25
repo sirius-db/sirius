@@ -44,6 +44,7 @@
 #include "planner/query.hpp"
 #include "scan_manager/late_mat_resolver.hpp"
 #include "scan_manager/preparation_ledger.hpp"
+#include "scan_manager/query_running_check.hpp"
 #include "scan_manager/round_robin_strategy.hpp"
 #include "sirius_config.hpp"
 #include "sirius_context.hpp"
@@ -1640,6 +1641,10 @@ parquet_bind_result sirius_scan_manager::describe_parquet(std::string const& uri
 std::shared_ptr<cudf::io::parquet::FileMetaData const> sirius_scan_manager::parquet_footer(
   std::string const& uri, s3_config_snapshot const* planned)
 {
+  // A planned configuration that no path maps to any more gets a new, uncached context on every
+  // call (see ioctx_for_type). The proof that reads these footers is optional, so it does without
+  // this one rather than build a context per file.
+  if (planned != nullptr && !_s3_configs.contains(planned->id)) { return nullptr; }
   auto const cache_key = normalize_path(uri);
   auto const io_ctx    = ioctx_for_path(uri, planned);
   if (!io_ctx) { return nullptr; }
@@ -1685,17 +1690,11 @@ void sirius_scan_manager::prepare_for_query(
   // Open/validate all bound provider transactions before any scan can hold a native
   // checkpoint key. A later provider must not start its backend behind a forced checkpoint
   // waiting on an earlier scan's key. Keep this pass before cache matching as well.
+  auto check_running = [&] {
+    check_query_running(_query_lifecycle, query_id, completion.get(), interrupted);
+  };
   auto check_preflight = [&] {
-    if (completion) {
-      if (auto error = completion->terminal_error()) { std::rethrow_exception(error); }
-    }
-    if (interrupted && interrupted()) {
-      if (completion) {
-        completion->report_error(std::make_exception_ptr(duckdb::InterruptException()));
-        if (auto error = completion->terminal_error()) { std::rethrow_exception(error); }
-      }
-      throw duckdb::InterruptException();
-    }
+    check_running();
     if (checkpoint_key_count(query_id) != 0) {
       throw std::logic_error("provider preflight requires an attempt without checkpoint keys");
     }
@@ -2020,8 +2019,11 @@ void sirius_scan_manager::prepare_for_query(
     }
   }
   if (!state->pending_mvcc_mask_jobs.empty()) {
-    run_mvcc_mask_jobs(
-      state->pending_mvcc_mask_jobs, *state->dispatcher, _reservation_manager, *_topology_index);
+    run_mvcc_mask_jobs(state->pending_mvcc_mask_jobs,
+                       *state->dispatcher,
+                       _reservation_manager,
+                       *_topology_index,
+                       check_running);
   }
   if (mvcc_mask_cache_enabled()) {
     // Only writer-free builds whose snapshot covers every existing commit qualify.
@@ -2054,7 +2056,8 @@ void sirius_scan_manager::prepare_for_query(
                           *state->dispatcher,
                           _reservation_manager,
                           *_topology_index,
-                          delta_gpu_ids);
+                          delta_gpu_ids,
+                          check_running);
   }
 
   // Provider handoff, deferred to behind the mask run so ownership is a
@@ -3156,18 +3159,29 @@ bool sirius_scan_manager::holds_any_checkpoint_key() const noexcept
 
 void sirius_scan_manager::start() {}
 
-void sirius_scan_manager::stop()
+void sirius_scan_manager::stop_workers()
 {
-  // Every query's scan work must be off the pool before the pool stops: a sequencer parked on
-  // a dequeue that will never be satisfied would otherwise never return.
-  // Requires the runtime owner to prevent new queries and finish preparation construction.
-  // Concurrent prepare/stop is outside this manager shutdown contract.
-  reset_all();
+  // Runtime admission must be closed before taking this snapshot. Retain providers while the
+  // caller checks GPU completion; host worker retirement alone is insufficient.
+  std::vector<std::shared_ptr<query_scan_manager_state>> states;
+  {
+    std::lock_guard lock(_query_states_mutex);
+    for (auto const& [id, state] : _query_states)
+      states.push_back(state);
+  }
+  for (auto const& state : states)
+    state->drain();
   _coordinators.stop();
-  _native_readers.stop();  // Every accepted reader has closed and returned its lease.
+  _native_readers.stop();
   _thread_pool.stop();
   // Before any ioctx is released: the sampler polls the uring ioctx's reactors.
   if (_uring_gauges_sampler) { _uring_gauges_sampler->stop(); }
+}
+
+void sirius_scan_manager::stop()
+{
+  stop_workers();
+  reset_all();
 }
 
 namespace {

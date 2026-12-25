@@ -18,6 +18,7 @@
 // the writer does not hand to Meld.
 
 #include "catch.hpp"
+#include "cudf/bitmask_buffer.hpp"
 #include "meld/meld_plan_writer.hpp"
 #include "meld/meld_unit.hpp"
 
@@ -29,13 +30,19 @@
 #include <cudf/utilities/default_stream.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
+#include <rmm/error.hpp>
+#include <rmm/mr/limiting_resource_adaptor.hpp>
+
+#include <cuda/memory_resource>
 #include <cuda_runtime_api.h>
 
 #include <cstdint>
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -100,7 +107,7 @@ struct filtered_aggregates {
     chain.input_types = {f64, f64};
     chain.steps.emplace_back(sirius::meld::meld_chain::filter{filter.get()});
     chain.steps.emplace_back(sirius::meld::meld_chain::projection{{first.get(), second.get()}});
-    chain.partials = {{kind::sum, 1}, {kind::count_star}, {kind::min, 1}, {kind::max, 0}};
+    chain.aggregate = {{}, {{kind::sum, 1}, {kind::count_star}, {kind::min, 1}, {kind::max, 0}}};
     return chain;
   }
 };
@@ -143,7 +150,7 @@ struct q6 {
     auto partials = sirius::meld::partials_of({&sum, &count, &avg}, why);
     INFO(why);
     REQUIRE(partials);
-    chain.partials = std::move(*partials);
+    chain.aggregate = {{}, std::move(*partials)};
     return chain;
   }
 };
@@ -171,7 +178,12 @@ std::unique_ptr<cudf::column> longs(std::vector<std::optional<std::int64_t>> con
              data.data(),
              data.size() * sizeof(std::int64_t),
              cudaMemcpyHostToDevice);
-  rmm::device_buffer device_mask(mask.data(), mask.size() * sizeof(cudf::bitmask_type), stream);
+  auto device_mask =
+    cudf::create_null_mask(column->size(), cudf::mask_state::UNINITIALIZED, stream);
+  cudaMemcpy(device_mask.data(),
+             mask.data(),
+             mask.size() * sizeof(cudf::bitmask_type),
+             cudaMemcpyHostToDevice);
   column->set_null_mask(std::move(device_mask), nulls);
   stream.sync();
   return column;
@@ -226,7 +238,7 @@ std::unique_ptr<cudf::column> decimals(std::vector<std::int64_t> const& unscaled
 }
 
 /// A null mask with a bit set for each row @p valid says holds a value, and how many do not.
-std::pair<rmm::device_buffer, cudf::size_type> null_mask_of(std::vector<bool> const& valid)
+std::pair<sirius::bitmask_buffer, cudf::size_type> null_mask_of(std::vector<bool> const& valid)
 {
   std::vector<cudf::bitmask_type> mask(
     cudf::bitmask_allocation_size_bytes(valid.size()) / sizeof(cudf::bitmask_type), 0);
@@ -238,8 +250,13 @@ std::pair<rmm::device_buffer, cudf::size_type> null_mask_of(std::vector<bool> co
       ++nulls;
     }
   }
-  auto stream = cudf::get_default_stream();
-  rmm::device_buffer device_mask(mask.data(), mask.size() * sizeof(cudf::bitmask_type), stream);
+  auto stream      = cudf::get_default_stream();
+  auto device_mask = cudf::create_null_mask(
+    static_cast<cudf::size_type>(valid.size()), cudf::mask_state::UNINITIALIZED, stream);
+  cudaMemcpy(device_mask.data(),
+             mask.data(),
+             mask.size() * sizeof(cudf::bitmask_type),
+             cudaMemcpyHostToDevice);
   stream.sync();
   return {std::move(device_mask), nulls};
 }
@@ -427,7 +444,7 @@ TEST_CASE("write_meld_plan writes a Q6 of decimals that Meld runs", "[meld_plan_
   chain.input_types = {money, money, money};
   chain.steps.emplace_back(sirius::meld::meld_chain::filter{&filter});
   chain.steps.emplace_back(sirius::meld::meld_chain::projection{{&revenue}});
-  chain.partials = {{kind::sum, 0}};
+  chain.aggregate = {{}, {{kind::sum, 0}}};
   std::string why;
   auto plan = sirius::meld::write_meld_plan(chain, why);
   INFO(why);
@@ -463,7 +480,7 @@ TEST_CASE("write_meld_plan says why it refuses a decimal literal of another scal
   sirius::meld::meld_chain chain;
   chain.input_types = {money};
   chain.steps.emplace_back(sirius::meld::meld_chain::filter{filter.get()});
-  chain.partials = {{kind::sum, 0}};
+  chain.aggregate = {{}, {{kind::sum, 0}}};
   std::string why;
   CHECK_FALSE(sirius::meld::write_meld_plan(chain, why));
   CHECK(why.find("decimal literal of scale 1") != std::string::npos);
@@ -473,7 +490,7 @@ TEST_CASE("write_meld_plan does not hand Meld an integer sum", "[meld_plan_write
 {
   sirius::meld::meld_chain chain;
   chain.input_types = {logical_type::make(type_id::INTEGER)};
-  chain.partials    = {{kind::sum, 0}};
+  chain.aggregate   = {{}, {{kind::sum, 0}}};
   std::string why;
   CHECK_FALSE(sirius::meld::write_meld_plan(chain, why));
   CHECK(why.find("floating point") != std::string::npos);
@@ -489,7 +506,7 @@ TEST_CASE("write_meld_plan does not hand Meld a physical carrier", "[meld_plan_w
   sirius::meld::meld_chain chain;
   chain.input_types = {logical_type::make(type_id::SMALLINT)};
   chain.steps.emplace_back(sirius::meld::meld_chain::projection{{&restored}});
-  chain.partials = {{kind::count_star}};
+  chain.aggregate = {{}, {{kind::count_star}}};
   std::string why;
   CHECK_FALSE(sirius::meld::write_meld_plan(chain, why));
   CHECK(why.find("carrier") != std::string::npos);
@@ -502,8 +519,7 @@ TEST_CASE("write_meld_plan writes a grouped aggregate that Meld runs", "[meld_pl
   sirius::meld::meld_chain chain;
   chain.input_types = {f64, logical_type::make(type_id::BIGINT)};
   chain.steps.emplace_back(sirius::meld::meld_chain::filter{filter.get()});
-  chain.keys     = {1};
-  chain.partials = {{kind::sum, 0}, {kind::count_star}, {kind::max, 0}};
+  chain.aggregate = {{1}, {{kind::sum, 0}, {kind::count_star}, {kind::max, 0}}};
   std::string why;
   auto plan = sirius::meld::write_meld_plan(chain, why);
   INFO(why);
@@ -550,8 +566,7 @@ TEST_CASE("write_meld_plan does not hand Meld a floating point key", "[meld_plan
 {
   sirius::meld::meld_chain chain;
   chain.input_types = {f64};
-  chain.keys        = {0};
-  chain.partials    = {{kind::count_star}};
+  chain.aggregate   = {{0}, {{kind::count_star}}};
   std::string why;
   CHECK_FALSE(sirius::meld::write_meld_plan(chain, why));
   CHECK(why.find("floating point key") != std::string::npos);
@@ -563,8 +578,7 @@ TEST_CASE("write_meld_plan writes a grouping by strings that Meld runs", "[meld_
   auto const varchar = logical_type::make(type_id::VARCHAR);
   sirius::meld::meld_chain chain;
   chain.input_types = {f64, varchar, varchar};
-  chain.keys        = {1, 2};
-  chain.partials    = {{kind::sum, 0}};
+  chain.aggregate   = {{1, 2}, {{kind::sum, 0}}};
   std::string why;
   auto plan = sirius::meld::write_meld_plan(chain, why);
   INFO(why);
@@ -603,8 +617,7 @@ TEST_CASE("meld_unit reads strings cuDF holds through 64-bit offsets", "[meld_pl
   auto const varchar = logical_type::make(type_id::VARCHAR);
   sirius::meld::meld_chain chain;
   chain.input_types = {f64, varchar};
-  chain.keys        = {1};
-  chain.partials    = {{kind::sum, 0}};
+  chain.aggregate   = {{1}, {{kind::sum, 0}}};
   std::string why;
   auto plan = sirius::meld::write_meld_plan(chain, why);
   INFO(why);
@@ -633,11 +646,17 @@ TEST_CASE("meld_unit reads strings cuDF holds through 64-bit offsets", "[meld_pl
              cudaMemcpyHostToDevice);
   stream.sync();
   auto flag =
-    cudf::make_strings_column(3, std::move(offsets_column), std::move(chars_buffer), 0, {});
+    cudf::make_strings_column(3,
+                              std::move(offsets_column),
+                              std::move(chars_buffer),
+                              0,
+                              cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream));
   auto x = doubles({64.0, 1.0, 2.0});
   // Past the first row, so that the offsets are read from where the batch starts in them.
-  auto const batch = cudf::slice(cudf::table_view({x->view(), flag->view()}), {1, 3}).front();
-  auto answer      = unit->run(batch, stream, cudf::get_current_device_resource_ref());
+  auto const batch =
+    cudf::slice(cudf::table_view(std::vector<cudf::column_view>{x->view(), flag->view()}), {1, 3})
+      .front();
+  auto answer = unit->run(batch, stream, cudf::get_current_device_resource_ref());
 
   auto flags = host_strings(answer->view().column(0));
   auto sums  = host_values<double>(answer->view().column(1));
@@ -647,6 +666,123 @@ TEST_CASE("meld_unit reads strings cuDF holds through 64-bit offsets", "[meld_pl
     groups[flags[row]] = *sums[row];
   }
   CHECK(groups == std::map<std::optional<std::string>, double>{{"A", 1.0}, {"NO", 2.0}});
+}
+
+TEST_CASE("write_meld_plan writes rows of strings that Meld answers", "[meld_plan_writer]")
+{
+  // SELECT flag, x * x WHERE x < 20, over (x, flag).
+  auto const varchar = logical_type::make(type_id::VARCHAR);
+  auto filter        = less_than(ref(0), literal(20.0));
+  auto flag_of       = ref(1, varchar);
+  std::vector<std::unique_ptr<ast::node>> factors;
+  factors.push_back(ref(0));
+  factors.push_back(ref(0));
+  auto square = std::make_unique<ast::node>(
+    ast::function_call(sirius::function_id::mul, std::move(factors), f64));
+  sirius::meld::meld_chain chain;
+  chain.input_types = {f64, varchar};
+  chain.steps.emplace_back(sirius::meld::meld_chain::filter{filter.get()});
+  chain.steps.emplace_back(sirius::meld::meld_chain::projection{{flag_of.get(), square.get()}});
+  std::string why;
+  auto plan = sirius::meld::write_meld_plan(chain, why);
+  INFO(why);
+  REQUIRE(plan);
+  CHECK(plan->text.find("meld.aggregate") == std::string::npos);
+
+  auto unit = sirius::meld::meld_unit::check(plan->text, plan->column_names, why);
+  INFO(plan->text);
+  INFO(why);
+  REQUIRE(unit);
+  CHECK(unit->answer_types() ==
+        std::vector<cudf::data_type>{cudf::data_type{cudf::type_id::STRING},
+                                     cudf::data_type{cudf::type_id::FLOAT64}});
+
+  auto x    = doubles({1.0, 2.0, 4.0, 8.0, 16.0, 32.0});
+  auto flag = strings({"A", "N", "longer than eight", std::nullopt, "N", "F"});
+  cudf::table_view batch({x->view(), flag->view()});
+  auto answer =
+    unit->run(batch, cudf::get_default_stream(), cudf::get_current_device_resource_ref());
+
+  using row    = std::pair<std::optional<std::string>, std::optional<double>>;
+  auto flags   = host_strings(answer->view().column(0));
+  auto squares = host_values<double>(answer->view().column(1));
+  REQUIRE(flags.size() == squares.size());
+  std::multiset<row> rows;
+  for (std::size_t at = 0; at < flags.size(); ++at) {
+    rows.insert({flags[at], squares[at]});
+  }
+  CHECK(rows ==
+        std::multiset<row>{
+          {"A", 1.0}, {"N", 4.0}, {"longer than eight", 16.0}, {std::nullopt, 64.0}, {"N", 256.0}});
+}
+
+TEST_CASE("write_meld_plan writes an inner join that Meld runs", "[meld_plan_writer]")
+{
+  // SELECT x, y, x + y FROM batch JOIN build ON batch.k = build.k AND x < y, over (k, x) and
+  // (k, y).
+  auto const i64 = logical_type::make(type_id::BIGINT);
+  sirius::join_condition same_key{ref(0, i64), ref(0, i64), sirius::comparison_type::equal};
+  sirius::join_condition below{ref(1), ref(1), sirius::comparison_type::lt};
+  std::vector<std::unique_ptr<ast::node>> terms;
+  terms.push_back(ref(0));
+  terms.push_back(ref(1));
+  auto x_of  = ref(0);
+  auto y_of  = ref(1);
+  auto total = std::make_unique<ast::node>(
+    ast::function_call(sirius::function_id::add, std::move(terms), f64));
+  sirius::meld::meld_chain chain;
+  chain.input_types = {i64, f64};
+  chain.join        = {{i64, f64}, {&same_key, &below}, {1}, {1}};
+  chain.steps.emplace_back(
+    sirius::meld::meld_chain::projection{{x_of.get(), y_of.get(), total.get()}});
+  std::string why;
+  auto plan = sirius::meld::write_meld_plan(chain, why);
+  INFO(why);
+  REQUIRE(plan);
+
+  auto unit =
+    sirius::meld::meld_unit::check(plan->text, plan->column_names, plan->build_column_names, why);
+  INFO(plan->text);
+  INFO(why);
+  REQUIRE(unit);
+
+  auto probe_keys = longs({1, 2, 2, 3, std::nullopt, 5});
+  auto x          = doubles({10.0, 20.0, 30.0, 40.0, 50.0, 60.0});
+  auto build_keys = longs({2, 3, 3, std::nullopt, 7});
+  auto y          = doubles({25.0, 45.0, 35.0, 99.0, 1.0});
+  cudf::table_view batch({probe_keys->view(), x->view()});
+  cudf::table_view build({build_keys->view(), y->view()});
+  auto answer =
+    unit->run(batch, build, cudf::get_default_stream(), cudf::get_current_device_resource_ref());
+
+  using row = std::tuple<std::optional<double>, std::optional<double>, std::optional<double>>;
+  auto xs   = host_values<double>(answer->view().column(0));
+  auto ys   = host_values<double>(answer->view().column(1));
+  auto sums = host_values<double>(answer->view().column(2));
+  REQUIRE(xs.size() == ys.size());
+  REQUIRE(xs.size() == sums.size());
+  std::multiset<row> rows;
+  for (std::size_t at = 0; at < xs.size(); ++at) {
+    rows.insert({xs[at], ys[at], sums[at]});
+  }
+  CHECK(rows == std::multiset<row>{{20.0, 25.0, 45.0}, {40.0, 45.0, 85.0}});
+
+  rmm::mr::limiting_resource_adaptor buffer{
+    ::cuda::mr::any_device_resource{cudf::get_current_device_resource_ref()}, 1};
+  CHECK_THROWS_AS(
+    unit->build(build, cudf::get_default_stream(), ::cuda::mr::device_resource_ref{buffer}),
+    rmm::out_of_memory);
+}
+
+TEST_CASE("write_meld_plan does not hand Meld a join it would not hash", "[meld_plan_writer]")
+{
+  sirius::join_condition same{ref(0), ref(0), sirius::comparison_type::equal};
+  sirius::meld::meld_chain chain;
+  chain.input_types = {f64};
+  chain.join        = {{f64}, {&same}, {0}, {0}};
+  std::string why;
+  CHECK_FALSE(sirius::meld::write_meld_plan(chain, why));
+  CHECK(why == "Meld hashes a join on integer and date keys only");
 }
 
 TEST_CASE("write_meld_plan writes the string and date predicates of TPC-H that Meld runs",
@@ -729,8 +865,9 @@ TEST_CASE("write_meld_plan writes the string and date predicates of TPC-H that M
     projected.expressions.push_back(projection.get());
   }
   chain.steps.emplace_back(std::move(projected));
+  chain.aggregate.emplace();
   for (std::uint32_t column = 0; column < projections.size(); ++column) {
-    chain.partials.push_back({kind::sum, column});
+    chain.aggregate->partials.push_back({kind::sum, column});
   }
   std::string why;
   auto plan = sirius::meld::write_meld_plan(chain, why);

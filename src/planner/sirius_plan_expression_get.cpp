@@ -18,6 +18,7 @@
 #include "duckdb/execution/expression_executor.hpp"
 #include "duckdb/execution/physical_plan_generator.hpp"
 #include "duckdb/planner/operator/logical_expression_get.hpp"
+#include "helper/database_bound_collection.hpp"
 #include "helper/type_conversions.hpp"
 #include "log/logging.hpp"
 #include "op/sirius_physical_column_data_scan.hpp"
@@ -33,8 +34,9 @@ sirius_physical_plan_generator::create_plan(duckdb::LogicalExpressionGet& op)
 
   auto& allocator = duckdb::Allocator::Get(context);
 
-  // Evaluate all constant expressions and materialize into a ColumnDataCollection.
-  auto collection = duckdb::make_uniq<duckdb::ColumnDataCollection>(context, op.types);
+  // Evaluate all constant expressions and materialize into a ColumnDataCollection. The plan can
+  // outlive the database after unconfirmed GPU completion, so bind the blocks to its lifetime.
+  auto collection = sirius::make_database_bound_collection(context, op.types);
 
   duckdb::DataChunk chunk;
   chunk.Initialize(allocator, op.types);

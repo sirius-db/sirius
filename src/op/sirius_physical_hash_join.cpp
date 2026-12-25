@@ -64,6 +64,10 @@
 #include "sirius/exception.hpp"
 #include "telemetry/nvtx.hpp"
 
+#ifdef SIRIUS_WITH_MELD_UNITS
+#include "meld/meld_unit.hpp"
+#endif
+
 #include <rmm/cuda_device.hpp>
 #include <rmm/detail/error.hpp>
 #include <rmm/error.hpp>
@@ -3379,6 +3383,11 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::execute(const operator
                                                                   ::cuda::stream_ref stream)
 {
   nvtx_scoped_range nvtx_range{"sirius_physical_hash_join::execute"};
+#ifdef SIRIUS_WITH_MELD_UNITS
+  if (meld && _join_mode != HASH_JOIN_MODE::BUILD_PROBE) {
+    return meld->execute(input_data, stream, batch_telemetry());
+  }
+#endif
   auto& input               = dynamic_cast<const pipelineable_operator_data&>(input_data);
   const auto& input_batches = input.get_read_only_batches();
 
@@ -3597,6 +3606,19 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::execute(const operator
           std::to_string(this->get_operator_id()));
       }
       auto const& build_batch_ro = input_batches[1];
+#ifdef SIRIUS_WITH_MELD_UNITS
+      if (meld) {
+        // The slot's single writer, as below. Meld's table is charged to this task, not leased.
+        auto* const build_space = build_batch_ro.get_memory_space();
+        if (build_space != nullptr) { slot.device_id = build_space->get_device_id(); }
+        slot.kept_space  = build_space;
+        slot.build_table = build_batch_ro;
+        slot.meld_table  = meld->build(build_batch_ro, stream);
+        slot.build_state.store(BUILD_HASH_TABLE_STATE::BUILT, std::memory_order_release);
+        return meld->probe(
+          input_batches[0], build_batch_ro, *slot.meld_table, stream, batch_telemetry());
+      }
+#endif
       // Held for the table while the key copies ask for their lease: what the table itself
       // leases, by the batch's rows.
       auto build_keys_result =
@@ -3710,6 +3732,12 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::execute(const operator
       }
     }
     if (slot.build_state.load(std::memory_order_acquire) == BUILD_HASH_TABLE_STATE::BUILT) {
+#ifdef SIRIUS_WITH_MELD_UNITS
+      if (meld) {
+        return meld->probe(
+          input_batches[0], slot.build_table.value(), *slot.meld_table, stream, batch_telemetry());
+      }
+#endif
       // Hash table is built, we can process probe batches. The probe-side keys will be processed in
       // the same way as the mixed join path, but with an equality-only predicate.
       auto probe_keys_result =
@@ -4248,23 +4276,18 @@ void sirius_physical_hash_join::count_probe_matches(
 }
 
 std::unique_ptr<cudf::table> sirius_physical_hash_join::build_count_table(
-  rmm::device_uvector<std::int64_t>&& counts,
+  rmm::device_uvector<std::int64_t> counts,
   cudf::table_view const& build_view,
   ::cuda::stream_ref stream) const
 {
   fill_unmatched_counts(counts, _build_counts->unmatched_fill, stream);
   auto const rows = static_cast<cudf::size_type>(counts.size());
-  auto values =
-    std::make_unique<cudf::column>(cudf::data_type{cudf::type_id::INT64},
-                                   rows,
-                                   counts.release(),
-                                   cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream),
-                                   0);
   // Equal build keys, NULLs among them, make one group: P build rows each carry the key's count.
   cudf::groupby::groupby grouped(cudf::table_view({build_view.column(_build_counts->build_key)}),
                                  cudf::null_policy::INCLUDE);
   std::vector<cudf::groupby::aggregation_request> requests(1);
-  requests[0].values = values->view();
+  requests[0].values =
+    cudf::column_view{cudf::data_type{cudf::type_id::INT64}, rows, counts.data(), nullptr, 0};
   requests[0].aggregations.push_back(cudf::make_sum_aggregation<cudf::groupby_aggregation>());
   auto [keys, results] = grouped.aggregate(requests, stream);
   auto columns         = keys->release();
@@ -4450,6 +4473,7 @@ void sirius_physical_hash_join::on_finalize_operator()
         slot.built_table_cast_columns.clear();
         slot.build_matched.reset();
         slot.build_match_counts.reset();
+        slot.meld_table.reset();
       }
       slot.kept_build_batch.reset();
       slot.build_table = std::nullopt;
