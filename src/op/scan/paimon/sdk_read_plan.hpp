@@ -83,6 +83,7 @@ inline std::vector<column> schema(auto result)
       root->n_children < 0 || (root->n_children && !root->children))
     throw std::runtime_error("Invalid Paimon Arrow struct");
   std::vector<column> fields;
+  fields.reserve(root->n_children);
   std::set<int32_t> ids;
   std::set<std::string_view> names;
   for (int64_t i = 0; i < root->n_children; ++i) {

@@ -307,6 +307,7 @@ std::vector<paimon_plan_field> bind_fields(paimon_read_metadata const& m,
             !ids.empty() && ids.size() <= count,
           "Invalid Paimon field list");
   std::vector<paimon_plan_field> result;
+  all.reserve(count);
   result.reserve(ids.size());
   std::set<std::string> names;
   for (size_t i = 0; i < count; ++i) {
@@ -612,6 +613,11 @@ class planning_filesystem final : public paimon::FileSystem {
   bool tracks_rows() const { return tracks_rows_; }
   void seal()
   {
+    // The binding outlives synchronous planning only. Deferred index reads
+    // need the table directory and verification flags, never these inputs.
+    schema_json_ = {};
+    lists_       = {};
+    std::string{}.swap(index_name_);
     sealed_ = true;
     pool_->seal();
   }
@@ -796,7 +802,7 @@ class planning_filesystem final : public paimon::FileSystem {
 
   path table_;
   int64_t snapshot_, schema_;
-  std::string schema_json_;
+  std::string_view schema_json_;
   bool const dv_;
   bool sealed_ = false;
   mutable std::string index_name_;
@@ -840,7 +846,7 @@ struct plan_bytes {
   {
     if (node.literals.capacity() > decltype(node.literals){}.capacity())
       add(sizeof(paimon_parquet::filter_literal), node.literals.capacity());
-    add(sizeof(paimon_parquet::filter_node), node.children.capacity());
+    add(sizeof(paimon_parquet::filter_node), node.children.size());
     for (auto const& child : node.children)
       filter(child);
   }
@@ -851,7 +857,13 @@ namespace paimon_parquet {
 uint64_t string_copy_heap_bytes(std::string const& value)
 {
   // The supported C++11 ABI keeps short strings inside the object.
-  return value.capacity() > std::string{}.capacity() ? value.capacity() + 1 : 0;
+  if (value.size() <= std::string{}.capacity()) return 0;
+#ifdef __GLIBCXX__
+  return value.size() + 1;
+#else
+  // libc++ rounds the capacity of long strings.
+  return value.capacity() + 1;
+#endif
 }
 
 uint64_t field_copy_heap_bytes(field const& value) { return string_copy_heap_bytes(value.name); }
@@ -860,7 +872,7 @@ uint64_t file_copy_heap_bytes(file const& value)
 {
   plan_bytes cost;
   cost.add(string_copy_heap_bytes(value.path));
-  cost.add(sizeof(mapped_field), value.mapping.capacity());
+  cost.add(sizeof(mapped_field), value.mapping.size());
   for (auto const& m : value.mapping) {
     cost.add(field_copy_heap_bytes(m.target));
     if (auto f = std::get_if<field>(&m.from)) cost.add(field_copy_heap_bytes(*f));
@@ -1044,15 +1056,18 @@ void account_descriptor(paimon::SplitReadDescriptor const& d,
     auto const& meta    = file.FileMeta();
     auto const& mapping = file.FieldMapping();
     retained.add(sizeof(meta));
-    retained.add(string_copy_heap_bytes(meta.file_name));
-    retained.add(string_copy_heap_bytes(meta.file_path));
+    for (auto const* name : {&meta.file_name, &meta.file_path})
+      if (name->capacity() > std::string{}.capacity()) retained.add(name->capacity() + 1);
     retained.add(sizeof(paimon::FieldReadInfo), mapping.capacity());
     retained.add(string_copy_heap_bytes(meta.file_path));  // independent Sirius path
     retained.add(sizeof(pq::mapped_field), mapping.size());
     // Only unchanged writer names qualify. A partition constant has no source name.
     for (auto const& f : requested) {
-      retained.add(string_copy_heap_bytes(f.name));
-      if (!profile.is_partition(f.id)) retained.add(string_copy_heap_bytes(f.name));
+      bool const partition = profile.is_partition(f.id);
+      // keyed_projection erases the target but leaves the vector's slots.
+      auto& target = partition && profile.keyed() ? scratch : retained;
+      target.add(string_copy_heap_bytes(f.name));
+      if (!partition) retained.add(string_copy_heap_bytes(f.name));
     }
     if (profile.route() == paimon_split_decision::merge)
       retained.add(string_copy_heap_bytes("_SEQUENCE_NUMBER"), 2);
@@ -1072,7 +1087,7 @@ void bind_raw(paimon_append_plan& out,
   bool const mor     = profile.route() == paimon_split_decision::merge;
   std::vector<pq::field> fields;
   fields.reserve(writer.size() + (profile.keyed() ? 3 : 0));
-  std::vector<bool> selected(writer.size());
+  std::vector<uint8_t> selected(writer.size());
   auto add = [&](paimon_plan_field const& f) {
     auto precision = field_precision(f.type);
     fields.push_back({f.id, f.name, precision, precision ? 2 : 0, f.nullable});
@@ -1163,6 +1178,8 @@ std::shared_ptr<paimon_append_plan const> plan_paimon_append(paimon_read_metadat
                                                              token stop)
 {
   check_paimon_stop(stop);
+  // Keep the claim through destruction of unpublished layouts on all exits.
+  std::shared_ptr<paimon_plan_owner> owner;
   auto out = std::make_shared<paimon_append_plan>();
 #if defined(SIRIUS_PAIMON_SPLIT_DESCRIPTOR)
   paimon_parquet::plan_mappings layouts;
@@ -1190,7 +1207,7 @@ std::shared_ptr<paimon_append_plan const> plan_paimon_append(paimon_read_metadat
   check_paimon_stop(stop);
   if (!claim)
     throw paimon_planning_error(paimon_refusal::pressure, "Paimon planning pool unavailable");
-  auto owner = std::make_shared<paimon_plan_owner>();
+  owner = std::make_shared<paimon_plan_owner>();
   std::unique_ptr<paimon::TableScan> scan;
   owner->modules   = env.modules;
   auto pool        = std::make_shared<planning_pool>(env.limits.max_pool_bytes, std::move(claim));
@@ -1199,12 +1216,24 @@ std::shared_ptr<paimon_append_plan const> plan_paimon_append(paimon_read_metadat
   namespace pq     = paimon_parquet;
   plan_bytes retained, scratch;
   retained.add(sizeof(paimon_plan_owner) + sizeof(paimon_append_plan));
-  retained.add(sizeof(paimon_plan_field), out->fields.capacity());
-  for (auto const& f : out->fields) {
-    retained.add(pq::string_copy_heap_bytes(f.name));
-    retained.add(pq::string_copy_heap_bytes(f.type));
+  retained.add(sizeof(planning_filesystem));
+  retained.add(pq::string_copy_heap_bytes(m.path));
+  auto charge_fields = [](plan_bytes& bytes, auto const& fields) {
+    bytes.add(sizeof(paimon_plan_field), fields.capacity());
+    for (auto const& f : fields) {
+      bytes.add(pq::string_copy_heap_bytes(f.name));
+      bytes.add(pq::string_copy_heap_bytes(f.type));
+    }
+  };
+  charge_fields(retained, out->fields);
+  charge_fields(scratch, profile.fields);
+  scratch.add(sizeof(int32_t), profile.partitions.capacity());
+  for (auto const* keys : {&profile.primary_keys, &profile.partition_keys}) {
+    scratch.add(sizeof(std::string), keys->capacity());
+    for (auto const& key : *keys)
+      scratch.add(pq::string_copy_heap_bytes(key));
   }
-  pool->limit_sdk(limit, retained.bytes);
+  pool->limit_sdk(limit, retained.bytes, scratch.bytes);
   auto fs              = std::make_shared<planning_filesystem>(m, env, pool, stop, profile.dv);
   options["branch"]    = "main";
   options["scan.mode"] = "from-snapshot-full";
@@ -1258,21 +1287,13 @@ std::shared_ptr<paimon_append_plan const> plan_paimon_append(paimon_read_metadat
   auto const& splits = owner->plan->Splits();
   retained.add(sizeof(splits.front()), splits.capacity());
   retained.add(sizeof(paimon_plan_split) + sizeof(pq::append_split), splits.size());
-  pool->limit_sdk(limit, retained.bytes);
+  pool->limit_sdk(limit, retained.bytes, scratch.bytes);
 #if defined(SIRIUS_PAIMON_SPLIT_DESCRIPTOR)
   if (fs->tracks_rows()) {
     out->admission = paimon_split_decision::missing_split_eligibility;
     return out;
   }
   try {
-    auto read_ids = ids;
-    // Independent keyed files can be RAW even in a deduplicate table.
-    // Ask for the same reducer inputs in both kinds of split.
-    if (mor) {
-      options[paimon::Options::KEY_VALUE_SEQUENCE_NUMBER_ENABLED] = "true";
-      read_ids.push_back(paimon::SpecialFieldIds::SEQUENCE_NUMBER);
-      read_ids.push_back(paimon::SpecialFieldIds::VALUE_KIND);
-    }
 #ifdef SIRIUS_PAIMON_MOR
     physical_read::capabilities caps(mor, profile.fields.front().name);
 #else
@@ -1288,6 +1309,22 @@ std::shared_ptr<paimon_append_plan const> plan_paimon_append(paimon_read_metadat
     fs->seal();
     if (!splits.empty()) {
       check_paimon_stop(stop);
+      auto build_scratch = [&] {
+        auto peak = scratch;
+        if (mor) peak.add(sizeof(int32_t), ids.size() + 2);
+        return peak.bytes;
+      };
+      std::vector<int32_t> extended;
+      if (mor) {
+        pool->limit_sdk(limit, retained.bytes, build_scratch());
+        extended.reserve(ids.size() + 2);
+        extended.insert(extended.end(), ids.begin(), ids.end());
+        // RAW splits in a deduplicate table need the same reducer inputs.
+        options[paimon::Options::KEY_VALUE_SEQUENCE_NUMBER_ENABLED] = "true";
+        extended.push_back(paimon::SpecialFieldIds::SEQUENCE_NUMBER);
+        extended.push_back(paimon::SpecialFieldIds::VALUE_KIND);
+      }
+      auto const& read_ids = mor ? extended : ids;
       paimon::ReadContextBuilder read_builder(m.path);
       read_builder.SetOptions(options)
         .SetTableSchema(m.schema_json)
@@ -1308,10 +1345,22 @@ std::shared_ptr<paimon_append_plan const> plan_paimon_append(paimon_read_metadat
         auto const& descriptor = owner->descriptors.back();
         if (descriptor.GetReadType() == physical_read::reader::TABLE_READ) continue;
         account_descriptor(descriptor, profile, out->fields, retained, scratch, stop);
-        pool->limit_sdk(limit, retained.bytes, scratch.bytes);
+        pool->limit_sdk(limit, retained.bytes, build_scratch());
       }
     }
     check_paimon_stop(stop);
+    if (!splits.empty()) {
+      // Conversion keeps the logical projection and one file schema live
+      // together. Supported files use unchanged names and inline formats.
+      plan_bytes columns;
+      columns.add(sizeof(physical_read::column), ids.size() + (mor ? 2 : 0));
+      for (auto const& f : out->fields)
+        columns.add(pq::string_copy_heap_bytes(f.name));
+      if (mor) columns.add(pq::string_copy_heap_bytes("_SEQUENCE_NUMBER"));
+      auto peak = scratch;
+      peak.add(columns.bytes, 2);
+      pool->limit_sdk(limit, retained.bytes, peak.bytes);
+    }
     auto admitted = physical_read::admit(
       owner->descriptors,
       splits.size(),
@@ -1424,7 +1473,7 @@ std::shared_ptr<paimon_append_plan const> plan_paimon_append(paimon_read_metadat
       retained.add(sizeof(pq::file), files.size());
       for (auto const& f : files)
         retained.add(pq::string_copy_heap_bytes(f.file_path));
-      pool->limit_sdk(limit, retained.bytes);
+      pool->limit_sdk(limit, retained.bytes, scratch.bytes);
       raw.files.reserve(files.size());
       for (auto const& f : files) {
         require(f.delete_row_count.value_or(0) == 0, "Unsupported Paimon deletes");
@@ -1467,7 +1516,7 @@ std::shared_ptr<paimon_append_plan const> plan_paimon_append(paimon_read_metadat
   pool->limit_sdk(limit, retained.bytes, scratch.bytes);
   if (declined) {
     check_paimon_stop(stop);
-    out->splits.clear();
+    std::vector<paimon_plan_split>().swap(out->splits);
     out->owner.reset();
     out->admission = paimon_split_decision::missing_split_eligibility;
     return out;
@@ -1480,6 +1529,12 @@ std::shared_ptr<paimon_append_plan const> plan_paimon_append(paimon_read_metadat
   check_paimon_stop(stop);
   // The SDK hides the size of deferred deletion vectors. Leave all indexed
   // pool headroom for visibility, retaining SDK scan and read predicates.
+#if defined(SIRIUS_PAIMON_SPLIT_DESCRIPTOR)
+  if (!out->splits.empty()) {
+    scratch.add(sizeof(uint8_t), profile.fields.size());  // bind_raw selection
+    pool->limit_sdk(limit, retained.bytes, scratch.bytes);
+  }
+#endif
   bool const hints  = m.filter && !mor;
   auto const used   = !owner->has_index && (env.shrink_pool || hints) ? pool->shrink_to_current()
                                                                       : pool->CurrentUsage();
@@ -1499,6 +1554,7 @@ std::shared_ptr<paimon_append_plan const> plan_paimon_append(paimon_read_metadat
   out->partition_pruned_empty =
     (!m.partition_equals.empty() || m.filter.has_value()) && out->splits.empty();
   check_paimon_stop(stop);
+  profile = {};
   if (!owner->has_index) filter_room += scratch.bytes;
   if (owner->has_index) pool->limit_sdk(limit, retained.bytes);
   if (!owner->has_index && env.shrink_pool) {

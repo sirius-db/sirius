@@ -827,7 +827,19 @@ TEST_CASE("Paimon protects progress and shares spare capacity across two scans",
     auto used = probe->pool_usage();
     CHECK(used.peak_bytes >= used.current_bytes);
     CHECK(used.peak_bytes <= pool);
-    CHECK(probe->dv_capacity_bytes() + used.current_bytes == pool);
+    // With the same files and projection, returning slack to the query
+    // must recover exactly the headroom left by a non-shrinking reservation.
+    planner control(a.root);
+    uint64_t retained       = 0;
+    control.env.shrink_pool = [&](uint64_t bytes) { retained = bytes; };
+    {
+      auto compact = control.run();
+      REQUIRE(compact->pool_usage().current_bytes == used.current_bytes);
+      REQUIRE(retained > used.current_bytes);
+      CHECK(compact->dv_capacity_bytes() == 0);
+      CHECK(probe->dv_capacity_bytes() + retained == pool);
+    }
+    CHECK(control.retained.expired());
     auto observe = probe->pool_observer();
     CHECK(observe().current_bytes == used.current_bytes);
     REQUIRE_FALSE(query.reserve_group(0, 5, 4));
