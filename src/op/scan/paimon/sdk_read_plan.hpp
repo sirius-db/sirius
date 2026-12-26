@@ -235,23 +235,16 @@ inline std::optional<paimon_parquet::filter_node> convert_sdk_predicate(
   }
 }
 
-// Multi-split append reads may keep both the original and a packed copy.
+// The enclosing file already pays for the inline root. Only commit heap
+// charges for a complete hint. Packing pays for its own copies separately.
 inline std::optional<paimon_parquet::filter_node> retain_file_filter(paimon::Predicate const* pred,
                                                                      auto const& resolve,
                                                                      uint64_t& room,
-                                                                     bool packed,
                                                                      auto const& check_stop)
 {
-  check_stop();
-  constexpr auto root = sizeof(std::optional<paimon_parquet::filter_node>);
-  auto const copies   = packed ? 2u : 1u;
-  auto const share    = room / copies;
-  // The file already contains storage for a null test or a single literal.
-  // For heap-backed trees also budget the root header.
-  auto const allowance = share > root ? share - root : 0;
-  auto available       = allowance;
-  auto result          = convert_sdk_predicate(pred, resolve, available, check_stop);
-  if (result && available != allowance) room -= (share - available) * copies;
+  auto available = room;
+  auto result    = convert_sdk_predicate(pred, resolve, available, check_stop);
+  if (result) room = available;
   return result;
 }
 
@@ -286,6 +279,7 @@ inline std::optional<paimon_parquet::file_mapping> map_file(auto const& file,
   if (file.FileFormat() != "parquet")
     throw paimon_planning_error(paimon_refusal::unsupported, "Unsupported Paimon data file");
   file_mapping result;
+  result.reserve(mapping.size());
   bool supported = true;
   for (size_t i = 0; i < mapping.size() - system; ++i) {
     auto const& target = logical[i];

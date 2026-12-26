@@ -741,6 +741,11 @@ TEST_CASE("Paimon charges retained file predicates to disjoint statement pool gr
   planner p;
   if (packed)
     p.metadata.options = {{"source.split.target-size", "1"}, {"source.split.open-file-cost", "1"}};
+  // Same projected files without the optional heap predicate.
+  uint64_t plain    = 0;
+  p.env.shrink_pool = [&](uint64_t bytes) { plain = bytes; };
+  auto sdk          = p.run()->pool_usage().current_bytes;
+  REQUIRE(plain > sdk);
   // An IN list crosses the inline boundary and matches both input files.
   using kind        = filter_literal::kind;
   p.metadata.filter = filter_node{
@@ -770,15 +775,13 @@ TEST_CASE("Paimon charges retained file predicates to disjoint statement pool gr
       };
       auto plan = p.run({1, 0});
       REQUIRE(plan->raw_splits.size() == (packed ? 2 : 1));
-      uint64_t expected = plan->pool_usage().current_bytes;
+      uint64_t expected = plain - sdk + plan->pool_usage().current_bytes;
       size_t files      = 0;
       for (auto const& split : plan->raw_splits) {
         for (auto const& file : split->files) {
           ++files;
           REQUIRE(file.pushdown_filter == p.metadata.filter);
-          auto bytes = sizeof(file.pushdown_filter) +
-                       file.pushdown_filter->literals.capacity() * sizeof(filter_literal);
-          expected += packed ? 2 * bytes : bytes;
+          expected += file.pushdown_filter->literals.capacity() * sizeof(filter_literal);
         }
       }
       REQUIRE(files == 2);
@@ -823,7 +826,7 @@ TEST_CASE("Paimon keeps inline file predicates without borrowing deletion vector
   field id{7, "id", 0, 0, false};
   auto resolve = [&](int32_t index) { return index == 0 ? &id : nullptr; };
   auto equal   = builder::Equal(0, "id", type::BIGINT, paimon::Literal(int64_t{-1}));
-  auto hint    = retain_file_filter(equal.get(), resolve, room, true, [] {});
+  auto hint    = retain_file_filter(equal.get(), resolve, room, [] {});
   REQUIRE(hint);
   CHECK(hint->field_id == id.id);
   REQUIRE(hint->literals.size() == 1);
@@ -838,25 +841,25 @@ TEST_CASE("Paimon keeps inline file predicates without borrowing deletion vector
   CHECK(inside(*hint));
   CHECK(inside(packed));
   auto null_check = builder::IsNull(0, "id", type::BIGINT);
-  auto empty      = retain_file_filter(null_check.get(), resolve, room, true, [] {});
+  auto empty      = retain_file_filter(null_check.get(), resolve, room, [] {});
   REQUIRE(empty);
   CHECK(empty->operation == filter_node::op::is_null);
   CHECK(empty->literals.empty());
   auto wrong_name = builder::Equal(0, "other", type::BIGINT, paimon::Literal(int64_t{1}));
-  CHECK_FALSE(retain_file_filter(wrong_name.get(), resolve, room, false, [] {}));
+  CHECK_FALSE(retain_file_filter(wrong_name.get(), resolve, room, [] {}));
   auto missing = builder::Equal(1, "id", type::BIGINT, paimon::Literal(int64_t{1}));
-  CHECK_FALSE(retain_file_filter(missing.get(), resolve, room, false, [] {}));
+  CHECK_FALSE(retain_file_filter(missing.get(), resolve, room, [] {}));
   id           = field{9, "amount", 12, 2, true};
   auto decimal = builder::GreaterOrEqual(
     0, "amount", type::DECIMAL, paimon::Literal(paimon::Decimal::FromUnscaledLong(-700, 12, 2)));
-  auto amount = retain_file_filter(decimal.get(), resolve, room, false, [] {});
+  auto amount = retain_file_filter(decimal.get(), resolve, room, [] {});
   REQUIRE(amount);
   REQUIRE(amount->literals.size() == 1);
   CHECK(amount->operation == filter_node::op::greater_or_equal);
   CHECK(amount->literals.front() == filter_literal{kind::decimal12, -700});
   CHECK(inside(*amount));
   id.precision = 15;
-  CHECK_FALSE(retain_file_filter(decimal.get(), resolve, room, false, [] {}));
+  CHECK_FALSE(retain_file_filter(decimal.get(), resolve, room, [] {}));
   CHECK(room == 0);
 }
 
@@ -880,44 +883,43 @@ TEST_CASE("Paimon discards over-budget file predicates atomically and checks can
   auto resolve = [&](int32_t index) { return index == 0 ? &id : nullptr; };
   auto list    = builder::In(
     0, "id", paimon::FieldType::BIGINT, {paimon::Literal(int64_t{1}), paimon::Literal(int64_t{2})});
-  auto const one = sizeof(std::optional<filter_node>) + 2 * sizeof(filter_literal);
+  auto const one = 2 * sizeof(filter_literal);
   uint64_t room  = 2 * one;
-  auto first     = retain_file_filter(list.get(), resolve, room, false, [] {});
+  auto first     = retain_file_filter(list.get(), resolve, room, [] {});
   REQUIRE(first);
   CHECK(first->field_id == id.id);
   REQUIRE(first->literals.size() == 2);
   CHECK(room == one);
-  CHECK_FALSE(retain_file_filter(wide.value().get(), resolve, room, false, [] {}));
+  CHECK_FALSE(retain_file_filter(wide.value().get(), resolve, room, [] {}));
   CHECK(room == one);
-  CHECK(retain_file_filter(list.get(), resolve, room, false, [] {}));
+  CHECK(retain_file_filter(list.get(), resolve, room, [] {}));
   CHECK(room == 0);
-  CHECK_FALSE(retain_file_filter(list.get(), resolve, room, false, [] {}));
-  room = 2 * one - 1;
-  CHECK_FALSE(retain_file_filter(list.get(), resolve, room, true, [] {}));
-  CHECK(room == 2 * one - 1);
+  CHECK_FALSE(retain_file_filter(list.get(), resolve, room, [] {}));
+  room = one - 1;
+  CHECK_FALSE(retain_file_filter(list.get(), resolve, room, [] {}));
+  CHECK(room == one - 1);
   ++room;
-  auto pair = retain_file_filter(list.get(), resolve, room, true, [] {});
+  auto pair = retain_file_filter(list.get(), resolve, room, [] {});
   REQUIRE(pair);
   auto packed = *pair;
   CHECK(packed == *pair);
   CHECK(packed.literals.data() != pair->literals.data());
   CHECK(room == 0);
   room = UINT64_MAX;
-  REQUIRE(retain_file_filter(wide.value().get(), resolve, room, false, [] {}));
+  REQUIRE(retain_file_filter(wide.value().get(), resolve, room, [] {}));
   auto const total = UINT64_MAX - room;
   REQUIRE(total > 64 * one);
   room = total - 1;
-  CHECK_FALSE(retain_file_filter(wide.value().get(), resolve, room, false, [] {}));
+  CHECK_FALSE(retain_file_filter(wide.value().get(), resolve, room, [] {}));
   CHECK(room == total - 1);
   room       = total;
   int visits = 0;
   auto stop  = [&] {
     if (++visits == 4) throw std::system_error(std::make_error_code(std::errc::operation_canceled));
   };
-  REQUIRE_THROWS_AS(retain_file_filter(wide.value().get(), resolve, room, false, stop),
-                    std::system_error);
+  REQUIRE_THROWS_AS(retain_file_filter(wide.value().get(), resolve, room, stop), std::system_error);
   CHECK(room == total);
-  REQUIRE(retain_file_filter(wide.value().get(), resolve, room, false, [] {}));
+  REQUIRE(retain_file_filter(wide.value().get(), resolve, room, [] {}));
   CHECK(room == 0);
   std::vector<filter_node> nodes;
   room = UINT64_MAX;
@@ -1037,8 +1039,11 @@ TEST_CASE("Paimon credits only unused pool allowance to the host balance", "[pai
     run_shrink(false);
 
     planner measure;
-    auto const actual_retained = measure.run()->pool_usage().current_bytes;
-    auto const pool_cap        = measure.env.limits.max_pool_bytes;
+    uint64_t actual_retained = 0;
+    measure.env.shrink_pool  = [&](uint64_t charge) { actual_retained = charge; };
+    auto const sdk           = measure.run()->pool_usage().current_bytes;
+    REQUIRE(actual_retained > sdk);
+    auto const pool_cap = measure.env.limits.max_pool_bytes;
     REQUIRE(actual_retained < pool_cap);
     auto const floor = pool_cap - actual_retained;
     budget e2e_budget(pool_cap, {4, 4, 4, 4, 4}, {{pool_cap, floor, 4}});
@@ -1054,7 +1059,7 @@ TEST_CASE("Paimon credits only unused pool allowance to the host balance", "[pai
       measure.env.shrink_pool  = [&](uint64_t used) { e2e_budget.shrink_pool(0, used); };
       shrunk_plan              = measure.run();
       REQUIRE(shrunk_plan->dv_capacity_bytes() == 0);
-      REQUIRE(shrunk_plan->pool_usage().current_bytes == actual_retained);
+      REQUIRE(shrunk_plan->pool_usage().current_bytes == sdk);
       e2e_budget.register_plan(0, {floor, 4, floor, 1});
       CHECK(e2e_budget.available(0).host_bytes == floor);
     }

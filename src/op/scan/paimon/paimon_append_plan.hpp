@@ -10,6 +10,7 @@
 #include <memory>
 #include <optional>
 #include <shared_mutex>
+#include <span>
 #include <stdexcept>
 #include <vector>
 
@@ -51,7 +52,7 @@ class paimon_query_floor_error final : public paimon_planning_error {
   }
 };
 
-// All limits are explicit. Pool bytes cover SDK pool requests, including buffered
+// All limits are explicit. The grant covers plan metadata and SDK pool requests, including buffered
 // metadata. The pool does not account for parser, codec or STL allocations.
 struct paimon_planning_limits {
   paimon_planning_limits(uint64_t list_rows,
@@ -112,7 +113,8 @@ using paimon_plan_file = paimon_parquet::file;
 enum class paimon_split_decision { empty, missing_split_eligibility, raw, raw_dv, merge };
 struct paimon_plan_split {
   int32_t bucket;
-  std::vector<paimon_plan_file> files;
+  // Read-only inventory. The plan owner keeps the backing files at stable addresses.
+  std::span<paimon_plan_file const> files;
   paimon_split_decision admission;
   std::size_t sdk_split_index{};
 };

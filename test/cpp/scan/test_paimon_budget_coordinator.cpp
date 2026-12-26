@@ -244,7 +244,7 @@ TEST_CASE("Paimon budget coordinator parks and resumes pressured scans", "[paimo
         return coordinator::job{
           [first, claim = std::move(claim), index = next++, plan = probe] {
             if (!index) first->wait();
-            auto const& file = plan->splits.at(index).files.at(0);
+            auto const& file = plan->splits.at(index).files.front();
             return std::make_unique<pt::tagged>(int(10 * index + file.row_count));
           },
           {}};
