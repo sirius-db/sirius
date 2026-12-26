@@ -664,8 +664,10 @@ TEST_CASE("Paimon charges retained file predicates to disjoint statement pool gr
   planner p;
   if (packed)
     p.metadata.options = {{"source.split.target-size", "1"}, {"source.split.open-file-cost", "1"}};
-  p.metadata.filter =
-    filter_node{filter_node::op::greater_or_equal, 0, {{filter_literal::kind::bigint, 1}}, {}};
+  // An IN list crosses the inline boundary and matches both input files.
+  using kind        = filter_literal::kind;
+  p.metadata.filter = filter_node{
+    filter_node::op::in_list, 0, {{kind::bigint, 1}, {kind::bigint, 2}, {kind::bigint, 3}}, {}};
   auto const scans = multi_scan ? 2u : 1u;
   auto const pool  = p.env.limits.max_pool_bytes;
   auto const host  = pool * scans;
@@ -731,6 +733,56 @@ TEST_CASE("Paimon charges retained file predicates to disjoint statement pool gr
   CHECK(provider.outstanding() == 0);
 }
 
+TEST_CASE("Paimon keeps inline file predicates without borrowing deletion vector capacity",
+          "[paimon_append_plan][paimon_descriptor]")
+{
+  using namespace paimon_parquet;
+  using physical_read::retain_file_filter;
+  using builder = paimon::PredicateBuilder;
+  using type    = paimon::FieldType;
+  using kind    = filter_literal::kind;
+  static_assert(sizeof(filter_node::literals) <= sizeof(std::vector<filter_literal>));
+  uint64_t room = 0;
+  field id{7, "id", 0, 0, false};
+  auto resolve = [&](int32_t index) { return index == 0 ? &id : nullptr; };
+  auto equal   = builder::Equal(0, "id", type::BIGINT, paimon::Literal(int64_t{-1}));
+  auto hint    = retain_file_filter(equal.get(), resolve, room, true, [] {});
+  REQUIRE(hint);
+  CHECK(hint->field_id == id.id);
+  REQUIRE(hint->literals.size() == 1);
+  CHECK(hint->literals.front() == filter_literal{kind::bigint, -1});
+  auto packed = *hint;
+  CHECK(packed == *hint);
+  CHECK(packed.literals.data() != hint->literals.data());
+  auto inside = [](filter_node const& n) {
+    auto offset = reinterpret_cast<uintptr_t>(n.literals.data()) - reinterpret_cast<uintptr_t>(&n);
+    return offset <= sizeof(n) - sizeof(filter_literal);
+  };
+  CHECK(inside(*hint));
+  CHECK(inside(packed));
+  auto null_check = builder::IsNull(0, "id", type::BIGINT);
+  auto empty      = retain_file_filter(null_check.get(), resolve, room, true, [] {});
+  REQUIRE(empty);
+  CHECK(empty->operation == filter_node::op::is_null);
+  CHECK(empty->literals.empty());
+  auto wrong_name = builder::Equal(0, "other", type::BIGINT, paimon::Literal(int64_t{1}));
+  CHECK_FALSE(retain_file_filter(wrong_name.get(), resolve, room, false, [] {}));
+  auto missing = builder::Equal(1, "id", type::BIGINT, paimon::Literal(int64_t{1}));
+  CHECK_FALSE(retain_file_filter(missing.get(), resolve, room, false, [] {}));
+  id           = field{9, "amount", 12, 2, true};
+  auto decimal = builder::GreaterOrEqual(
+    0, "amount", type::DECIMAL, paimon::Literal(paimon::Decimal::FromUnscaledLong(-700, 12, 2)));
+  auto amount = retain_file_filter(decimal.get(), resolve, room, false, [] {});
+  REQUIRE(amount);
+  REQUIRE(amount->literals.size() == 1);
+  CHECK(amount->operation == filter_node::op::greater_or_equal);
+  CHECK(amount->literals.front() == filter_literal{kind::decimal12, -700});
+  CHECK(inside(*amount));
+  id.precision = 15;
+  CHECK_FALSE(retain_file_filter(decimal.get(), resolve, room, false, [] {}));
+  CHECK(room == 0);
+}
+
 TEST_CASE("Paimon discards over-budget file predicates atomically and checks cancellation",
           "[paimon_append_plan][paimon_descriptor]")
 {
@@ -748,28 +800,31 @@ TEST_CASE("Paimon discards over-budget file predicates atomically and checks can
   auto wide = builder::Or(std::vector<std::shared_ptr<paimon::Predicate>>(64, tree));
   REQUIRE(wide.ok());
   field const id{7, "id", 0, 0, false};
-  auto resolve   = [&](int32_t index) { return index == 0 ? &id : nullptr; };
-  auto const one = sizeof(std::optional<filter_node>) + sizeof(filter_literal);
+  auto resolve = [&](int32_t index) { return index == 0 ? &id : nullptr; };
+  auto list    = builder::In(
+    0, "id", paimon::FieldType::BIGINT, {paimon::Literal(int64_t{1}), paimon::Literal(int64_t{2})});
+  auto const one = sizeof(std::optional<filter_node>) + 2 * sizeof(filter_literal);
   uint64_t room  = 2 * one;
-  auto first     = retain_file_filter(leaf.get(), resolve, room, false, [] {});
+  auto first     = retain_file_filter(list.get(), resolve, room, false, [] {});
   REQUIRE(first);
   CHECK(first->field_id == id.id);
+  REQUIRE(first->literals.size() == 2);
   CHECK(room == one);
   CHECK_FALSE(retain_file_filter(wide.value().get(), resolve, room, false, [] {}));
   CHECK(room == one);
-  CHECK(retain_file_filter(leaf.get(), resolve, room, false, [] {}));
+  CHECK(retain_file_filter(list.get(), resolve, room, false, [] {}));
   CHECK(room == 0);
-  CHECK_FALSE(retain_file_filter(leaf.get(), resolve, room, false, [] {}));
-  // Indexed plans must keep their entire SDK allowance. An inline null
-  // check needs no heap storage, even when the split is copied.
-  auto null_check = builder::IsNull(0, "id", paimon::FieldType::BIGINT);
-  auto hint       = retain_file_filter(null_check.get(), resolve, room, true, [] {});
-  REQUIRE(hint);
-  CHECK(hint->operation == filter_node::op::is_null);
-  CHECK(room == 0);
+  CHECK_FALSE(retain_file_filter(list.get(), resolve, room, false, [] {}));
   room = 2 * one - 1;
-  CHECK_FALSE(retain_file_filter(leaf.get(), resolve, room, true, [] {}));
+  CHECK_FALSE(retain_file_filter(list.get(), resolve, room, true, [] {}));
   CHECK(room == 2 * one - 1);
+  ++room;
+  auto pair = retain_file_filter(list.get(), resolve, room, true, [] {});
+  REQUIRE(pair);
+  auto packed = *pair;
+  CHECK(packed == *pair);
+  CHECK(packed.literals.data() != pair->literals.data());
+  CHECK(room == 0);
   room = UINT64_MAX;
   REQUIRE(retain_file_filter(wide.value().get(), resolve, room, false, [] {}));
   auto const total = UINT64_MAX - room;

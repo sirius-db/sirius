@@ -132,9 +132,11 @@ inline std::optional<paimon_parquet::field> fixed_field(column const& c)
 // Charge capacity, including storage for child nodes and their vector headers.
 // Divide before multiplying so even a corrupt count cannot wrap the allowance.
 template <class T>
-inline bool reserve_filter_storage(std::vector<T>& values, size_t count, uint64_t& room)
+inline bool reserve_filter_storage(T& values, size_t count, uint64_t& room)
 {
-  constexpr auto bytes = sizeof(T);
+  // Both callers pass a fresh container. Its initial capacity is inline.
+  if (count <= values.capacity()) return true;
+  constexpr auto bytes = sizeof(typename T::value_type);
   if (count > room / bytes || count > values.max_size()) return false;
   values.reserve(count);
   if (values.capacity() > room / bytes) return false;
@@ -204,7 +206,7 @@ inline std::optional<paimon_parquet::filter_node> convert_sdk_predicate(
     return filter_node{
       type == fn::IS_NULL ? filter_node::op::is_null : filter_node::op::is_not_null, col->id};
   }
-  std::vector<filter_literal> values;
+  decltype(filter_node::literals) values;
   if (!reserve_filter_storage(values, raw_lits.size(), room)) return std::nullopt;
   for (auto const& raw : raw_lits) {
     check_stop();
@@ -244,8 +246,8 @@ inline std::optional<paimon_parquet::filter_node> retain_file_filter(paimon::Pre
   constexpr auto root = sizeof(std::optional<paimon_parquet::filter_node>);
   auto const copies   = packed ? 2u : 1u;
   auto const share    = room / copies;
-  // Every file already contains an inline optional. A null test needs no
-  // additional bytes. For heap-backed trees also budget the root header.
+  // The file already contains storage for a null test or a single literal.
+  // For heap-backed trees also budget the root header.
   auto const allowance = share > root ? share - root : 0;
   auto available       = allowance;
   auto result          = convert_sdk_predicate(pred, resolve, available, check_stop);
