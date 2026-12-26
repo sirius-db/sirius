@@ -142,6 +142,12 @@ def check_execution(
                 field_ids=[0, 1],
                 row_groups=[0],
             )
+            if descriptor:
+                # No pruning or deletes. Each inventory file has exactly one row group.
+                check(event, file_rows=rows)
+                if "group_row_groups" in event or event.get("handle_share"):
+                    require(index == first, "group_row_groups outside group leader")
+                    check(event, group_row_groups=size)
             pending.setdefault(key, []).append(rows)
         else:
             require(
@@ -171,6 +177,10 @@ def check_execution(
         require(explicit, "missing descriptor source coordinates")
         check(
             bind,
+            scan_count=1,
+            dv_scans=0,
+            partition_equals={},
+            partition_pruned_empty=False,
             planned_files=len(inventory),
             planned_splits=origins[physical[-1]][0][0] + 1,
         )

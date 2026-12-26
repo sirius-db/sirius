@@ -190,6 +190,8 @@ std::set<std::uint64_t> require_successful_gpu_work(std::vector<quent_event> con
       } else if (e->kind == "Preparing") {
         if (qstring(qfield(e->body, "target_tier")) != "GPU")
           throw std::runtime_error("Measured GPU task prepared for another tier");
+        if (qstring(qfield(e->body, "origin_tier")) != "SOURCE")
+          throw std::runtime_error("Fresh GPU scan must prepare from SOURCE");
         scan_executor = qref(qfield(e->body, "executor_thread"));
       } else if (e->kind == "Computing") {
         quint(qfield(e->body, "input_bytes"));
@@ -200,20 +202,20 @@ std::set<std::uint64_t> require_successful_gpu_work(std::vector<quent_event> con
         auto const operator_id = quint(qfield(e->body, "current_operator_id"));
         if (operator_id != scan_operator && operator_id != result_collector)
           throw std::runtime_error("Unexpected measured pipeline operator");
-        if (operator_id == result_collector &&
-            (!scan_computing || collected || qjson::yyjson_arr_size(batches) != 1))
-          throw std::runtime_error("Result Collector lacks completed scan input");
-        for (std::size_t i = 0; i < qjson::yyjson_arr_size(batches); ++i) {
-          auto const batch = quint(qjson::yyjson_arr_get(batches, i));
-          if (operator_id == result_collector) {
-            auto const source = constructed_batches.find(batch);
-            if (source == constructed_batches.end() || source->second->timestamp > e->timestamp ||
-                source->second->timestamp < *scan_computing ||
-                batch_deaths.at(source->second->id) < e->timestamp)
-              throw std::runtime_error("Result-collector batch lacks measured pipeline provenance");
-            if (!collected_batches.emplace(batch).second)
-              throw std::runtime_error("Duplicate result-collector input batch");
-          }
+        if (operator_id == scan_operator) {
+          if (qjson::yyjson_arr_size(batches) != 0)
+            throw std::runtime_error("Fresh GPU scan has upstream input batch");
+        } else {
+          if (!scan_computing || collected || qjson::yyjson_arr_size(batches) != 1)
+            throw std::runtime_error("Result Collector lacks completed scan input");
+          auto const batch  = quint(qjson::yyjson_arr_get(batches, 0));
+          auto const source = constructed_batches.find(batch);
+          if (source == constructed_batches.end() || source->second->timestamp > e->timestamp ||
+              source->second->timestamp < *scan_computing ||
+              batch_deaths.at(source->second->id) < e->timestamp)
+            throw std::runtime_error("Result-collector batch lacks measured pipeline provenance");
+          if (!collected_batches.emplace(batch).second)
+            throw std::runtime_error("Duplicate result-collector input batch");
         }
         auto* reservation = qfield(e->body, "reservation");
         qref(reservation);
