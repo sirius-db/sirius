@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import unittest
 
+import direct_decode
 from direct_decode import FILES, check_route, check_run
 
 
@@ -162,6 +163,67 @@ def write_fixture(history, *, descriptor=False):
 
 
 class DecodeTests(unittest.TestCase):
+    def test_append_join_requires_both_scan_routes(self):
+        table = Path("/warehouse/reference.db/append_basic")
+        left = sample(table, 1)
+        right = sample(table, 1, snapshot=1)
+        for events in (left, right):
+            descriptor_events(events)
+        for event in right:
+            if "scan_id" in event:
+                event["scan_id"] = 2
+            if "contract" in event:
+                event["contract"] = 2
+        right[-2]["batch_id"] = 1
+        right[-1]["budgets"][0]["scan_id"] = 2
+        for events in (left, right):
+            events[0]["scan_count"] = 2
+        end = left[-1]
+        end["budgets"].extend(right[-1]["budgets"])
+        end.update(
+            rows=6,
+            raw_batches=2,
+            sql=(
+                "SELECT b.id, a.id AS old_id, a.amount AS old_amount, b.amount AS new_amount "
+                f"FROM paimon_scan('{table}', snapshot_from_id=2) b LEFT JOIN "
+                f"paimon_scan('{table}', snapshot_from_id=1) a ON a.id = b.id;"
+            ),
+        )
+        events = [right[0], left[0], left[1], *right[1:-1], *left[2:]]
+
+        def verify(records):
+            direct_decode.check_append_join(
+                encode(records), table, 1, 0, 2, {1: [1], 2: [0]}
+            )
+
+        verify(events)
+        for index, changes in (
+            (0, dict(partition_pruned_empty=True)),
+            (0, dict(query_id=2)),
+            (1, dict(snapshot_id=1)),
+            (2, dict(scan_id=2)),
+            (3, dict(backend="cpu")),
+            (4, dict(scan_id=1)),
+            (4, dict(batch_id=0)),
+            (-1, dict(budgets=end["budgets"][:1])),
+            (-1, dict(arrow_imports=1)),
+            (-1, dict(cpu_scans=1)),
+            (-1, dict(fallbacks=1)),
+            (-1, dict(sql=right[-1]["sql"])),
+        ):
+            with self.subTest(index=index, changes=changes), self.assertRaises(
+                ValueError
+            ):
+                bad = events.copy()
+                bad[index] = {**bad[index], **changes}
+                verify(bad)
+        with self.assertRaises(ValueError):
+            verify([left[0], *left[1:]])
+        with self.assertRaises(ValueError):
+            direct_decode.check_append_join(
+                encode(events), table, 1, 0, 2, {1: [0], 2: [1]}
+            )
+
     def test_descriptor_routes(self):
         root = Path("/warehouse")
         for history in (False, True):
