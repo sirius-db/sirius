@@ -1202,9 +1202,10 @@ TEST_CASE("Paimon statement floor decline preserves the bound join in every regi
         sirius::util::env_guard const trace_env("SIRIUS_PAIMON_TRACE", trace);
         std::vector<route> seen;
         std::vector<uint64_t> resident_bytes;
-        uint64_t total       = 0;
-        auto const before    = ctx->get_transparent_execution_stats();
-        auto const available = hosts.front()->get_available_memory();
+        uint64_t total          = 0;
+        auto const before       = ctx->get_transparent_execution_stats();
+        auto const available    = hosts.front()->get_available_memory();
+        auto const reservations = hosts.front()->get_active_reservation_count();
         sirius::planner::testing::scoped_paimon_prepare_hooks hooks(
           {}, {}, {}, strict, [&](route actual, uint64_t device, uint64_t resident) {
             seen.push_back(actual);
@@ -1248,7 +1249,14 @@ TEST_CASE("Paimon statement floor decline preserves the bound join in every regi
         }
         result.reset();
         CHECK(ctx->admission_counts().active_queries == 0);
-        if (decline) CHECK(hosts.front()->get_available_memory() == available);
+        CHECK(ctx->admission_counts().queued_queries == 0);
+        CHECK(ctx->get_scan_manager().num_active_queries() == 0);
+        // The first unconstrained execution warms the pinned pools. Both
+        // exact-floor success and refusal must then return the whole grant.
+        if (strict != UINT64_MAX) {
+          CHECK(hosts.front()->get_available_memory() == available);
+          CHECK(hosts.front()->get_active_reservation_count() == reservations);
+        }
         return total;
       };
       // Use this layout's real device floors. No fixed assumption about GPU workspace.
@@ -1257,9 +1265,9 @@ TEST_CASE("Paimon statement floor decline preserves the bound join in every regi
       for (bool fallback : {false, true}) {
         auto const refused = run(floor - 1, true, fallback);
         CHECK(refused == floor);
+        auto const exact = run(floor, false, fallback);
+        CHECK(exact == floor);
       }
-      auto const exact = run(floor, false, false);
-      CHECK(exact == floor);
     }
   }
 }
