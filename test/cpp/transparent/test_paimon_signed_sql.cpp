@@ -590,14 +590,16 @@ TEST_CASE("Paimon HOST admission waits outside the execution slot", "[.][paimon_
       deadline,
       cancel,
       unavailable,
-      delayed_release
+      delayed_release,
+      partial_release
     };
     auto run = [&](action mode) {
       CAPTURE(static_cast<int>(mode));
       bool const contend      = mode != action::available;
-      bool const returns_host = mode == action::release || mode == action::delayed_release;
+      bool const delayed      = mode == action::delayed_release || mode == action::partial_release;
+      bool const returns_host = mode == action::release || delayed;
       bool const success      = !impossible && (!contend || returns_host);
-      bool const timed        = mode == action::deadline || mode == action::delayed_release;
+      bool const timed        = mode == action::deadline || delayed;
       // Hold for half a query budget after an observed refusal. The remaining
       // half allows the warmed single-scan query to finish. No latency assertion.
       constexpr auto budget = 1000ms;
@@ -605,12 +607,19 @@ TEST_CASE("Paimon HOST admission waits outside the execution slot", "[.][paimon_
       auto const before = ctx->get_transparent_execution_stats();
       auto const slots  = ctx->admission_counts().completed_queries;
       paimon_envelopes probe(*ctx);
-      std::optional<sm::reservation_grant> held;
+      std::optional<sm::reservation_grant> held, partial;
       sm::backing_blocks blocks{};
+      auto const block = provider.allocation_granularity(host.get_id());
+      if (mode == action::partial_release) {
+        REQUIRE(capacity > block);
+        partial = provider.request(host.get_id(), block);
+        REQUIRE(partial);
+      }
       if (contend) {
-        held = provider.request(host.get_id(), capacity);
+        auto const remaining = host.get_available_memory();
+        held                 = provider.request(host.get_id(), remaining);
         REQUIRE(held);
-        blocks = held->handle->allocate_blocks(capacity);
+        blocks = held->handle->allocate_blocks(remaining);
         REQUIRE(host.get_available_memory() == 0);
       }
       auto release = [&] {
@@ -632,7 +641,20 @@ TEST_CASE("Paimon HOST admission waits outside the execution slot", "[.][paimon_
         CHECK(rejected.completed_queries > slots);
         CHECK(rejected.active_queries == 0);
         CHECK(host.get_available_memory() == 0);
-        if (mode == action::delayed_release) {
+        if (partial) {
+          // A block returned and reclaimed by another consumer cannot fund
+          // even the SDK pool plus the mandatory spare block. Stay off-slot.
+          provider.release(std::move(*partial));
+          CHECK(host.get_available_memory() == block);
+          CHECK(pending.wait_for(budget / 4) == std::future_status::timeout);
+          CHECK(ctx->admission_counts().completed_queries == slots + 1);
+          partial = provider.request(host.get_id(), block);
+          CHECK(partial);
+          CHECK(host.get_available_memory() == 0);
+          CHECK(pending.wait_for(budget / 4) == std::future_status::timeout);
+          CHECK(ctx->admission_counts().completed_queries == slots + 1);
+          if (partial) provider.release(std::move(*partial));
+        } else if (delayed) {
           CHECK(pending.wait_for(budget / 2) == std::future_status::timeout);
           CHECK(ctx->admission_counts().completed_queries == slots + 1);
           CHECK(ctx->admission_counts().active_queries == 0);
@@ -693,6 +715,7 @@ TEST_CASE("Paimon HOST admission waits outside the execution slot", "[.][paimon_
     run(action::cancel);
     run(action::available);  // Same connection and single Paimon permit after cancellation.
     run(action::delayed_release);
+    run(action::partial_release);
     run(action::unavailable);
   }
 }
