@@ -118,7 +118,8 @@ struct capabilities final : paimon::FileReaderCapabilities {
     return enabled && supports_merge(spec, key);
   }
   bool enabled;
-  std::string key;
+  // The planner owns the key through synchronous Build and admission.
+  std::string const& key;
 };
 
 // Resolve SDK ordinals while the schema and partition tuple are available.

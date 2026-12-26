@@ -189,7 +189,8 @@ struct table_profile {
 
 std::vector<paimon_plan_field> bind_fields(paimon_read_metadata const& m,
                                            std::vector<int32_t> const& ids,
-                                           table_profile& profile)
+                                           table_profile& profile,
+                                           uint64_t field_room = UINT64_MAX)
 {
   auto& all     = profile.fields;
   auto& options = profile.options;
@@ -306,22 +307,36 @@ std::vector<paimon_plan_field> bind_fields(paimon_read_metadata const& m,
   require(count && count <= INT32_MAX && number(root, "highestFieldId", count - 1) &&
             !ids.empty() && ids.size() <= count,
           "Invalid Paimon field list");
+  // Reject oversized binding storage before reserve or copying names.
+  // Classification has no grant. The planner later settles actual capacities
+  // together with SDK and split storage, without accumulating this check.
+  auto check_room = [&](uint64_t bytes) {
+    if (bytes > field_room)
+      throw paimon_planning_error(paimon_refusal::limit, "Paimon plan metadata exceeds grant");
+    field_room -= bytes;
+  };
+  // Both lengths are bounded by INT32_MAX above.
+  check_room((count + ids.size()) * sizeof(paimon_plan_field));
   std::vector<paimon_plan_field> result;
   all.reserve(count);
   result.reserve(ids.size());
-  std::set<std::string> names;
+  std::set<std::string_view> names;  // all has reserved every field above.
   for (size_t i = 0; i < count; ++i) {
     auto f = yyjson_arr_get(fields, i);
     object(f, [](auto const&, auto*) {});
-    auto name     = text(yyjson_obj_get(f, "name"));
+    auto label = yyjson_obj_get(f, "name");
+    if (yyjson_is_str(label) && yyjson_get_len(label) > std::string{}.capacity())
+      check_room(yyjson_get_len(label) + 1);
+    auto name     = text(label);
     auto type     = text(yyjson_obj_get(f, "type"));
     bool nullable = !type.ends_with(" NOT NULL");
     if (!nullable) type.resize(type.size() - 9);
     field_precision(type);
-    require(number(f, "id", i) && names.insert(name).second && !name.starts_with("_") &&
-              name.find('.') == name.npos,
+    all.push_back({int32_t(i), std::move(name), type, nullable});
+    auto const& key = all.back().name;
+    require(number(f, "id", i) && names.insert(key).second && !key.starts_with("_") &&
+              key.find('.') == key.npos,
             "Unsupported Paimon field");
-    all.push_back({int32_t(i), name, type, nullable});
   }
   for (auto const& name : profile.partition_keys) {
     auto it = std::find_if(all.begin(), all.end(), [&](auto const& f) { return f.name == name; });
@@ -354,6 +369,7 @@ std::vector<paimon_plan_field> bind_fields(paimon_read_metadata const& m,
   for (auto id : ids) {
     require(id >= 0 && size_t(id) < count && seen.insert(id).second,
             "Missing or repeated Paimon field ID");
+    check_room(paimon_parquet::string_copy_heap_bytes(all[id].name));
     result.push_back(all[id]);
   }
   return result;
@@ -616,7 +632,8 @@ class planning_filesystem final : public paimon::FileSystem {
     // The binding outlives synchronous planning only. Deferred index reads
     // need the table directory and verification flags, never these inputs.
     schema_json_ = {};
-    lists_       = {};
+    for (auto& list : lists_)
+      std::string{}.swap(list);
     std::string{}.swap(index_name_);
     sealed_ = true;
     pool_->seal();
@@ -1186,7 +1203,8 @@ std::shared_ptr<paimon_append_plan const> plan_paimon_append(paimon_read_metadat
   std::shared_ptr<paimon::Predicate> sdk_predicate;
 #endif
   table_profile profile;
-  out->fields = bind_fields(m, ids, profile);
+  out->fields =
+    bind_fields(m, ids, profile, m.snapshot_id ? env.limits.max_pool_bytes : UINT64_MAX);
   if (profile.keyed()) {
     require(ids.size() == profile.fields.size(), "Incomplete keyed Paimon projection");
     for (size_t i = 0; i < ids.size(); ++i)

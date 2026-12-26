@@ -468,6 +468,57 @@ TEST_CASE("Paimon preserves corrupt input failures through later refusals and re
     REQUIRE(hard_failure() == first);
   }
 #if defined(SIRIUS_PAIMON_SPLIT_DESCRIPTOR)
+  uint64_t resident    = 0;
+  auto record_resident = [&](uint64_t bytes) { resident = bytes; };
+  SECTION("An unprojected long field is charged during binding and released on failure")
+  {
+    p.env.shrink_pool = record_resident;
+    REQUIRE(p.run({1})->snapshot_id == 2);
+    REQUIRE(resident > sizeof(std::string));
+    REQUIRE(p.retained.expired());
+    auto const original = p.metadata.schema_json;
+    auto const limit    = p.env.limits.max_pool_bytes;
+    auto pos            = original.find(R"("name": "id")");
+    REQUIRE(pos != std::string::npos);
+    // The unchanged output fits, but even the writer name alone fills the grant.
+    p.metadata.schema_json.replace(pos + std::string_view(R"("name": ")").size(), 2, resident, 'x');
+    std::ofstream(copy / "schema/schema-0") << p.metadata.schema_json;
+    p.env.limits.max_pool_bytes = resident;
+    auto reserve =
+      std::exchange(p.env.reserve_pool, [](uint64_t) { return std::shared_ptr<void>{}; });
+    refuses(paimon_refusal::limit, [&] { p.run({1}); }, "plan metadata exceeds grant");
+    p.env.reserve_pool = std::move(reserve);
+    CHECK(p.retained.expired());
+    p.env.limits.max_pool_bytes = limit;
+    p.metadata.schema_json      = original;
+    std::ofstream(copy / "schema/schema-0") << original;
+    REQUIRE(p.run({1})->snapshot_id == 2);
+    CHECK(p.retained.expired());
+  }
+  SECTION("Relocating the table charges only the live path copies")
+  {
+    p.env.shrink_pool = record_resident;
+    auto fixed        = [&] {
+      auto plan = p.run();
+      REQUIRE(plan->raw_splits.size() == 1);
+      auto const& files = plan->raw_splits.front()->files;
+      REQUIRE(files.size() == 2);
+      auto paths = std::string(p.metadata.path).capacity() + 1;
+      for (auto const& file : files)
+        paths += file.path.capacity() + 1;
+      for (auto const& file : plan->descriptor(0)->Files())
+        paths += file.FileMeta().file_path.capacity() + 1;
+      REQUIRE(resident >= paths + plan->pool_usage().current_bytes);
+      return resident - paths - plan->pool_usage().current_bytes;
+    };
+    auto const base = fixed();
+    REQUIRE(p.retained.expired());
+    auto longer = copy.parent_path() / ("append_basic_" + std::string(sizeof(std::string), 'x'));
+    fs::rename(copy, longer);
+    p.metadata.path = longer.string();
+    CHECK(fixed() == base);
+    CHECK(p.retained.expired());
+  }
   SECTION("A repeated MOR bucket across multiple splits declines without failing")
   {
     auto const warehouse                             = fs::path(temp.directory) / "mor_warehouse";
@@ -646,6 +697,7 @@ TEST_CASE("Paimon preserves corrupt input failures through later refusals and re
     REQUIRE(mor_plan.retained.expired());
   }
 #endif
+  p.env.shrink_pool               = {};
   p.metadata.path                 = p.root.string();
   p.env.limits.max_manifest_bytes = 16384;
   REQUIRE(p.run()->snapshot_id == 2);
