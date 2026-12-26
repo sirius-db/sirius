@@ -68,10 +68,12 @@ struct paimon_syntax {
     duckdb::CommonTableExpressionMap& definitions;
     scope* parent;
     std::vector<bool> referenced;
+    duckdb::Identifier const* recursive = nullptr;
 
     bool reference(duckdb::Identifier const& name)
     {
       for (auto* current = this; current; current = current->parent) {
+        if (current->recursive && *current->recursive == name) return true;
         auto const& entries = current->definitions.map;
         auto it             = entries.find(name);
         if (it == entries.end()) continue;
@@ -129,12 +131,6 @@ struct paimon_syntax {
         return;
       }
       bool const used = local.referenced.back();
-      // Only the recursive term can see its own binding.
-      if (used && body->type == QueryNodeType::RECURSIVE_CTE_NODE) {
-        auto& recursive = body->Cast<duckdb::RecursiveCTENode>();
-        inspect_query(recursive.right.get(), &local);
-        body = recursive.left.get();
-      }
       local.referenced.pop_back();
       if (used) inspect_query(body, &local);
     }
@@ -143,6 +139,15 @@ struct paimon_syntax {
   void inspect_body(duckdb::QueryNode* root, scope* parent, bool private_copy)
   {
     using namespace duckdb;
+    // A recursive query can have its own WITH list. Resolve that scope
+    // normally, and expose the recursive name only in the right term.
+    if (private_copy && root->type == QueryNodeType::RECURSIVE_CTE_NODE) {
+      auto& node = root->Cast<RecursiveCTENode>();
+      inspect_query(node.left.get(), parent);
+      scope self{root->cte_map, parent, {}, &node.ctename};
+      inspect_query(node.right.get(), &self);
+      return;
+    }
     // A positive WHERE expression cannot be referenced as a SELECT alias.
     // Track negation locally in this filter. Other expressions can be
     // substituted below NOT by alias expansion during binding.
