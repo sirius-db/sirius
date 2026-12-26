@@ -85,6 +85,12 @@ class reservation_backing {
     auto allocation = allocate(bytes);
     return {{allocation.data}, bytes, std::move(allocation.owner)};
   }
+
+ private:
+  // A statement permit must outlive the derived backing's reservation, including
+  // references held by a plan after the ledger itself has closed.
+  friend class preparation_ledger;
+  std::shared_ptr<void> statement_permit_;
 };
 struct reservation_grant {
   uint64_t bytes;
@@ -264,6 +270,10 @@ class preparation_ledger {
   // Live temporary plus retained allocations held by this admitted input.
   uint64_t charged_bytes(w_permit const&) const;
   uint64_t granted_capacity() const;
+  // Keep an existing statement reservation alive across consume() and ledger
+  // teardown. This grants neither allocation rights nor an additional permit.
+  std::shared_ptr<void const> reservation_lifetime() const;
+  void hold_until_release(std::shared_ptr<void> statement_permit);
   uint32_t permits_in_flight() const;
   uint64_t bound_exceeded() const;
   uint64_t allocation_failures() const;

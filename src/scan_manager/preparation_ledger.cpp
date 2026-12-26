@@ -495,6 +495,21 @@ uint64_t preparation_ledger::charged_bytes(w_permit const& permit) const
   std::lock_guard lock(state_->mutex);
   return add(permit.state_->temporary, state_->units.at(permit.state_->key).retained);
 }
+void preparation_ledger::hold_until_release(std::shared_ptr<void> statement_permit)
+{
+  if (!state_ || !statement_permit) throw std::logic_error("Missing statement permit");
+  std::lock_guard lock(state_->mutex);
+  if (state_->closed || !state_->grant || state_->grant->handle->statement_permit_)
+    throw std::logic_error("Expected a fresh statement reservation");
+  state_->grant->handle->statement_permit_ = std::move(statement_permit);
+}
+std::shared_ptr<void const> preparation_ledger::reservation_lifetime() const
+{
+  if (!state_) return {};
+  std::lock_guard lock(state_->mutex);
+  if (state_->closed || !state_->grant) return {};
+  return state_->grant->handle;
+}
 uint64_t preparation_ledger::granted_capacity() const
 {
   return state_ && state_->grant ? state_->grant->bytes : 0;
@@ -572,9 +587,13 @@ std::unique_ptr<preparation_ledger> preparation_admission::consume()
 }
 void preparation_admission::finish() noexcept
 {
-  std::lock_guard lock(mutex_);
-  consumed_ = true;
-  ledger_.reset();
+  // The final reservation can release a statement permit that reenters finish().
+  std::unique_ptr<preparation_ledger> retired;
+  {
+    std::lock_guard lock(mutex_);
+    consumed_ = true;
+    retired   = std::move(ledger_);
+  }
 }
 bool statement_dv_route_allowed(std::span<scan_dv_count const> scans)
 {
