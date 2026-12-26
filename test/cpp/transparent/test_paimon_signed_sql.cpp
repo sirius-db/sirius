@@ -31,6 +31,7 @@
 #include <filesystem>
 #include <fstream>
 #include <future>
+#include <iterator>
 #include <stdexcept>
 #include <stop_token>
 #include <string>
@@ -712,6 +713,114 @@ TEST_CASE("Paimon wide scans preserve safe bound fallback", "[.][paimon_signed_s
 }
 
 #ifdef SIRIUS_PAIMON_NATIVE_SCAN
+TEST_CASE("Paimon signed scans distinguish schema publication from snapshot expiry",
+          "[.][paimon_signed_sql]")
+{
+  namespace fs = std::filesystem;
+  sirius::util::env_guard const enabled("SIRIUS_DISABLE", std::nullopt);
+  auto source = sirius::test::integration_config_path().parent_path() /
+                "data/paimon_conformance/warehouse/reference.db/append_basic";
+  for (bool fallback : {false, true}) {
+    CAPTURE(fallback);
+    sirius::test::scoped_temp_directory temp;
+    auto table = fs::path(temp.directory) / "reference.db" / "append_basic";
+    fs::create_directories(table.parent_path());
+    fs::copy(source, table, fs::copy_options::recursive);
+    // Stage a rename of the filter-only field without rewriting schema 0 or the files.
+    std::ifstream input(table / "schema/schema-0");
+    std::string schema{std::istreambuf_iterator<char>(input), {}};
+    std::string const id = "\"id\": 0", name = "\"amount\"";
+    auto version = schema.find(id);
+    auto column  = schema.find(name);
+    REQUIRE(schema.find("\"fields\"") < column);
+    REQUIRE(version < schema.find("\"fields\""));
+    REQUIRE(column != std::string::npos);
+    schema.replace(column, name.size(), "\"amount_new\"");
+    schema.replace(version, id.size(), "\"id\": 1");
+    REQUIRE((std::ofstream(table / "pending") << schema).good());
+
+    sirius::test::GpuExecutionFixture fixture;
+    load_signed_paimon(fixture);
+    fixture.run_ok(fallback ? "SET enable_duckdb_fallback=true"
+                            : "SET enable_duckdb_fallback=false");
+    auto& con = *fixture.con;
+    auto ctx  = sirius::test::get_registered_sirius_context(con);
+    REQUIRE(ctx);
+    struct mutation : duckdb::OptimizerExtensionInfo {
+      fs::path table;
+      enum class action { expire, publish, idle } next = action::expire;
+    };
+    auto state   = duckdb::make_shared_ptr<mutation>();
+    state->table = table;
+    duckdb::OptimizerExtension hook;
+    hook.optimizer_info        = state;
+    hook.pre_optimize_function = [](duckdb::OptimizerExtensionInput& in,
+                                    duckdb::unique_ptr<duckdb::LogicalOperator>& plan) {
+      auto& change = static_cast<mutation&>(*in.info);
+      if (!contains_paimon_scan(*plan)) return;
+      auto action = std::exchange(change.next, mutation::action::idle);
+      if (action == mutation::action::expire && !fs::remove(change.table / "snapshot/snapshot-1"))
+        throw std::runtime_error("Missing snapshot before expiry");
+      if (action == mutation::action::publish)
+        fs::rename(change.table / "pending", change.table / "schema/schema-1");
+    };
+    duckdb::OptimizerExtension::Register(duckdb::DBConfig::GetConfig(*con.context),
+                                         std::move(hook));
+
+    auto prefix  = "SELECT id FROM paimon_scan(" + duckdb::Value(table.string()).ToSQLString();
+    auto latest  = prefix + ") WHERE amount >= 5.00 ORDER BY id";
+    auto before  = ctx->get_transparent_execution_stats();
+    auto expired = con.Query(prefix + ", snapshot_from_id=1) WHERE amount >= 5.00 ORDER BY id");
+    REQUIRE(state->next == mutation::action::idle);
+    REQUIRE(expired->HasError());
+    INFO(expired->GetError());
+    CHECK(expired->GetError().find("snapshot-1") != std::string::npos);
+    CHECK(expired->RowCount() == 0);
+    auto after = ctx->get_transparent_execution_stats();
+    CHECK(after.executions == before.executions);
+    CHECK(after.fallbacks == before.fallbacks);
+    auto check_rows = [&](duckdb::QueryResult& result) {
+      INFO((result.HasError() ? result.GetError() : ""));
+      REQUIRE_FALSE(result.HasError());
+      CHECK(fixture.collect_rows(result, false) ==
+            std::vector<std::vector<std::string>>{{"1"}, {"1"}, {"3"}});
+    };
+    auto recovered = con.Query(latest);
+    check_rows(*recovered);
+    CHECK(ctx->get_transparent_execution_stats().executions == before.executions + 1);
+
+    state->next = mutation::action::publish;
+    auto bound  = con.Query(latest);
+    REQUIRE(state->next == mutation::action::idle);
+    if (fallback) {
+      check_rows(*bound);
+    } else {
+      REQUIRE(bound->HasError());
+      INFO(bound->GetError());
+      CHECK(bound->GetError().find("missing_split_eligibility") != std::string::npos);
+      CHECK(bound->RowCount() == 0);
+    }
+    after = ctx->get_transparent_execution_stats();
+    CHECK(after.executions == before.executions + 1);
+    CHECK(after.fallbacks == before.fallbacks + fallback);
+    auto stale = con.Query(latest);
+    REQUIRE(stale->HasError());
+    CHECK(stale->GetErrorType() == duckdb::ExceptionType::BINDER);
+    CHECK(stale->GetError().find("amount") != std::string::npos);
+    // A new bind sees schema 1. Native evolution is outside the admitted profile.
+    fixture.run_ok("SET enable_duckdb_fallback=true");
+    auto renamed = con.Query(prefix + ") WHERE amount_new >= 5.00 ORDER BY id");
+    check_rows(*renamed);
+    after = ctx->get_transparent_execution_stats();
+    CHECK(after.executions == before.executions + 1);
+    CHECK(after.fallbacks == before.fallbacks + fallback + 1);
+    CHECK(after.fallback_replans == before.fallback_replans);
+    CHECK(after.runtime_fallbacks == before.runtime_fallbacks);
+    CHECK(ctx->admission_counts().active_queries == 0);
+    CHECK(ctx->admission_counts().queued_queries == 0);
+  }
+}
+
 TEST_CASE("Paimon planning and device waits honor query deadlines", "[.][paimon_signed_sql]")
 {
   using namespace std::chrono_literals;
