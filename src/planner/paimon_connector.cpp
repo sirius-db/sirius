@@ -733,8 +733,10 @@ std::optional<sm::preparation_request> prepare(op::sirius_physical_table_scan& s
            live = data.max_live_groups](
             uint64_t host, uint64_t device, uint64_t waiting, uint64_t resident) {
             auto const is_merge = route == paimon_split_decision::merge;
-            if (is_merge != (resident != 0))
-              throw std::logic_error("Paimon resident layout charge does not match scan route");
+            // RAW and DV may retain packed inputs. The budget checks every
+            // charge against the peak reserved for this slot.
+            if (is_merge && !resident)
+              throw std::logic_error("Missing Paimon merge layout charge");
             register_sql_plan(budget,
                               slot,
                               route,
