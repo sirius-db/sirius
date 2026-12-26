@@ -16,6 +16,7 @@
 #include <duckdb/planner/operator/logical_get.hpp>
 
 #include <algorithm>
+#include <set>
 #include <string_view>
 
 namespace sirius::planner {
@@ -50,9 +51,6 @@ std::vector<field> bind_schema(duckdb::LogicalGet& scan, std::string& json, char
   using namespace duckdb_yyjson;
   // The provider bounded the combined metadata before copying. Bound the parser too.
   if (scan.names.empty() || scan.names.size() != scan.returned_types.size()) mismatch();
-  // Bound the quadratic duplicate-name and field-ID checks independently of JSON bytes.
-  if (scan.names.size() > 64)
-    throw duckdb::InvalidInputException("Paimon field verification supports at most 64 columns");
   auto bytes = yyjson_read_max_memory_usage(json.size(), 0);
   if (!bytes) mismatch();
   auto storage = std::make_unique<char[]>(bytes);
@@ -73,9 +71,16 @@ std::vector<field> bind_schema(duckdb::LogicalGet& scan, std::string& json, char
   }
   auto fields = yyjson_obj_get(root, "fields");
   if (yyjson_arr_size(fields) != scan.names.size()) mismatch();
+  // Wide scans still need identity checks for bound fallback. Walk the JSON
+  // once and index the names and IDs without quadratic duplicate checks.
+  std::map<std::string_view, size_t> names;
+  std::set<int32_t> ids;
   std::vector<field> all;
-  for (size_t i = 0; i < scan.names.size(); ++i) {
-    auto column   = yyjson_arr_get(fields, i);
+  all.reserve(scan.names.size());
+  size_t i, n;
+  yyjson_val* column;
+  yyjson_arr_foreach(fields, i, n, column)
+  {
     auto value    = yyjson_obj_get(column, "type");
     auto type     = yyjson_is_str(value) ? text(value) : std::string_view{};
     bool nullable = !type.ends_with(" NOT NULL");
@@ -90,25 +95,26 @@ std::vector<field> bind_schema(duckdb::LogicalGet& scan, std::string& json, char
     auto number = static_cast<int32_t>(yyjson_get_uint(id));
     auto name   = text(yyjson_obj_get(column, "name"));
     if (name.empty() || name.find('\0') != std::string_view::npos) mismatch();
-    if (std::any_of(
-          all.begin(), all.end(), [&](auto const& f) { return f.id == number || f.name == name; }))
-      mismatch();
+    if (!names.emplace(name, i).second || !ids.insert(number).second) mismatch();
     all.push_back({number, std::string(name), nullable, kind});
   }
   // Match physical names before restoring them on a scan with SQL aliases.
   auto keys = yyjson_obj_get(root, "partitionKeys");
   if (yyjson_arr_size(keys) > all.size()) mismatch();
-  for (size_t i = 0; i < yyjson_arr_size(keys); ++i) {
-    auto name = text(yyjson_arr_get(keys, i));
-    auto it   = std::find_if(all.begin(), all.end(), [&](auto const& f) { return f.name == name; });
-    if (it == all.end() || it->partition) mismatch();
-    it->partition = true;
+  yyjson_val* key;
+  yyjson_arr_foreach(keys, i, n, key)
+  {
+    auto it = names.find(text(key));
+    if (it == names.end() || all[it->second].partition) mismatch();
+    all[it->second].partition = true;
   }
+  if (all.size() > paimon_sql_request::max_native_columns)
+    refusal = "Paimon native projection supports at most 64 columns";
   // Binding has already resolved SQL aliases to ordinals. The signed provider
   // builds its pruning predicates from LogicalGet::GetColumnName, including
   // when aliases exchange two same-typed fields. Keep the SQL result names
   // on the bound statement and give this scan its physical names for pushdown.
-  for (size_t i = 0; i < all.size(); ++i) {
+  for (i = 0; i < all.size(); ++i) {
     if (scan.names[i].GetIdentifierName() != all[i].name)
       scan.names[i] = duckdb::Identifier(all[i].name);
   }
@@ -118,13 +124,15 @@ std::vector<field> bind_schema(duckdb::LogicalGet& scan, std::string& json, char
 std::vector<int32_t> project(duckdb::LogicalGet const& scan, std::vector<field> const& all)
 {
   if (scan.names.size() != all.size() || scan.returned_types.size() != all.size()) mismatch();
-  if (scan.GetColumnIds().empty() || scan.GetColumnIds().size() > all.size()) unsupported();
+  bool supported = all.size() <= paimon_sql_request::max_native_columns;
   for (size_t i = 0; i < all.size(); ++i) {
     auto const& f = all[i];
     if (scan.names[i].GetIdentifierName() != f.name) mismatch();
-    if (f.type == field::kind::unsupported) unsupported();
+    if (f.type == field::kind::unsupported) supported = false;
     check_type(f.type, scan.returned_types[i]);
   }
+  if (!supported || scan.GetColumnIds().empty() || scan.GetColumnIds().size() > all.size())
+    unsupported();
   std::vector<int32_t> result;
   for (auto const& column : scan.GetColumnIds()) {
     if (!column.HasPrimaryIndex() || column.HasChildren() || column.GetPrimaryIndex() >= all.size())

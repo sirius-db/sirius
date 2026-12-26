@@ -234,7 +234,11 @@ class SiriusConnectionState : public ClientContextState {
   {
     if (!paimon_input_count()) return false;
     for (auto const& input : bound_paimon_->inputs)
-      if (!input.binding) return false;
+      // Keep the authenticated binding for drift detection, but require the
+      // fallback predicate guard outside the verified projection profile.
+      if (!input.binding ||
+          input.schema.size() > sirius::planner::paimon_sql_request::max_native_columns)
+        return false;
     return true;
   }
   [[nodiscard]] std::string paimon_diagnostic() const

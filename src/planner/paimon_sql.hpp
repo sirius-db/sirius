@@ -23,6 +23,8 @@ void register_paimon_option(duckdb::DBConfig&);
 
 // A request only. No source can be authorized by a setting or table function name.
 struct paimon_sql_request {
+  // Bound native projection matching independently of the provider's byte limit.
+  static constexpr size_t max_native_columns = 64;
   struct field {
     int32_t id;
     std::string name;
