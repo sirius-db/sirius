@@ -279,54 +279,57 @@ def check_route(trace, receipts, warehouse, pid, *, descriptor, plans=None):
         key = "append_a" if snapshot == 1 else "append_b"
         (case,) = [c for c in cases if c["id"] == key]
         expected = [
-            f"{i},{amount if amount is not None else 'NULL'}"
+            f"observed_row={i},{amount if amount is not None else 'NULL'}"
             for i, amount in case["rows"]
         ]
-        require(
-            re.findall(r"^observed_row=(.*)$", receipt, re.M) == expected,
-            "wrong SQL rows",
+        # The numeric result rendering has no '='. Consume every machine record
+        # once, so a valid line cannot mask contradictory or repeated evidence.
+        bounds, activity, *facts, outcome = (
+            line for line in receipt.splitlines() if "=" in line
         )
-        require(
-            re.findall(r"^process_id=(.*)$", receipt, re.M) == [str(pid)],
-            "wrong SQL PID",
-        )
-        require("recovery=42 type=BIGINT" in receipt.splitlines(), "missing recovery")
-        ((start, stop),) = re.findall(r"^trace_range=(\d+),(\d+)$", receipt, re.M)
-        start, stop = int(start), int(stop)
+        window = re.fullmatch(r"trace_range=(\d+),(\d+)", bounds)
+        require(window, "invalid trace range")
+        start, stop = map(int, window.groups())
         windows.append((start, stop))
         cpu = name == "forced-cpu"
-        ((gpu, tasks),) = re.findall(
-            r" gpu_execution=([01]) fallback=false .* gpu_task_starts=(\d+)$",
-            receipt,
-            re.M,
+        stats = re.fullmatch(
+            r"query_ordinal=\d+ planning_generation=\d+ gpu_execution=([01]) fallback=false "
+            r"window_tasks_started_before=(\d+) window_tasks_started_after=(\d+) gpu_task_starts=(\d+)",
+            activity,
         )
+        require(stats, "invalid SQL activity")
+        gpu, before, after, tasks = map(int, stats.groups())
         require(
-            int(gpu) == (not cpu) and (int(tasks) > 0) == (not cpu),
+            gpu == (not cpu) and (tasks > 0) == (not cpu) and after - before == tasks,
             "wrong GPU activity",
         )
-        collected = [
-            int(x) for x in re.findall(r"^collector_input=(.*)$", receipt, re.M)
-        ]
-        require(
-            len(collected) == int(tasks), "expected one collected batch per scan task"
-        )
+        rows = expected.copy()
+        if name == "history-latest-control":
+            rows.append("snapshot_1_oracle=typed_result_mismatch")
+        rows.extend(["recovery=42 type=BIGINT", f"process_id={pid}"])
+        require(facts[: len(rows)] == rows, "wrong SQL rows, control, recovery or PID")
+        inputs = facts[len(rows) :]
+        require(len(inputs) == tasks, "expected one collected batch per scan task")
         if cpu:
             require(
-                not collected and "gpu_device=" not in receipt,
-                "CPU received GPU batches",
-            )
-            require(
                 start == stop
-                and "cpu_binding=authenticated-and-delegated gpu_qualification=cpu_route_rejection"
-                in receipt.splitlines(),
+                and outcome
+                == "cpu_binding=authenticated-and-delegated gpu_qualification=cpu_route_rejection",
                 "missing forced CPU rejection",
             )
         else:
             if plans is not None:
                 require(isinstance(plans[name], list) and plans[name], "missing plan")
-            ((device, execution),) = re.findall(
-                r"^gpu_device=(\d+) execution_id=([1-9]\d*)$", receipt, re.M
+            require(
+                all(re.fullmatch(r"collector_input=\d+", line) for line in inputs),
+                "invalid collector input",
             )
+            collected = [int(line.split("=")[1]) for line in inputs]
+            destination = re.fullmatch(
+                r"gpu_device=(\d+) execution_id=([1-9]\d*)", outcome
+            )
+            require(destination, "invalid GPU outcome")
+            device, execution = destination.groups()
             events = records(trace[start:stop])
             query = number(events[0], "query_id", 1)
             require(query not in queries, "replayed query")
