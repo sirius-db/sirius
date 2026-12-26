@@ -552,62 +552,90 @@ TEST_CASE("Paimon plans Java uncompressed Avro manifests and enforces the block 
     p.env.limits.max_block_decompressed_bytes = 1;
     refuses(paimon_refusal::limit, [&] { p.run({0}); });
   }
-  SECTION("an unexpected file extension is rejected before scheduling")
+  REQUIRE(p.retained.expired());
+}
+
+TEST_CASE("Paimon validates corrupt file metadata before zero-row declines", "[paimon_append_plan]")
+{
+  using namespace std::string_literals;
+  sirius::test::scoped_temp_directory temp;
+  auto copy = fs::path(temp.directory) / "plain.db" / "uncompressed";
+  fs::create_directories(copy);
+  fs::copy(sirius::test::test_project_root() /
+             "test/cpp/integration/data/paimon_planning/plain.db/uncompressed",
+           copy,
+           fs::copy_options::recursive);
+  planner p(copy);
+  p.metadata.snapshot_id = 1;
+  auto manifest          = copy / "manifest/manifest-207290e4-9726-4e9c-a8e4-8a9f5786f7e2-0";
+  std::ifstream in(manifest, std::ios::binary);
+  std::string const original{std::istreambuf_iterator<char>(in), {}};
+  auto const suffix = original.find(".parquet");
+  REQUIRE(suffix != std::string::npos);
+  auto const block = original.rfind("\x02\x84\x03"s, suffix);
+  REQUIRE(block != std::string::npos);
+  auto const size = suffix + 8;
+  REQUIRE(original.substr(size, 3) == "\x94\x05\x02"s);
+  auto const name = original.find("data-", block);
+  REQUIRE(name < suffix);
+  auto write = [&](std::string const& bytes) {
+    std::ofstream out(manifest, std::ios::binary);
+    out << bytes;
+    out.close();
+    REQUIRE(out.good());
+  };
+  auto invalid = [&] {
+    CHECK_THROWS_MATCHES(
+      p.run({0}), paimon_planning_error, Catch::Matchers::Message("Unsupported Paimon data file"));
+    REQUIRE(p.retained.expired());
+  };
+  write(std::string(original).replace(suffix, 8, ".unknown"));
+  invalid();
+
+  for (bool empty : {false, true}) {
+    CAPTURE(empty);
+    auto bytes = original;
+    if (empty) bytes[size + 2] = '\0';
+    // Keep the Avro block valid when replacing 330 (two bytes) with 12 or 13.
+    auto small = bytes;
+    small.replace(size, 2, 1, '\x18');
+    small[block + 1] = '\x82';
+    write(small);
+    invalid();
+
+    // A canonical path inside the table but outside the declared bucket.
+    bytes.replace(name, 5, "part/");
+    write(bytes);
+    CHECK_THROWS_WITH(p.run({0}), "Paimon file outside its expected bucket");
+    REQUIRE(p.retained.expired());
+
+    small[size] = '\x1a';
+    write(small);
+    {
+      auto plan = p.run({0});
+      if (empty) {
+        CHECK(plan->admission == paimon_split_decision::missing_split_eligibility);
+        CHECK(plan->splits.empty());
+        CHECK(plan->raw_splits.empty());
+        CHECK_FALSE(plan->owner);
+      } else {
+        REQUIRE(plan->admission == option_route);
+        REQUIRE(plan->splits.size() == 1);
+        REQUIRE(plan->splits.front().files.size() == 1);
+        CHECK(plan->splits.front().files.front().file_size == 13);
+      }
+    }
+    REQUIRE(p.retained.expired());
+  }
+
+  write(original);
   {
-    sirius::test::scoped_temp_directory temp;
-    auto copy = fs::path(temp.directory) / "plain.db" / "uncompressed";
-    fs::create_directories(copy);
-    fs::copy(p.root, copy, fs::copy_options::recursive);
-    auto manifest = copy / "manifest/manifest-207290e4-9726-4e9c-a8e4-8a9f5786f7e2-0";
-    std::ifstream in(manifest, std::ios::binary);
-    std::string const original_bytes{std::istreambuf_iterator<char>(in), {}};
-    auto bytes  = original_bytes;
-    auto suffix = bytes.find(".parquet");
-    REQUIRE(suffix != std::string::npos);
-    bytes.replace(suffix, 8, ".unknown");
-    std::ofstream(manifest, std::ios::binary) << bytes;
-    p.metadata.path = copy.string();
-    REQUIRE_THROWS_MATCHES(
-      p.run({0}), paimon_planning_error, Catch::Matchers::Message("Unsupported Paimon data file"));
-    REQUIRE(p.retained.expired());
-
-    using namespace std::string_literals;
-    auto block_size = original_bytes.rfind("\x02\x84\x03"s, suffix);
-    REQUIRE(block_size != std::string::npos);
-    REQUIRE(original_bytes.substr(suffix + 8, 3) == "\x94\x05\x02"s);
-    auto rewrite_size = [&](char zigzag_file_size) {
-      auto edited = original_bytes;
-      edited.replace(suffix + 8, 2, 1, zigzag_file_size);
-      edited[block_size + 1] = '\x82';
-      std::ofstream(manifest, std::ios::binary) << edited;
-    };
-    rewrite_size('\x18');
-    REQUIRE_THROWS_MATCHES(
-      p.run({0}), paimon_planning_error, Catch::Matchers::Message("Unsupported Paimon data file"));
-    REQUIRE(p.retained.expired());
-    rewrite_size('\x1a');
-    {
-      auto min_valid = p.run({0});
-      REQUIRE(min_valid->admission == option_route);
-      REQUIRE(min_valid->splits.size() == 1);
-      CHECK(min_valid->splits.front().files.front().file_size == 13);
-    }
-    REQUIRE(p.retained.expired());
-    {
-      auto zero_rows            = original_bytes;
-      zero_rows[suffix + 8 + 2] = '\x00';
-      std::ofstream(manifest, std::ios::binary) << zero_rows;
-      auto declined_zero = p.run({0});
-      CHECK(declined_zero->admission == paimon_split_decision::missing_split_eligibility);
-      CHECK(declined_zero->splits.empty());
-      CHECK(declined_zero->raw_splits.empty());
-      CHECK_FALSE(declined_zero->owner);
-      REQUIRE(p.retained.expired());
-    }
-
-    fs::copy_file(
-      p.root / "manifest" / manifest.filename(), manifest, fs::copy_options::overwrite_existing);
-    REQUIRE(p.run({0})->admission == option_route);
+    auto reopened = p.run({0});
+    REQUIRE(reopened->admission == option_route);
+    REQUIRE(reopened->splits.size() == 1);
+    REQUIRE(reopened->splits.front().files.size() == 1);
+    CHECK(reopened->splits.front().files.front().file_size == 330);
+    CHECK(reopened->splits.front().files.front().row_count == 1);
   }
   REQUIRE(p.retained.expired());
 }
