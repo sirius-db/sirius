@@ -299,6 +299,50 @@ TEST_CASE("Paimon append prunes Parquet row groups and applies reader pushdown f
   }
 }
 
+TEST_CASE("Paimon reader preserves SQL truth for nullable cross-column OR",
+          "[scan][paimon_append][paimon_nullable_or]")
+{
+  fixture f;
+  f.split->fields = {{0, "pos", 0, 0, true}, {1, "a", 0, 0, true}, {2, "b", 0, 0, true}};
+  auto path       = (fs::path(f.dir) / "nullable.parquet").string();
+  // Physical INT64 is required for both predicate columns. Duplicate payloads
+  // and a separate ordinal expose both dropped matches and extra rows.
+  auto result = f.con.Query(
+    "COPY (SELECT i::BIGINT AS pos, x::BIGINT AS a, y::BIGINT AS b FROM (VALUES "
+    "(0,1,NULL),(1,NULL,2),(2,NULL,NULL),(3,0,NULL),(4,NULL,0),(5,1,2),"
+    "(6,0,0),(7,1,NULL)) t(i,x,y) ORDER BY i) TO " +
+    duckdb::Value(path).ToSQLString() + " (FORMAT PARQUET, FIELD_IDS {pos:0,a:1,b:2})");
+  if (result->HasError()) FAIL(result->GetError());
+  f.split->files.push_back({path, static_cast<int64_t>(fs::file_size(path)), 8, 4});
+  auto ctx        = sirius::test::make_test_local_ioctx();
+  auto const bulk = GENERATE(false, true);
+  CAPTURE(bulk);
+  sirius::io::bulk_read_registration registration;
+  if (bulk) registration = sirius::io::bulk_read_registration(*ctx);
+  rmm::cuda_stream stream;
+  auto read = [&](std::optional<filter_node> hint) {
+    f.split->files.front().pushdown_filter = std::move(hint);
+    auto group                             = f.open(0, ctx);
+    REQUIRE(prefers_bulk_materialize(group->sources, group->options) == bulk);
+    REQUIRE(group->selected_rows == 8);
+    auto batch = decode(std::move(group), stream, cudf::get_current_device_resource_ref(), {});
+    auto view  = batch->view();
+    REQUIRE(view.num_rows() > 0);
+    return download<int64_t>(view.column(0).head(), view.num_rows());
+  };
+  using op = filter_node::op;
+  filter_node a{op::equal, 1, {{filter_literal::kind::bigint, 1}}, {}};
+  filter_node b{op::equal, 2, {{filter_literal::kind::bigint, 2}}, {}};
+  CHECK(read(std::nullopt) == std::vector<int64_t>{0, 1, 2, 3, 4, 5, 6, 7});
+  CHECK(read(a) == std::vector<int64_t>{0, 5, 7});
+  filter_node either{op::or_op, -1, {}, {a, b}};
+  CHECK(read(either) == std::vector<int64_t>{0, 1, 5, 7});
+  CHECK(read(filter_node{op::or_op, -1, {}, {b, a}}) == std::vector<int64_t>{0, 1, 5, 7});
+  filter_node tail{op::greater_than, 0, {{filter_literal::kind::bigint, 0}}, {}};
+  CHECK(read(filter_node{op::and_op, -1, {}, {tail, either}}) == std::vector<int64_t>{1, 5, 7});
+  CHECK(f.lease.expired());
+}
+
 TEST_CASE("Paimon append reads the name-bound fixed decimal fixture only with explicit mapping",
           "[scan][paimon_append]")
 {
