@@ -113,6 +113,10 @@ def fixture(root, pid, history=False, mutate=None):
 
 def descriptor_events(events):
     events[0].update(
+        scan_count=1,
+        dv_scans=0,
+        partition_equals={},
+        partition_pruned_empty=False,
         planned_files=events[0]["snapshot_id"],
         planned_splits=1,
         sdk_plan_bytes=1,
@@ -121,7 +125,16 @@ def descriptor_events(events):
     )
     for event in events:
         if event["event"] == "decode":
-            event.update(source_split_index=0, source_file_index=event["file_index"])
+            event.update(
+                source_split_index=0,
+                source_file_index=event["file_index"],
+                file_rows=event["rows"],
+            )
+            if event["file_index"] == event["first_file"]:
+                event.update(
+                    handle_share=events[0]["snapshot_id"],
+                    group_row_groups=event["files"],
+                )
     events[-1].update(budgets=[dict(scan_id=1, sdk_current_bytes=0, sdk_peak_bytes=2)])
 
 
@@ -176,6 +189,28 @@ class DecodeTests(unittest.TestCase):
                 )
             with self.assertRaisesRegex(ValueError, "extra trace"):
                 check_route(trace + trace, receipts, root, 1, descriptor=True)
+
+    def test_unfiltered_descriptor_inputs(self):
+        root = Path("/warehouse")
+        for index, field, value in (
+            (0, "scan_count", 2),
+            (0, "scan_count", True),
+            (0, "dv_scans", 1),
+            (0, "partition_equals", {"0": 1}),
+            (0, "partition_pruned_empty", True),
+            (2, "file_rows", 9),
+            (1, "group_row_groups", 1),
+            (2, "group_row_groups", 2),
+        ):
+            with self.subTest(field=field, value=value):
+
+                def corrupt(events):
+                    descriptor_events(events)
+                    events[index][field] = value
+
+                trace, _, receipts = fixture(root, 1, mutate=corrupt)
+                with self.assertRaisesRegex(ValueError, field):
+                    check_route(trace, receipts, root, 1, descriptor=True)
 
     def test_wrong_or_incomplete_route(self):
         root = Path("/warehouse")

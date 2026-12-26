@@ -212,6 +212,8 @@ class RouteReplay(unittest.TestCase):
 
     def test_task_must_run_on_gpu_and_consume_owned_batches(self):
         for original, changed, diagnostic in [
+            ('"origin_tier":"SOURCE"', '"origin_tier":"HOST"', "SOURCE"),
+            ('"input_batch_ids":[]', '"input_batch_ids":[999]', "batch"),
             ('"target_tier":"GPU"', '"target_tier":"HOST"', "GPU"),
             ('"input_batch_ids":[0]', '"input_batch_ids":[99]', "batch"),
         ]:
