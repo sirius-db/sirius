@@ -29,6 +29,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -522,57 +523,6 @@ TEST_CASE("Bound Paimon joins keep their original rows or fail before execution"
   auto const forced = context->get_transparent_execution_stats();
   rows(join, expected);
   CHECK(context->get_transparent_execution_stats().executions == forced.executions);
-#ifdef SIRIUS_PAIMON_NATIVE_SCAN
-  {
-    namespace sm          = sirius::scan_manager;
-    auto const query_sql  = scan(2);
-    auto const small_yaml = std::filesystem::path(temp.directory) / "small_signed_host.yaml";
-    write_small_host_config(small_yaml);
-    context.reset();
-    fixture.con->Query("USE memory;");
-    fixture.con->Query("DETACH " + fixture.attach_alias + ";");
-    fixture.con.reset();
-    fixture.db.reset();
-    fixture.config_guard.reset();
-
-    sirius::util::env_guard const small_cfg("SIRIUS_TEST_INTEGRATION_CONFIG", small_yaml.string());
-    sirius::test::GpuExecutionFixture tiny;
-    REQUIRE(tiny.db);
-    tiny.run_ok("SET autoinstall_known_extensions=false");
-    tiny.run_ok("SET autoload_known_extensions=false");
-    tiny.run_ok("LOAD paimon");
-    tiny.run_ok("SET gpu_execution=true");
-    tiny.run_ok("SET enable_paimon_gpu=true");
-    tiny.run_ok("SET enable_duckdb_fallback=false");
-    auto tiny_ctx = sirius::test::get_registered_sirius_context(*tiny.con);
-    REQUIRE(tiny_ctx);
-    auto hosts =
-      tiny_ctx->get_memory_manager().get_memory_spaces_for_tier(cucascade::memory::Tier::HOST);
-    REQUIRE_FALSE(hosts.empty());
-    sm::host_reservation_provider host_provider(tiny_ctx->get_memory_manager());
-    auto const drain_bytes = hosts.front()->get_available_memory();
-    REQUIRE(drain_bytes > 0);
-    auto drained = host_provider.request(hosts.front()->get_id(), drain_bytes);
-    REQUIRE(drained.has_value());
-    auto held_blocks = drained->handle->allocate_blocks(drain_bytes);
-    REQUIRE(hosts.front()->get_available_memory() == 0);
-    auto const before = tiny_ctx->get_transparent_execution_stats();
-    std::jthread release_host(
-      [&host_provider, blocks = std::move(held_blocks), grant = std::move(*drained)]() mutable {
-        std::this_thread::sleep_for(std::chrono::milliseconds(8));
-        blocks = {};
-        host_provider.release(std::move(grant));
-      });
-    auto res = tiny.con->Query(query_sql);
-    REQUIRE(res);
-    INFO((res->HasError() ? res->GetError() : ""));
-    REQUIRE_FALSE(res->HasError());
-    CHECK(tiny.collect_rows(*res) == std::vector<std::vector<std::string>>{{"1"}, {"1"}, {"3"}});
-    auto const after = tiny_ctx->get_transparent_execution_stats();
-    CHECK(after.executions == before.executions + 1);
-    CHECK(after.fallbacks == before.fallbacks);
-  }
-#endif
 }
 
 #ifdef SIRIUS_PAIMON_NATIVE_SCAN
@@ -591,6 +541,138 @@ void load_signed_paimon(sirius::test::GpuExecutionFixture& fixture)
   fixture.run_ok("SET enable_paimon_gpu=true");
 }
 }  // namespace
+
+TEST_CASE("Paimon HOST admission waits outside the execution slot", "[.][paimon_signed_sql]")
+{
+  namespace sm = sirius::scan_manager;
+  using namespace std::chrono_literals;
+  auto table = sirius::test::integration_config_path().parent_path() /
+               "data/paimon_conformance/warehouse/reference.db/append_basic";
+  auto sql = "SELECT id FROM paimon_scan(" + duckdb::Value(table.string()).ToSQLString() +
+             ", snapshot_from_id=2) WHERE amount >= 5.00 ORDER BY id";
+  sirius::util::env_guard const enabled("SIRIUS_DISABLE", std::nullopt);
+  sirius::test::scoped_temp_directory temp;
+  auto yaml = std::filesystem::path(temp.directory) / "host.yaml";
+  for (bool impossible : {false, true}) {
+    CAPTURE(impossible);
+    write_small_host_config(yaml);
+    if (impossible) {
+      // One consumer per configured block leaves less than one block per
+      // query after mandatory spill headroom, even with no live allocations.
+      std::ofstream config(yaml, std::ios::app);
+      config << "  max_concurrent_queries: 512\n";
+      REQUIRE(config.good());
+    }
+    sirius::util::env_guard const small("SIRIUS_TEST_INTEGRATION_CONFIG", yaml.string());
+    sirius::test::GpuExecutionFixture fixture;
+    load_signed_paimon(fixture);
+    fixture.run_ok("SET enable_duckdb_fallback=false");
+    auto& con = *fixture.con;
+    auto ctx  = sirius::test::get_registered_sirius_context(con);
+    REQUIRE(ctx);
+    auto hosts =
+      ctx->get_memory_manager().get_memory_spaces_for_tier(cucascade::memory::Tier::HOST);
+    REQUIRE_FALSE(hosts.empty());
+    auto& host = *hosts.front();
+    sm::host_reservation_provider provider(ctx->get_memory_manager());
+    auto const capacity = host.get_available_memory();
+    REQUIRE(capacity > 0);
+    auto const reservations = host.get_active_reservation_count();
+
+    enum class action { available, release, exhaust, deadline, cancel, unavailable };
+    auto run = [&](action mode) {
+      CAPTURE(static_cast<int>(mode));
+      bool const contend = mode != action::available;
+      bool const success = !impossible && (mode == action::available || mode == action::release);
+      if (mode == action::deadline) fixture.run_ok("SET max_execution_time=1000");
+      auto const before = ctx->get_transparent_execution_stats();
+      auto const slots  = ctx->admission_counts().completed_queries;
+      paimon_envelopes probe(*ctx);
+      std::optional<sm::reservation_grant> held;
+      sm::backing_blocks blocks{};
+      if (contend) {
+        held = provider.request(host.get_id(), capacity);
+        REQUIRE(held);
+        blocks = held->handle->allocate_blocks(capacity);
+        REQUIRE(host.get_available_memory() == 0);
+      }
+      auto release = [&] {
+        blocks = {};
+        provider.release(std::move(*held));
+        held.reset();
+      };
+      // This fixture has one client. Only dropping an execution permit advances
+      // completed_queries. Planning and the Paimon FIFO use different counters.
+      auto pending            = std::async(std::launch::async, [&] { return con.Query(sql); });
+      constexpr auto watchdog = 10s;  // As in the signed cancellation test, only a hang guard.
+      auto const end          = std::chrono::steady_clock::now() + watchdog;
+      if (contend) {
+        while (ctx->admission_counts().completed_queries == slots &&
+               pending.wait_for(0ms) != std::future_status::ready &&
+               std::chrono::steady_clock::now() < end)
+          std::this_thread::yield();
+        auto const rejected = ctx->admission_counts();
+        CHECK(rejected.completed_queries > slots);
+        CHECK(rejected.active_queries == 0);
+        CHECK(host.get_available_memory() == 0);
+        if (mode == action::release) release();
+        if (mode == action::cancel) con.Interrupt();
+        if (mode == action::unavailable) ctx->mark_runtime_unavailable();
+      }
+      auto const done = pending.wait_until(end) == std::future_status::ready;
+      if (!done) con.Interrupt();
+      if (held) release();
+      auto result = pending.get();
+      REQUIRE(done);
+      REQUIRE(result);
+      INFO((result->HasError() ? result->GetError() : ""));
+      auto const counts   = ctx->admission_counts();
+      auto const attempts = counts.completed_queries - slots;
+      CAPTURE(attempts);
+      // Unchanged HOST capacity must not churn execution admissions.
+      CHECK(attempts == (mode == action::release ? 2 : 1));
+      CHECK(counts.active_queries == 0);
+      CHECK(counts.queued_queries == 0);
+      CHECK(probe.calls == (success ? 1 : 0));
+      auto const after = ctx->get_transparent_execution_stats();
+      CHECK(after.executions == before.executions + success);
+      CHECK(after.fallbacks == before.fallbacks);
+      CHECK(after.runtime_fallbacks == before.runtime_fallbacks);
+      CHECK(after.fallback_replans == before.fallback_replans);
+      if (success) {
+        REQUIRE_FALSE(result->HasError());
+        CHECK(fixture.collect_rows(*result, false) ==
+              std::vector<std::vector<std::string>>{{"1"}, {"1"}, {"3"}});
+      } else {
+        REQUIRE(result->HasError());
+        CHECK(result->RowCount() == 0);
+        if (mode == action::cancel || mode == action::deadline) {
+          CHECK(result->GetErrorType() == duckdb::ExceptionType::INTERRUPT);
+          if (mode == action::deadline)
+            CHECK(result->GetError().find("Query exceeded maximum execution time") !=
+                  std::string::npos);
+        } else if (mode == action::unavailable) {
+          CHECK(result->GetError().find("Sirius GPU runtime is unavailable") != std::string::npos);
+        } else {
+          CHECK(result->GetError().find("Paimon HOST share cannot fund one block") !=
+                std::string::npos);
+        }
+      }
+      result.reset();
+      CHECK(host.get_available_memory() == capacity);
+      CHECK(host.get_active_reservation_count() == reservations);
+      if (mode == action::deadline) fixture.run_ok("RESET max_execution_time");
+    };
+    run(action::available);
+    if (impossible) continue;
+    run(action::release);
+    run(action::exhaust);
+    run(action::deadline);
+    run(action::cancel);
+    run(action::available);  // Same connection and single Paimon permit after cancellation.
+    run(action::unavailable);
+  }
+}
 #endif
 
 #if defined(SIRIUS_PAIMON_NATIVE_SCAN) && defined(SIRIUS_PAIMON_MOR)
