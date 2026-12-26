@@ -8,6 +8,7 @@
 #include "scan/paimon_append_test_fixture.hpp"
 #include "sirius/exception.hpp"
 #include "util/env_guard.hpp"
+#include "utils/test_paths.hpp"
 
 #include <cudf/utilities/memory_resource.hpp>
 
@@ -303,7 +304,7 @@ TEST_CASE("Paimon append reads the name-bound fixed decimal fixture only with ex
 {
   fixture f;
   f.split->fields = {{0, "id", 0, 0, false}, {1, "amount", 12, 2, true}};
-  auto dir        = fs::path(__FILE__).parent_path().parent_path() /
+  auto dir        = sirius::test::test_project_root() / "test/cpp" /
              "integration/data/paimon_conformance/warehouse/reference.db/append_basic/bucket-0";
   for (auto const& [name, rows] : std::vector<std::pair<std::string, int>>{
          {"data-d4e61164-1465-4a7e-9d93-a24709c43615-0.parquet", 3},
@@ -886,7 +887,7 @@ TEST_CASE("Paimon append verifies every unnumbered column before decoding a proj
   s.binding          = append_split::mapping::same_schema_names;
   s.projection_count = 1;
   auto path =
-    fs::absolute(fs::path(__FILE__).parent_path().parent_path() /
+    fs::absolute(sirius::test::test_project_root() / "test/cpp" /
                  "integration/data/paimon_conformance/warehouse/reference.db/append_basic/bucket-0/"
                  "data-d4e61164-1465-4a7e-9d93-a24709c43615-0.parquet");
   s.files.push_back({path.string(), static_cast<int64_t>(fs::file_size(path)), 3, s.schema_id});

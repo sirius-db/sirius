@@ -16,6 +16,7 @@
 #include "pipeline/sirius_pipeline.hpp"
 #include "sirius/exception.hpp"
 #include "utils/telemetry_utils.hpp"
+#include "utils/test_paths.hpp"
 
 #include <cudf/column/column_factories.hpp>
 #include <cudf/utilities/memory_resource.hpp>
@@ -316,7 +317,7 @@ TEST_CASE("Paimon retries only before the scheduled append take",
 TEST_CASE("Paimon retries only before taking the scheduled MOR input",
           "[scan][paimon_append][paimon_keyed_retry]")
 {
-  auto dir = fs::canonical(fs::path(__FILE__).parent_path() / "data/paimon");
+  auto dir = fs::canonical(sirius::test::test_project_root() / "test/cpp/scan/data/paimon");
   group_limits limits{8, 32 << 20, 64 << 20, 256 << 20, 2 << 20, 64 << 20};
   auto split =
     std::make_shared<append_split>(append_split{2,
@@ -541,7 +542,7 @@ TEST_CASE("Paimon DV pruning fits both mask allocations before scheduled decode"
     restore   = false;
   }
 
-  auto dir   = fs::canonical(fs::path(__FILE__).parent_path() / "data/paimon");
+  auto dir   = fs::canonical(sirius::test::test_project_root() / "test/cpp/scan/data/paimon");
   auto path  = dir / ("dv-" + std::to_string(rows) + "-" + std::to_string(gap) + ".parquet");
   auto split = dv_test_split({{path.string(), static_cast<int64_t>(fs::file_size(path)), rows, 0}});
   split->files.front().pushdown_filter =
@@ -644,7 +645,7 @@ TEST_CASE("Paimon DV pruning fits both mask allocations before scheduled decode"
 TEST_CASE("Paimon retries only before taking the scheduled DV input",
           "[scan][paimon_append][paimon_keyed_retry]")
 {
-  auto dir = fs::canonical(fs::path(__FILE__).parent_path() / "data/paimon");
+  auto dir = fs::canonical(sirius::test::test_project_root() / "test/cpp/scan/data/paimon");
   group_limits limits{8, 32 << 20, 64 << 20, 256 << 20, 2 << 20, 64 << 20};
   auto split = dv_test_split(
     {{(dir / "dv-a.parquet").string(), 1366, 4, 0}, {(dir / "dv-b.parquet").string(), 1281, 3, 0}});
