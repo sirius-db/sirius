@@ -139,14 +139,20 @@ TEST_CASE("Paimon descriptor distinguishes missing decisions from a file with no
   CHECK_THROWS_AS(read_sdk_deletions(plan.get(), 0, original({{a, 4}, {b, 3}, {a, 1}}), 1),
                   std::invalid_argument);
   CHECK_THROWS_AS(read_sdk_deletions(plan.get(), 0, original({{a, 3}}), 1), std::invalid_argument);
-  std::stop_source stop;
-  stop.request_stop();
-  CHECK_THROWS_AS(read_sdk_deletions(plan.get(), 0, positions, 1, stop.get_token()),
-                  sirius::query_interrupted);
   auto last = original({{c, 1}}, {{0, 0, 1}});
   std::array<dv::read_timing, 1> timing{};
   auto none = read_sdk_deletions(plan.get(), 2, last, 0, {}, timing);
   check_completed_selection(timing.front());
+  // Reusing the same storage after a pre-cancel must not report the prior call.
+  std::stop_source stop;
+  stop.request_stop();
+  CHECK_THROWS_AS(read_sdk_deletions(plan.get(), 2, last, 0, stop.get_token(), timing),
+                  sirius::query_interrupted);
+  CHECK(timing.front().begin_ns == 0);
+  CHECK(timing.front().read_ns == 0);
+  CHECK(timing.front().bitmap_ns == 0);
+  CHECK(timing.front().release_ns == 0);
+  CHECK(timing.front().end_ns == 0);
   REQUIRE(none.size() == 1);
   CHECK(std::holds_alternative<no_deletions>(none[0].mask));
   CHECK(measure_deletion_masks(last, 1, none).host == 0);
@@ -297,7 +303,9 @@ TEST_CASE("Paimon packed DV checks all descriptors before reading and restarts f
   CHECK_THROWS_AS(pending.get(), sirius::query_interrupted);
   CHECK_FALSE(pool->timed_out);
   CHECK(times[0].read_ns > 0);
-  CHECK(times[2].read_ns == 0);
+  CHECK(times[0].end_ns == 0);
+  for (auto const& later : std::span{times}.subspan(1))
+    CHECK(later.read_ns == 0);
   CHECK(pool->CurrentUsage() == baseline);
   CHECK_THROWS_AS(load(1500), std::length_error);
   CHECK(pool->CurrentUsage() == baseline);

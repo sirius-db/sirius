@@ -66,6 +66,8 @@ struct read_timing {
   std::span<read_timing> timings,
   std::shared_mutex* gate)
 {
+  for (auto& timing : timings)
+    timing = {};
   auto check_stop = [&] {
     if (stop.stop_requested()) throw query_interrupted{};
   };
@@ -78,8 +80,6 @@ struct read_timing {
   auto const& runs  = positions.domain()->file_runs;
   if (!timings.empty() && timings.size() != group.size())
     throw std::invalid_argument("Paimon DV timing count mismatch");
-  for (auto& timing : timings)
-    timing = {};
   positions.validate(positions.input_domain_length());
   if (first_file) {
     validate_disjoint_runs(*positions.domain());
