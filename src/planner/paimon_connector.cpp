@@ -41,7 +41,6 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
-#include <chrono>
 #include <cstdlib>
 #include <future>
 #include <memory>
@@ -614,7 +613,7 @@ auto plan_bound(retained_scan const& data,
     });
   auto result = task.get_future();
   std::jthread worker(std::move(task));
-  while (result.wait_for(std::chrono::milliseconds(10)) != std::future_status::ready) {
+  while (result.wait_for(paimon_interrupt_poll) != std::future_status::ready) {
     if (cancelled()) {
       worker.request_stop();
       throw duckdb::InterruptException();
@@ -990,7 +989,7 @@ void admit_paimon_query(duckdb::LogicalOperator& root,
       static_valid = true;
     } catch (std::invalid_argument const&) {
     }
-    if (static_valid) throw sm::preparation_resource_error(error.what(), false);
+    if (static_valid) throw paimon_host_contention(error.what(), available);
     throw;
   }
   auto const& resources = sized->resources;

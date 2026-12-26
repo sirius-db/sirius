@@ -9,6 +9,7 @@
 #include <cucascade/memory/config.hpp>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <limits>
 #include <optional>
@@ -17,6 +18,19 @@
 #include <variant>
 
 namespace sirius::planner {
+// Bound cancellation latency at the same cadence during HOST and SDK planning waits.
+inline constexpr auto paimon_interrupt_poll = std::chrono::milliseconds{10};
+
+// Only a live shortfall which would fit at full capacity is eligible for a retry.
+// Keep the failed sample: a release before the caller starts waiting must count.
+struct paimon_host_contention final : scan_manager::preparation_resource_error {
+  paimon_host_contention(char const* message, uint64_t available)
+    : preparation_resource_error(message, false), observed_available(available)
+  {
+  }
+  uint64_t const observed_available;
+};
+
 struct paimon_host_guard {
   int node;
   uint64_t minimum;

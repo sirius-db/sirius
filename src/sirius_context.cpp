@@ -50,6 +50,9 @@
 #include "op/discard_copy_function.hpp"
 #include "planner/distributed_plan.hpp"
 #include "planner/paimon_connector.hpp"
+#ifdef SIRIUS_PAIMON_NATIVE_SCAN
+#include "planner/paimon_resources.hpp"
+#endif
 #include "planner/paimon_sql.hpp"
 #include "planner/sirius_physical_plan_generator.hpp"
 #include "scan_manager/preparation_ledger.hpp"
@@ -2619,16 +2622,9 @@ std::optional<SiriusContext::AdmittedQuery> SiriusContext::prepare_paimon(
   // acquire could deadlock behind maintenance waiting for this very permit.
   admission::permit execution_slot;
   try {
-    // Before validate_gpu_plan moves the one-shot logical plan, transient HOST
-    // contention from non-Paimon queries, spills or pinned tables can exhaust
-    // observed blocks. Drop both paimon_grant_(query) and admission_(query)
-    // (while retaining the Paimon FIFO permit) over a bounded ~205 ms backoff
-    // window (2, 4, 8, 16, 25... ms across 12 attempts) so concurrent consumers
-    // and unpin maintenance can make progress; prolonged exhaustion or post-move
-    // host_guard races inside validate_gpu_plan still fail closed until
-    // engine-wide HOST backpressure (#2181) lands.
-    constexpr size_t max_host_attempts = 12;
-    for (size_t attempt = 0;; ++attempt) {
+    using clock = std::chrono::steady_clock;
+    std::optional<clock::time_point> host_deadline;
+    for (;;) {
       execution_slot   = admission_.acquire(admission::access::query, check_wait);
       auto grant_owner = std::make_shared<admission::permit>(
         paimon_grant_->acquire(admission::access::query, check_wait));
@@ -2643,18 +2639,36 @@ std::optional<SiriusContext::AdmittedQuery> SiriusContext::prepare_paimon(
                                             permit_owner,
                                             std::move(grant_owner));
         break;
-      } catch (sirius::scan_manager::preparation_resource_error const& pressure) {
-        if (pressure.bound_exceeded || attempt + 1 >= max_host_attempts) throw;
-      }
-      execution_slot.reset();
-      auto const step_ms = attempt < 4 ? (size_t{2} << attempt) : size_t{25};
-      auto const delay   = std::chrono::milliseconds(step_ms);
-      auto const until   = std::chrono::steady_clock::now() + delay;
-      while (std::chrono::steady_clock::now() < until) {
+      } catch (sirius::planner::paimon_host_contention const& pressure) {
+        // The failed call already dropped the grant. Keep only FIFO position and
+        // shutdown protection, so maintenance and executing queries can free HOST.
+        execution_slot.reset();
         check_wait();
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        if (!host_deadline) {
+          // BlockingInterruptCheck owns both local and outer DuckDB deadlines.
+          // With neither, preserve the old backoff sum (2+4+8+16+7*25 ms) as one
+          // compatibility grace period, never restarted by partial releases.
+          bool const timed =
+            context.query_deadline.IsValid() ||
+            (context.base_context && context.base_context->query_deadline.IsValid());
+          host_deadline =
+            timed ? clock::time_point::max() : clock::now() + std::chrono::milliseconds{205};
+        } else if (clock::now() >= *host_deadline) {
+          throw;
+        }
+
+        // cuCascade's blocking reservation cannot be interrupted and would
+        // reserve twice. Sample the same block pool without taking a slot.
+        auto hosts = get_memory_manager().get_memory_spaces_for_tier(cucascade::memory::Tier::HOST);
+        if (hosts.empty()) throw;
+        while (hosts.front()->get_available_memory() <= pressure.observed_available) {
+          auto const now = clock::now();
+          if (now >= *host_deadline) throw;
+          std::this_thread::sleep_until(
+            std::min(*host_deadline, now + sirius::planner::paimon_interrupt_poll));
+          check_wait();
+        }
       }
-      check_wait();
     }
     permit_owner.reset();
     auto validated = sirius::transparent::validate_gpu_plan(*this,
