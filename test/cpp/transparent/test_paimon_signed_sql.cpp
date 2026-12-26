@@ -1,5 +1,8 @@
 // Copyright 2026, Sirius Contributors. SPDX-License-Identifier: Apache-2.0
 #include "catch.hpp"
+#if defined(SIRIUS_PAIMON_NATIVE_SCAN) && defined(SIRIUS_PAIMON_MOR)
+#include "op/scan/paimon/paimon_append_plan.hpp"
+#endif
 #ifdef SIRIUS_PAIMON_NATIVE_SCAN
 #include "planner/paimon_connector.hpp"
 #endif
@@ -570,6 +573,129 @@ TEST_CASE("Bound Paimon joins keep their original rows or fail before execution"
   }
 #endif
 }
+
+#if defined(SIRIUS_PAIMON_NATIVE_SCAN) && defined(SIRIUS_PAIMON_MOR)
+TEST_CASE("Paimon statement floor decline preserves the bound join in every registration order",
+          "[.][paimon_signed_capabilities]")
+{
+  namespace fs = std::filesystem;
+  using route  = sirius::op::scan::paimon_split_decision;
+  using rows   = std::vector<std::vector<std::string>>;
+  auto root    = std::getenv("SIRIUS_PAIMON_KEYED_DB");
+  REQUIRE(root);
+  REQUIRE(fs::path(root).is_absolute());
+  sirius::test::scoped_temp_directory temp;
+  auto dir   = fs::path(temp.directory);
+  auto table = dir / "reference.db" / "append_basic";
+  fs::create_directories(table.parent_path());
+  fs::copy(sirius::test::integration_config_path().parent_path() /
+             "data/paimon_conformance/warehouse/reference.db/append_basic",
+           table,
+           fs::copy_options::recursive);
+  auto latest = table / "snapshot" / "LATEST";
+  auto second = table / "snapshot" / "snapshot-2";
+  auto held   = dir / "held";
+  fs::rename(second, held);
+  REQUIRE((std::ofstream(latest) << "1").good());
+
+  sirius::util::env_guard const enabled("SIRIUS_DISABLE", std::nullopt);
+  sirius::test::GpuExecutionFixture fixture;
+  REQUIRE(fixture.db);
+  auto& con = *fixture.con;
+  REQUIRE_FALSE(duckdb::Settings::Get<duckdb::AllowUnsignedExtensionsSetting>(*con.context->db));
+  REQUIRE_FALSE(
+    duckdb::Settings::Get<duckdb::AllowExtensionsMetadataMismatchSetting>(*con.context->db));
+  fixture.run_ok("SET autoinstall_known_extensions=false");
+  fixture.run_ok("SET autoload_known_extensions=false");
+  fixture.run_ok("LOAD paimon");
+  fixture.run_ok("SET gpu_execution=true");
+  fixture.run_ok("SET enable_paimon_gpu=true");
+  sirius::test::disabled_optimizers_guard fixed_order{con, "join_order,build_side_probe_side"};
+  auto ctx = sirius::test::get_registered_sirius_context(con);
+  REQUIRE(ctx);
+  auto hosts = ctx->get_memory_manager().get_memory_spaces_for_tier(cucascade::memory::Tier::HOST);
+  REQUIRE_FALSE(hosts.empty());
+  auto append = "(SELECT id FROM paimon_scan(" + duckdb::Value(table.string()).ToSQLString() +
+                ") WHERE amount >= 5.00) a";
+  auto keyed = "(SELECT o_custkey FROM paimon_scan(" +
+               duckdb::Value((fs::path(root) / "mor").string()).ToSQLString() +
+               ", snapshot_from_id=1) WHERE o_orderkey = ";
+  auto mor = keyed + "1) m";
+
+  for (bool reverse : {false, true}) {
+    for (bool empty_tail : {false, true}) {
+      auto sql = std::string("SELECT a.id + m.o_custkey") +
+                 (empty_tail ? " + e.o_custkey FROM " : " FROM ") +
+                 (reverse ? append + " CROSS JOIN " + mor : mor + " CROSS JOIN " + append);
+      std::vector<route> order =
+        reverse ? std::vector{route::raw, route::merge} : std::vector{route::merge, route::raw};
+      if (empty_tail) {
+        sql += " CROSS JOIN " + keyed + "999999) e";
+        order.push_back(route::empty);
+      }
+      auto expected = empty_tail ? rows{} : rows{{"108"}, {"108"}};
+      auto run      = [&](uint64_t strict, bool decline, bool fallback) {
+        CAPTURE(sql, strict, decline, fallback);
+        fixture.run_ok(fallback ? "SET enable_duckdb_fallback=true"
+                                : "SET enable_duckdb_fallback=false");
+        auto const trace = (dir / "floor.trace").string();
+        fs::remove(trace);
+        sirius::util::env_guard const trace_env("SIRIUS_PAIMON_TRACE", trace);
+        std::vector<route> seen;
+        uint64_t total       = 0;
+        auto const before    = ctx->get_transparent_execution_stats();
+        auto const available = hosts.front()->get_available_memory();
+        sirius::planner::testing::scoped_paimon_prepare_hooks hooks(
+          {}, {}, {}, strict, [&](route actual, uint64_t device) {
+            seen.push_back(actual);
+            total += device;
+            // Publish only after all SDK plans exist. A rebind would add 3 + 107.
+            if (decline && fallback && seen.size() == order.size()) {
+              fs::rename(held, second);
+              if (!(std::ofstream(latest) << "2")) throw std::runtime_error("publish failed");
+            }
+          });
+        auto result = con.Query(sql);
+        REQUIRE(result);
+        INFO((result->HasError() ? result->GetError() : ""));
+        REQUIRE(seen == order);
+        auto const after = ctx->get_transparent_execution_stats();
+        CHECK(after.executions == before.executions + !decline);
+        CHECK(after.fallbacks == before.fallbacks + (decline && fallback));
+        CHECK(after.runtime_fallbacks == before.runtime_fallbacks);
+        CHECK(after.fallback_replans == before.fallback_replans);
+        CHECK(fs::exists(trace) == !decline);
+        if (decline && !fallback) {
+          REQUIRE(result->HasError());
+          CHECK(result->GetErrorType() == duckdb::ExceptionType::NOT_IMPLEMENTED);
+          CHECK(result->GetError().find("Paimon floors exceed query limit") != std::string::npos);
+          CHECK(result->RowCount() == 0);
+        } else {
+          REQUIRE_FALSE(result->HasError());
+          CHECK(fixture.collect_rows(*result, false) == expected);
+        }
+        if (decline && fallback) {
+          fs::rename(second, held);
+          REQUIRE((std::ofstream(latest) << "1").good());
+        }
+        result.reset();
+        CHECK(ctx->admission_counts().active_queries == 0);
+        if (decline) CHECK(hosts.front()->get_available_memory() == available);
+        return total;
+      };
+      // Use this layout's real device floors. No fixed assumption about GPU workspace.
+      auto const floor = run(UINT64_MAX, false, false);
+      REQUIRE(floor > 0);
+      for (bool fallback : {false, true}) {
+        auto const refused = run(floor - 1, true, fallback);
+        CHECK(refused == floor);
+      }
+      auto const exact = run(floor, false, false);
+      CHECK(exact == floor);
+    }
+  }
+}
+#endif
 
 #ifdef SIRIUS_PAIMON_NATIVE_SCAN
 TEST_CASE("Paimon native SQL requires the selected keyed reader before admission",

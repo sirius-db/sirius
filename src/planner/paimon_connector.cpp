@@ -64,6 +64,8 @@ struct prepare_test_hooks {
   testing::paimon_plan_hook plan;
   testing::paimon_limit_hook limits;
   testing::paimon_make_scan_hook make_scan;
+  uint64_t strict_device_bytes;
+  testing::paimon_floor_observer observe;
 };
 std::atomic<bool> has_prepare_hooks{false};
 std::mutex hook_mutex;
@@ -80,10 +82,7 @@ bool is_merge_capacity_decline(paimon_planning_error const& error) noexcept
 {
   if (error.reason != paimon_refusal::limit) return false;
   std::string_view const msg(error.what());
-  return msg == "Paimon layout peak exceeds host grant" ||
-         msg == "Paimon unit exceeds scan limit" ||
-         msg.starts_with("Cannot protect Paimon scan progress:") ||
-         msg == "Paimon floors exceed query limit";
+  return msg == "Paimon layout peak exceeds host grant" || msg == "Paimon unit exceeds scan limit";
 }
 
 bool is_merge_capacity_decline(std::length_error const& error) noexcept
@@ -94,6 +93,23 @@ bool is_merge_capacity_decline(std::length_error const& error) noexcept
          msg == "Paimon MERGE workspace exceeds budget" ||
          msg == "Paimon file exceeds decode budget" || msg.starts_with("Paimon MERGE needs ") ||
          msg.starts_with("Paimon group needs ");
+}
+
+// The last registration settles every scan's floor, even when that scan is empty.
+// Keep layout, cancellation and other planning failures out of this conversion.
+void register_sql_plan(paimon_query_budget const& budget,
+                       size_t slot,
+                       paimon_split_decision route,
+                       paimon_query_budget::plan_limit bounds,
+                       size_t live)
+{
+  if (auto hooks = current_prepare_hooks(); hooks && hooks->observe)
+    hooks->observe(route, bounds.max_g);
+  try {
+    budget.register_plan(slot, bounds, live);
+  } catch (paimon_query_floor_error const& error) {
+    throw paimon_read_plan_declined(error.what());
+  }
 }
 
 struct fd_snapshot {
@@ -564,7 +580,7 @@ std::shared_ptr<paimon_append_plan const> plan_input(retained_scan const& scan,
       throw duckdb::InvalidInputException("Inconsistent Paimon partition pruning result");
     // No group or resident layout is needed. The exhausted reader cannot
     // register bounds, so this is the only registration for this scan.
-    scan.budget->register_plan(scan.slot, {});
+    register_sql_plan(*scan.budget, scan.slot, decision::empty, {}, scan.max_live_groups);
     return result;
   }
   if (result->admission == decision::missing_split_eligibility)
@@ -703,16 +719,20 @@ std::optional<sm::preparation_request> prepare(op::sirius_physical_table_scan& s
           window,
           [budget = *data.budget,
            slot   = data.slot,
+           route  = data.route,
            window,
-           merge,
            capacity,
            trace,
            live = data.max_live_groups](
             uint64_t host, uint64_t device, uint64_t waiting, uint64_t resident) {
-            if (merge != (resident != 0))
+            auto const is_merge = route == paimon_split_decision::merge;
+            if (is_merge != (resident != 0))
               throw std::logic_error("Paimon resident layout charge does not match scan route");
-            budget.register_plan(
-              slot, {host, device, waiting, window, resident, capacity, !merge, trace}, live);
+            register_sql_plan(budget,
+                              slot,
+                              route,
+                              {host, device, waiting, window, resident, capacity, !is_merge, trace},
+                              live);
           },
           paimon_query_budget::notify_started,
           paimon_query_budget::notify_finished,
@@ -804,10 +824,15 @@ duckdb::unique_ptr<op::sirius_physical_operator> lower(op::sirius_physical_table
 namespace testing {
 scoped_paimon_prepare_hooks::scoped_paimon_prepare_hooks(paimon_plan_hook plan,
                                                          paimon_limit_hook limits,
-                                                         paimon_make_scan_hook make_scan)
+                                                         paimon_make_scan_hook make_scan,
+                                                         uint64_t strict_device_bytes,
+                                                         paimon_floor_observer observe)
 {
-  auto frame = std::make_shared<prepare_test_hooks const>(
-    prepare_test_hooks{std::move(plan), std::move(limits), std::move(make_scan)});
+  auto frame = std::make_shared<prepare_test_hooks const>(prepare_test_hooks{std::move(plan),
+                                                                             std::move(limits),
+                                                                             std::move(make_scan),
+                                                                             strict_device_bytes,
+                                                                             std::move(observe)});
   std::lock_guard lock(hook_mutex);
   hook_stack.push_back(std::move(frame));
   has_prepare_hooks.store(true, std::memory_order_release);
@@ -1017,11 +1042,15 @@ void admit_paimon_query(duckdb::LogicalOperator& root,
     slots[scan->slot] = {
       scan->pool_bytes, limits.host_bytes, resources.hard, scan->max_live_groups};
   }
-  paimon_query_budget budget(
-    requested,
-    {resources.hard, resources.stop, resources.trigger, UINT64_MAX, resources.limit_share},
-    slots,
-    options.max_inflight_dv_jobs);
+  auto const hooks = current_prepare_hooks();
+  paimon_query_budget budget(requested,
+                             {resources.hard,
+                              resources.stop,
+                              resources.trigger,
+                              hooks ? hooks->strict_device_bytes : UINT64_MAX,
+                              resources.limit_share},
+                             slots,
+                             options.max_inflight_dv_jobs);
   for (auto* scan : scans)
     scan->budget = budget;
   scans.front()->statement_permit = std::move(permit);

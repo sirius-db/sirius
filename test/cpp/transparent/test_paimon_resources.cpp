@@ -494,10 +494,8 @@ TEST_CASE("Paimon MERGE admits whole splits by file demand and validates their r
                       paimon_read_plan_declined);
       check_clean();
     }
-    for (auto const* msg : {"Paimon layout peak exceeds host grant",
-                            "Paimon unit exceeds scan limit",
-                            "Cannot protect Paimon scan progress: required_host_bytes=8",
-                            "Paimon floors exceed query limit"}) {
+    for (auto const* msg :
+         {"Paimon layout peak exceeds host grant", "Paimon unit exceeds scan limit"}) {
       CAPTURE(msg);
       CHECK_THROWS_AS(
         run_prepare(plenty,
@@ -517,8 +515,10 @@ TEST_CASE("Paimon MERGE admits whole splits by file demand and validates their r
         std::length_error);
       check_clean();
     }
-    for (auto const* invariant :
-         {"Zero Paimon live group limit", "DV capacity exceeds Paimon pool"}) {
+    for (auto const* invariant : {"Zero Paimon live group limit",
+                                  "DV capacity exceeds Paimon pool",
+                                  "Cannot protect Paimon scan progress: required_host_bytes=8",
+                                  "Paimon floors exceed query limit"}) {
       CAPTURE(invariant);
       CHECK_THROWS_AS(run_prepare(plenty,
                                   [invariant](size_t) {
