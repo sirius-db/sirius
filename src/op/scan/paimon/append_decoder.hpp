@@ -103,6 +103,8 @@ struct prepared_group final : group_owner, scan_info {
   // retires; cuDF's transient decompression scratch uses the stream-attached
   // task reservation (`workspace_bytes`). Only output remains charged afterwards.
   uint64_t buffer_limit{};
+  uint64_t aligned_chunks{};
+  uint64_t read_buffer_limit() const;
   row_lineage positions;
   parquet_read_metrics metrics;
   std::vector<file_timing> timings;

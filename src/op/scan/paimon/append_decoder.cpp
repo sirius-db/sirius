@@ -173,6 +173,27 @@ prepared_group::prepared_group(group_owner owner, std::vector<fadvise_entry> hin
   : group_owner(std::move(owner)), scan_info(std::move(hints))
 {
 }
+// Bulk reads allocate one device buffer per projected chunk. File bytes cover
+// their payload but not necessarily each allocation's alignment. Use only the
+// uncommitted part of this group's workspace until retirement. The retained
+// output check still uses the original cap, even if the read route changes.
+uint64_t prepared_group::read_buffer_limit() const
+{
+  if (aligned_chunks <= charge.compressed_bytes) return buffer_limit;
+  auto const decode = charge.decode_bytes();
+  if (buffer_limit > decode || projected_chunks > decode - buffer_limit)
+    throw std::length_error("Invalid Paimon read budget");
+  return buffer_limit + std::min(aligned_chunks - charge.compressed_bytes,
+                                 decode - buffer_limit - projected_chunks);
+}
+
+static void account_chunk(uint64_t& aligned, int64_t bytes)
+{
+  if (bytes <= 0 || rounded_device_bytes(bytes) > UINT64_MAX - aligned)
+    throw std::length_error("Invalid Paimon compressed chunk size");
+  aligned += rounded_device_bytes(bytes);
+}
+
 uint64_t prepared_group::file_rows(size_t i) const
 {
   auto const& src = sources.at(i);
@@ -383,6 +404,7 @@ std::unique_ptr<prepared_group> prepare_reserved(group_owner owner,
   auto const dv        = split->admission == append_split::eligibility::raw_dv;
   size_t keep = 0, runs_before = 0, opened = 0, fds = 0;
   uint64_t footers = 0, accepted_footers = 0, accepted_chunks = 0;
+  uint64_t aligned_chunks = 0, accepted_aligned = 0;
   char const* shrink = "none";
   open_pressure pressure;
   auto shorten = [&](char const* reason) {
@@ -391,6 +413,7 @@ std::unique_ptr<prepared_group> prepare_reserved(group_owner owner,
     sources.resize(keep);
     domain->files.resize(keep);
     domain->file_runs.resize(runs_before);
+    aligned_chunks = accepted_aligned;
     footers        = accepted_footers;
     charge         = next_group(files.first(keep), split->projection().size(), limits, dv);
     workspace_left = limits.workspace_bytes - accepted_chunks;
@@ -401,6 +424,7 @@ std::unique_ptr<prepared_group> prepare_reserved(group_owner owner,
     if (!dv || !layout || layout->can_cut(first_file, first_file + sources.size())) {
       keep             = sources.size();
       runs_before      = domain->file_runs.size();
+      accepted_aligned = aligned_chunks;
       accepted_footers = footers;
       accepted_chunks  = limits.workspace_bytes - workspace_left;
     }
@@ -547,7 +571,10 @@ std::unique_ptr<prepared_group> prepare_reserved(group_owner owner,
           if (col.total_uncompressed_size <= 0)
             throw std::invalid_argument("Invalid Paimon uncompressed chunk size");
           auto const bytes = static_cast<uint64_t>(col.total_uncompressed_size);
-          if (read && fits) fits = admit_chunk(bytes, workspace_left, can_split);
+          if (read && fits) {
+            fits = admit_chunk(bytes, workspace_left, can_split);
+            account_chunk(aligned_chunks, col.total_compressed_size);
+          }
         }
       }
       if (read) {
@@ -626,6 +653,7 @@ std::unique_ptr<prepared_group> prepare_reserved(group_owner owner,
   result->fd_errno         = pressure.error;
   result->fd_retries       = pressure.retries;
   result->shrink           = shrink;
+  result->aligned_chunks   = aligned_chunks;
   result->buffer_limit     = charge.decode_bytes() - limits.workspace_bytes;
   result->sources          = std::move(sources);
   result->options          = std::move(options);
@@ -667,13 +695,16 @@ void fit_dv_selection(prepared_group& g,
   auto const& names = g.options.get_column_names().value();
   auto left         = workspace;
   g.row_groups      = 0;
+  g.aligned_chunks  = 0;
   for (size_t i = 0; i < g.sources.size(); ++i) {
     auto& src = g.sources[i];
     for (auto const& rg : src.metadata->row_groups) {
       check_stop(stop);
       for (auto const& col : rg.columns) {
-        if (std::ranges::find(names, col.meta_data.path_in_schema.front()) != names.end())
+        if (std::ranges::find(names, col.meta_data.path_in_schema.front()) != names.end()) {
           admit_chunk(col.meta_data.total_uncompressed_size, left, false);
+          account_chunk(g.aligned_chunks, col.meta_data.total_compressed_size);
+        }
       }
     }
     src.row_group_indices = all_groups(*src.metadata);
@@ -1317,7 +1348,8 @@ cudf::ast::expression const* build_cudf_reader_filter(
   using ast_op   = cudf::ast::ast_operator;
   if (node.operation == op::and_op || node.operation == op::or_op) {
     cudf::ast::expression const* acc = nullptr;
-    auto const comb = node.operation == op::and_op ? ast_op::LOGICAL_AND : ast_op::LOGICAL_OR;
+    // SQL TRUE OR NULL must survive the reader. A residual cannot recover lost rows.
+    auto const comb = node.operation == op::and_op ? ast_op::LOGICAL_AND : ast_op::NULL_LOGICAL_OR;
     for (auto const& child : node.children) {
       auto const* sub = build_cudf_reader_filter(
         child, cols, filter_tree, filter_i64, filter_dec64, stream, scratch_mr);
@@ -1379,7 +1411,7 @@ static cudf::data_type column_type(field const& f)
 decoded_group::decoded_group(std::unique_ptr<prepared_group> group,
                              ::cuda::mr::device_resource_ref mr)
   : input(std::move(group)),
-    device(cuda::mr::any_resource<cuda::mr::device_accessible>{mr}, input->buffer_limit)
+    device(cuda::mr::any_resource<cuda::mr::device_accessible>{mr}, input->read_buffer_limit())
 {
 }
 std::unique_ptr<decoded_group> decode(std::unique_ptr<prepared_group> group,

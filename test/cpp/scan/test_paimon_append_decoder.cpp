@@ -328,6 +328,15 @@ TEST_CASE("Paimon reader preserves SQL truth for nullable cross-column OR",
     auto group                             = f.open(0, ctx);
     REQUIRE(prefers_bulk_materialize(group->sources, group->options) == bulk);
     REQUIRE(group->selected_rows == 8);
+    uint64_t aligned = 0;
+    for (auto const& rg : group->sources.front().metadata->row_groups)
+      for (auto const& c : rg.columns)
+        aligned += rounded_device_bytes(c.meta_data.total_compressed_size);
+    REQUIRE(group->aligned_chunks == aligned);
+    auto const output = group->buffer_limit - group->charge.compressed_bytes;
+    REQUIRE(group->read_buffer_limit() ==
+            output + std::max(aligned, group->charge.compressed_bytes));
+    REQUIRE(group->read_buffer_limit() + group->projected_chunks <= group->charge.decode_bytes());
     auto batch = decode(std::move(group), stream, cudf::get_current_device_resource_ref(), {});
     auto view  = batch->view();
     REQUIRE(view.num_rows() > 0);
@@ -413,7 +422,7 @@ TEST_CASE("Paimon append bounds projected workspace across files and row groups"
   f.write(5000);
   f.write(5017);
   f.split->projection_count = 1;
-  uint64_t projected        = 0;
+  uint64_t projected = 0, aligned = 0;
   {
     auto group = f.open();
     for (auto const& src : group->sources) {
@@ -422,6 +431,7 @@ TEST_CASE("Paimon append bounds projected workspace across files and row groups"
         auto const& v = rg.columns.at(2).meta_data;
         REQUIRE(v.path_in_schema.at(0) == "v");
         projected += v.total_uncompressed_size;
+        aligned += rounded_device_bytes(v.total_compressed_size);
       }
     }
   }
@@ -433,6 +443,10 @@ TEST_CASE("Paimon append bounds projected workspace across files and row groups"
   auto exact               = f.open();
   REQUIRE(exact->charge.files == 2);
   REQUIRE(exact->buffer_limit + projected == exact->charge.decode_bytes());
+  REQUIRE(exact->aligned_chunks == aligned);
+  // No slack at the admission boundary, even if the aligned reads need more.
+  exact->aligned_chunks = exact->charge.compressed_bytes + 1;
+  REQUIRE(exact->read_buffer_limit() == exact->buffer_limit);
 }
 
 // Preserve the verified file identity and schema while varying only cached chunk metadata.
