@@ -206,7 +206,7 @@ TEST_CASE("Paimon adaptive source retries a smaller group before the minimum or 
   hooks.window   = 2;
   uint64_t floor = 0, sum = 0;
   for (auto const& file : f.split->files) {
-    auto cost = file.file_size + footer_allowance(file, f.limits);
+    auto cost = parquet.file_size + footer_allowance(parquet, f.limits);
     floor     = std::max(floor, cost);
     sum += cost;
   }
@@ -585,21 +585,24 @@ TEST_CASE("Paimon scheduled decode holds its exact grant through final delivery"
 {
   fixture f;
   f.write(4097);  // Two full row groups and a tail.
-  auto const grant     = next_group(f.split->files, f.split->projection().size(), f.limits);
-  f.limits.host_bytes  = grant.host_bytes;
-  f.limits.grant_limit = grant.device_bytes;
+  // Charge the two fixed-width columns once for decode and once for delivery.
+  auto const& parquet   = f.split->files.front();
+  auto const output     = 2 * decoded_column_bytes(parquet.row_count);
+  f.limits.host_bytes   = parquet.file_size + footer_allowance(parquet, f.limits);
+  f.limits.device_bytes = parquet.file_size + f.limits.workspace_bytes + output;
+  f.limits.grant_limit  = f.limits.device_bytes + output;
   rmm::cuda_stream stream;
   auto mr = cudf::get_current_device_resource_ref();
 
   auto deliver = [&](scheduled_scan& run) {
     run.start(f.limits, {f.split});
     auto input = run.next();
-    REQUIRE(metadata(*input).preparation_bytes() == grant.host_bytes);
+    REQUIRE(metadata(*input).preparation_bytes() == f.limits.host_bytes);
     auto batch = decode_scheduled(metadata(*input), 42, 17, stream, mr, {});
     input.reset();
     run.runner.finish();
     REQUIRE_FALSE(run.runner.completion.has_error());
-    REQUIRE(run.requested_device.load() == grant.device_bytes);
+    REQUIRE(run.requested_device.load() == f.limits.grant_limit);
     REQUIRE(run.starts.load() == 1);
     REQUIRE(run.finishes.load() == 1);
     REQUIRE(run.live.load() == 1);
@@ -609,13 +612,10 @@ TEST_CASE("Paimon scheduled decode holds its exact grant through final delivery"
 
   SECTION("one byte short fails before opening")
   {
-    auto limits     = f.limits;
-    auto const host = GENERATE(false, true);
-    CAPTURE(host);
-    if (host)
-      --limits.host_bytes;
-    else
-      --limits.grant_limit;
+    auto limits = f.limits;
+    SECTION("host") { --limits.host_bytes; }
+    SECTION("decode") { --limits.device_bytes; }
+    SECTION("decode plus delivery") { --limits.grant_limit; }
     scheduled_scan denied;
     REQUIRE_THROWS_AS(denied.start(limits, {f.split}), std::length_error);
     REQUIRE(denied.claims.load() == 0);
@@ -656,10 +656,16 @@ TEST_CASE("Paimon scheduled decode holds its exact grant through final delivery"
     sirius::op::scan::owning_table_view consumer{std::move(batch), view};
     namespace detail = sirius::op::scan::detail;
     {
-      detail::read_retirement_test_hooks hooks(detail::read_checkpoint::COPY, true);
+      auto const cleanup = GENERATE(false, true);
+      CAPTURE(cleanup);
+      detail::read_retirement_test_hooks hooks(
+        cleanup ? std::optional{detail::read_checkpoint::COPY} : std::nullopt, true);
       REQUIRE_THROWS_AS(consumer.release(stream, mr), sirius::unjoined_gpu_work);
-      REQUIRE(hooks.checkpoint_reached);
-      REQUIRE(hooks.retained.has_value());
+      REQUIRE(hooks.checkpoint_reached == cleanup);
+      auto const* retained = hooks.retained.get<detail::table_copy_state>();
+      REQUIRE(retained != nullptr);
+      REQUIRE(retained->source != nullptr);
+      REQUIRE(retained->output != nullptr);
       REQUIRE_FALSE(file.expired());
       REQUIRE(run.live.load() == 1);
     }
