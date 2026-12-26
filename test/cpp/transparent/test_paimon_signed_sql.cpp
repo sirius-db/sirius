@@ -346,6 +346,9 @@ TEST_CASE("Bound Paimon joins keep their original rows or fail before execution"
     fallback_rows("WITH swapped AS (SELECT * FROM swapped) " + direct, {{"1"}});
     fallback_rows("SELECT * FROM (WITH t AS (" + direct + ") SELECT * FROM t) s", {{"1"}});
     for (auto const& sql : {
+           "WITH RECURSIVE x AS (" + direct +
+             "), r(i) AS (WITH x AS (SELECT amount FROM swapped) SELECT * FROM x "
+             "UNION ALL SELECT i+1 FROM r WHERE i<2) SELECT * FROM r",
            "WITH d AS (INSERT INTO sink SELECT * FROM swapped RETURNING *) "
            "SELECT * FROM (WITH unused AS (" +
              direct + ") SELECT 1) s",

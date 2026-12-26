@@ -416,6 +416,9 @@ TEST_CASE("Opaque Paimon fallback respects CTE definition order",
          "u AS (SELECT * FROM paimon_scan()) SELECT * FROM v",
          "WITH d AS (INSERT INTO sink SELECT * FROM v RETURNING *) "
          "SELECT * FROM (WITH unused AS (SELECT id FROM paimon_scan()) SELECT 1) s",
+         "WITH RECURSIVE x AS (SELECT id FROM paimon_scan()), r(i) AS (WITH x AS (SELECT id FROM "
+         "v) "
+         "SELECT * FROM x UNION ALL SELECT i+1 FROM r WHERE i<2) SELECT * FROM r",
        }) {
     CAPTURE(sql);
     CHECK_THROWS_WITH(check(sql), Catch::Matchers::ContainsSubstring("opaque scan"));
@@ -428,6 +431,9 @@ TEST_CASE("Opaque Paimon fallback respects CTE definition order",
     check("WITH v AS (WITH v AS (SELECT id FROM paimon_scan()) SELECT * FROM v) "
           "SELECT * FROM v"));
   CHECK_NOTHROW(check("WITH v AS (SELECT * FROM v) SELECT id FROM paimon_scan()"));
+  CHECK_NOTHROW(
+    check("WITH RECURSIVE r(i) AS (WITH x AS (SELECT id FROM paimon_scan()) "
+          "SELECT * FROM x UNION ALL SELECT i+1 FROM r WHERE i<2) SELECT * FROM r"));
   CHECK_NOTHROW(
     check("SELECT * FROM (WITH t AS (SELECT id FROM paimon_scan()) SELECT * FROM t) s "
           "CROSS JOIN (SELECT 1) p"));
