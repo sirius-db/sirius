@@ -67,22 +67,27 @@ TEST_CASE("Paimon NULL mappings require unambiguous footer evidence",
 }
 
 #ifdef SIRIUS_PAIMON_DV
+append_split dv_example()
+{
+  return {1,
+          0,
+          0,
+          {{0, "k", 0, 0, false},
+           {1, "v", 0, 0, true},
+           {2147483646, "_SEQUENCE_NUMBER", 0, 0, false},
+           {2147483645, "_VALUE_KIND", 0, 0, false, true},
+           {1073741823, "_KEY_k", 0, 0, false}},
+          {{"/a", 1024, 1, 0}, {"/b", 1024, 1, 0}},
+          append_split::eligibility::raw_dv,
+          append_split::mapping::field_ids,
+          2};
+}
+
 TEST_CASE("Paimon binds DV scratch per original file before registration",
           "[scan][paimon_append][paimon_append_host]")
 {
   namespace scan = sirius::op::scan;
-  append_split split{1,
-                     0,
-                     0,
-                     {{0, "k", 0, 0, false},
-                      {1, "v", 0, 0, true},
-                      {2147483646, "_SEQUENCE_NUMBER", 0, 0, false},
-                      {2147483645, "_VALUE_KIND", 0, 0, false, true},
-                      {1073741823, "_KEY_k", 0, 0, false}},
-                     {{"/a", 1024, 1, 0}, {"/b", 1024, 1, 0}},
-                     append_split::eligibility::raw_dv,
-                     append_split::mapping::field_ids,
-                     2};
+  auto split     = dv_example();
   std::vector<std::string> paths;
   std::vector<std::pair<size_t, size_t>> seen;
   auto scratch = [&](size_t index, size_t file) -> uint64_t {
@@ -125,6 +130,53 @@ TEST_CASE("Paimon binds DV scratch per original file before registration",
   REQUIRE_NOTHROW(
     bind_dv_files(split, [](size_t, size_t) { return uint64_t{0}; }, 64, paths, capped_dv));
   CHECK(paths == std::vector<std::string>{"/huge"});
+}
+
+TEST_CASE("Paimon DV compaction accounts for temporary storage within retired decode space",
+          "[scan][paimon_append][paimon_append_host][paimon_dv_scratch_accounting]")
+{
+  // Observed two-BIGINT temporary MR peaks (each live allocation rounded to
+  // 256 B) are lower bounds on what admission must cover, not an upper bound.
+  CHECK(dv_compaction_scratch_bytes(0) == 0);
+  CHECK(dv_compaction_scratch_bytes(2) >= 1792);
+  CHECK(dv_compaction_scratch_bytes(64) >= 1792);
+  CHECK(dv_compaction_scratch_bytes(65) >= 2048);
+  CHECK(dv_compaction_scratch_bytes(129) >= 2304);
+  CHECK(dv_compaction_scratch_bytes(193) >= 2560);
+  CHECK_THROWS_AS(dv_compaction_scratch_bytes(UINT64_MAX), std::overflow_error);
+
+  auto split = dv_example();
+  for (auto& f : split.files)
+    f.row_count = 2;
+  group_limits limits{0, 4096, 8192, 1 << 20, 1024, 512};
+  auto bind = [&] {
+    std::vector<std::string> paths;
+    bind_dv_files(split, [](size_t, size_t) { return uint64_t{1}; }, 1, paths, limits);
+    return paths.size();
+  };
+  // 512 B workspace + 1024 B compressed fits decode but not even the
+  // observed 1543 B request peak. Each file must be safe on its own.
+  REQUIRE(next_group(split.files, 2, limits, true).files == 2);
+  CHECK_THROWS_AS(bind(), sirius::op::scan::paimon_planning_error);
+  auto const needed = dv_compaction_scratch_bytes(2);
+  REQUIRE(needed > 1024);
+  limits.workspace_bytes = needed - 1024;
+  REQUIRE(bind() == 2);
+  auto const both    = next_group(split.files, 2, limits, true);
+  limits.grant_limit = both.device_bytes;
+  append_progress progress(workload::of(both));
+  auto group = choose_group(split,
+                            split.files,
+                            0,
+                            limits,
+                            {limits.host_bytes, both.device_bytes, 1},
+                            read_layout{{1, 2}},
+                            progress);
+  CHECK(group.files == 2);
+  CHECK(group.device_bytes == both.device_bytes);
+  CHECK(dv_compaction_scratch_bytes(group.rows) <= limits.workspace_bytes + group.compressed_bytes);
+  --limits.workspace_bytes;
+  CHECK_THROWS_AS(bind(), sirius::op::scan::paimon_planning_error);
 }
 #endif
 
