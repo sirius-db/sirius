@@ -14,6 +14,7 @@ struct FunctionData;
 }  // namespace duckdb
 namespace sirius::op::scan {
 struct paimon_append_plan;
+struct paimon_read_metadata;
 enum class paimon_split_decision;
 }  // namespace sirius::op::scan
 namespace sirius::planner {
@@ -26,12 +27,15 @@ using paimon_limit_hook =
   std::function<void(std::size_t slot, uint64_t& handle_share, uint64_t& compressed_bytes)>;
 using paimon_make_scan_hook = std::function<void(std::size_t slot)>;
 using paimon_floor_observer = std::function<void(op::scan::paimon_split_decision, uint64_t)>;
+using paimon_read_observer =
+  std::function<void(op::scan::paimon_read_metadata const&, op::scan::paimon_append_plan const&)>;
 struct scoped_paimon_prepare_hooks {
   explicit scoped_paimon_prepare_hooks(paimon_plan_hook plan           = {},
                                        paimon_limit_hook limits        = {},
                                        paimon_make_scan_hook make_scan = {},
                                        uint64_t strict_device_bytes    = UINT64_MAX,
-                                       paimon_floor_observer observe   = {});
+                                       paimon_floor_observer observe   = {},
+                                       paimon_read_observer read       = {});
   ~scoped_paimon_prepare_hooks();
   scoped_paimon_prepare_hooks(scoped_paimon_prepare_hooks const&)            = delete;
   scoped_paimon_prepare_hooks& operator=(scoped_paimon_prepare_hooks const&) = delete;

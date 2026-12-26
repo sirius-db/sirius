@@ -66,6 +66,7 @@ struct prepare_test_hooks {
   testing::paimon_make_scan_hook make_scan;
   uint64_t strict_device_bytes;
   testing::paimon_floor_observer observe;
+  testing::paimon_read_observer read;
 };
 std::atomic<bool> has_prepare_hooks{false};
 std::mutex hook_mutex;
@@ -527,6 +528,7 @@ certification_result certify(bound_table_scan const&,
   return result;
 }
 std::shared_ptr<paimon_append_plan const> plan_input(retained_scan const& scan,
+                                                     prepare_test_hooks const* hooks,
                                                      sm::preparation_stop_token stop)
 {
   auto const& input = scan.request;
@@ -573,6 +575,7 @@ std::shared_ptr<paimon_append_plan const> plan_input(retained_scan const& scan,
           (expected->type == kind::decimal15 && actual.type == "DECIMAL(15, 2)")))
       throw duckdb::InvalidInputException("Paimon planned field changed");
   }
+  if (hooks && hooks->read) hooks->read(metadata, *result);
   if (result->partition_pruned_empty) {
     if ((scan.partition_equals.empty() && !scan.filter.has_value()) || !result->snapshot_id ||
         !result->owner || result->admission != decision::empty || !result->splits.empty() ||
@@ -594,7 +597,9 @@ std::shared_ptr<paimon_append_plan const> plan_input(retained_scan const& scan,
 
 // DuckDB exposes an interrupt flag, not a stop_token. Join the single planning
 // worker before a failed bind can roll back any of the statement's grants.
-auto plan_bound(retained_scan const& data, duckdb::ClientContext& context)
+auto plan_bound(retained_scan const& data,
+                duckdb::ClientContext& context,
+                prepare_test_hooks const* hooks)
 {
   // Close clears the result buffer before draining this task, without setting
   // the interrupt flag. Check on the DuckDB task, never on the SDK thread.
@@ -604,7 +609,9 @@ auto plan_bound(retained_scan const& data, duckdb::ClientContext& context)
   };
   if (cancelled()) throw duckdb::InterruptException();
   std::packaged_task<std::shared_ptr<paimon_append_plan const>(std::stop_token)> task(
-    [&data](std::stop_token token) { return plan_input(data, sm::preparation_stop_token(token)); });
+    [&data, hooks](std::stop_token token) {
+      return plan_input(data, hooks, sm::preparation_stop_token(token));
+    });
   auto result = task.get_future();
   std::jthread worker(std::move(task));
   while (result.wait_for(std::chrono::milliseconds(10)) != std::future_status::ready) {
@@ -649,8 +656,9 @@ std::optional<sm::preparation_request> prepare(op::sirius_physical_table_scan& s
     [&data, contract, &context, views = scan.read_views, types = scan.duckdb_types](
       std::shared_ptr<sm::preparation_admission> admission) {
       auto const hooks = current_prepare_hooks();
-      auto plan        = hooks && hooks->plan ? hooks->plan(data.slot) : plan_bound(data, context);
-      auto& limits     = data.group_limits;
+      auto plan =
+        hooks && hooks->plan ? hooks->plan(data.slot) : plan_bound(data, context, hooks.get());
+      auto& limits = data.group_limits;
       if (hooks && hooks->limits)
         hooks->limits(data.slot, limits.handle_share, limits.compressed_bytes);
       auto const merge = data.route == paimon_split_decision::merge;
@@ -826,13 +834,15 @@ scoped_paimon_prepare_hooks::scoped_paimon_prepare_hooks(paimon_plan_hook plan,
                                                          paimon_limit_hook limits,
                                                          paimon_make_scan_hook make_scan,
                                                          uint64_t strict_device_bytes,
-                                                         paimon_floor_observer observe)
+                                                         paimon_floor_observer observe,
+                                                         paimon_read_observer read)
 {
   auto frame = std::make_shared<prepare_test_hooks const>(prepare_test_hooks{std::move(plan),
                                                                              std::move(limits),
                                                                              std::move(make_scan),
                                                                              strict_device_bytes,
-                                                                             std::move(observe)});
+                                                                             std::move(observe),
+                                                                             std::move(read)});
   std::lock_guard lock(hook_mutex);
   hook_stack.push_back(std::move(frame));
   has_prepare_hooks.store(true, std::memory_order_release);

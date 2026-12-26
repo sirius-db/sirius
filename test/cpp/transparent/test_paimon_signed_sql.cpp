@@ -2,6 +2,7 @@
 #include "catch.hpp"
 #if defined(SIRIUS_PAIMON_NATIVE_SCAN) && defined(SIRIUS_PAIMON_MOR)
 #include "op/scan/paimon/paimon_append_plan.hpp"
+#include "op/scan/paimon/sdk_read_plan.hpp"
 #endif
 #ifdef SIRIUS_PAIMON_NATIVE_SCAN
 #include "planner/paimon_connector.hpp"
@@ -574,7 +575,132 @@ TEST_CASE("Bound Paimon joins keep their original rows or fail before execution"
 #endif
 }
 
+#ifdef SIRIUS_PAIMON_NATIVE_SCAN
+namespace {
+void load_signed_paimon(sirius::test::GpuExecutionFixture& fixture)
+{
+  REQUIRE(fixture.db);
+  auto& con = *fixture.con;
+  REQUIRE_FALSE(duckdb::Settings::Get<duckdb::AllowUnsignedExtensionsSetting>(*con.context->db));
+  REQUIRE_FALSE(
+    duckdb::Settings::Get<duckdb::AllowExtensionsMetadataMismatchSetting>(*con.context->db));
+  fixture.run_ok("SET autoinstall_known_extensions=false");
+  fixture.run_ok("SET autoload_known_extensions=false");
+  fixture.run_ok("LOAD paimon");
+  fixture.run_ok("SET gpu_execution=true");
+  fixture.run_ok("SET enable_paimon_gpu=true");
+}
+}  // namespace
+#endif
+
 #if defined(SIRIUS_PAIMON_NATIVE_SCAN) && defined(SIRIUS_PAIMON_MOR)
+TEST_CASE("Paimon MOR value pushdown preserves snapshot visibility",
+          "[.][paimon_signed_capabilities]")
+{
+  namespace scan     = sirius::op::scan;
+  namespace pq       = scan::paimon_parquet;
+  namespace physical = scan::physical_read;
+  using node         = pq::filter_node;
+  using rows         = std::vector<std::vector<std::string>>;
+  auto const* root   = std::getenv("SIRIUS_PAIMON_KEYED_DB");
+  REQUIRE(root);
+  REQUIRE(std::filesystem::path(root).is_absolute());
+  auto const path = (std::filesystem::path(root) / "mor").string();
+  sirius::util::env_guard const enabled("SIRIUS_DISABLE", std::nullopt);
+  sirius::test::GpuExecutionFixture fixture;
+  load_signed_paimon(fixture);
+  fixture.run_ok("SET enable_duckdb_fallback=false");
+  auto ctx = sirius::test::get_registered_sirius_context(*fixture.con);
+  REQUIRE(ctx);
+
+  auto check = [&](int snapshot, bool equality, rows const& expected) {
+    auto sql = "SELECT o_orderkey FROM paimon_scan(" + duckdb::Value(path).ToSQLString() +
+               ",snapshot_from_id=" + std::to_string(snapshot) + ") WHERE o_custkey " +
+               (equality ? "= 107" : "IN (107,207,307,407)") + " ORDER BY o_orderkey";
+    CAPTURE(sql);
+    // DuckDB can rewrite a short IN to a disjunction of equalities.
+    node list{node::op::in_list, 1};
+    node disjunction{node::op::or_op};
+    for (auto value : {107, 207, 307, 407}) {
+      pq::filter_literal lit{pq::filter_literal::kind::bigint, value};
+      list.literals.push_back(lit);
+      disjunction.children.push_back(node{node::op::equal, 1, {lit}});
+    }
+    auto matches = [&](node const& filter) {
+      return equality ? filter == disjunction.children.front()
+                      : filter == list || filter == disjunction;
+    };
+
+    // The planning worker is joined before Query returns. Copy no SDK handles out of it.
+    size_t calls = 0;
+    bool bound = false, sdk_value = false, early_filter = false;
+    std::string predicate;
+    sirius::planner::testing::scoped_paimon_prepare_hooks hooks(
+      {},
+      {},
+      {},
+      UINT64_MAX,
+      {},
+      [&](scan::paimon_read_metadata const& input, scan::paimon_append_plan const& plan) {
+        ++calls;
+        bound =
+          input.snapshot_id == snapshot && plan.snapshot_id == snapshot &&
+          (plan.admission == scan::paimon_split_decision::merge || plan.partition_pruned_empty);
+        if (input.filter && matches(*input.filter))
+          predicate = equality                                       ? "equal"
+                      : input.filter->operation == node::op::in_list ? "in"
+                                                                     : "or";
+        for (auto const& split : plan.raw_splits) {
+          for (auto const& file : split->files)
+            early_filter |= file.pushdown_filter.has_value();
+          // Overlapping runs suppress value predicates. The initial single-run
+          // snapshot exposes the actual SDK predicate before Sirius drops it for MOR.
+          if (snapshot != 1 || sdk_value) continue;
+          auto const* descriptor = plan.descriptor(split->split_index);
+          if (!descriptor) continue;
+          for (auto const& file : descriptor->Files()) {
+            auto pred = file.GetPushDownPredicate();
+            if (!pred) continue;
+            auto fields = physical::schema(file.GetFileReadSchema());
+            std::optional<pq::field> column;
+            auto resolve = [&](int32_t ordinal) -> pq::field const* {
+              column = physical::fixed_field(fields.at(ordinal));
+              return column && column->name == "o_custkey" ? &*column : nullptr;
+            };
+            uint64_t room = UINT64_MAX;
+            auto actual   = physical::convert_sdk_predicate(pred, resolve, room, [] {});
+            sdk_value     = actual && matches(*actual);
+            if (sdk_value) break;
+          }
+        }
+      });
+    auto const before = ctx->get_transparent_execution_stats();
+    auto result       = fixture.con->Query(sql);
+    REQUIRE(result);
+    INFO((result->HasError() ? result->GetError() : ""));
+    REQUIRE_FALSE(result->HasError());
+    auto const after = ctx->get_transparent_execution_stats();
+    CHECK(calls == 1);
+    CHECK(bound);
+    CAPTURE(predicate);
+    CHECK_FALSE(predicate.empty());
+    if (snapshot == 1) CHECK(sdk_value);
+    CHECK_FALSE(early_filter);
+    CHECK(after.executions == before.executions + 1);
+    CHECK(after.fallbacks == before.fallbacks);
+    CHECK(after.runtime_fallbacks == before.runtime_fallbacks);
+    CHECK(after.fallback_replans == before.fallback_replans);
+    REQUIRE(result->ColumnCount() == 1);
+    CHECK(result->GetTypes().at(0) == duckdb::LogicalType::BIGINT);
+    CHECK(fixture.collect_rows(*result, false) == expected);
+  };
+  std::array<rows, 4> const visible{rows{{"1"}, {"2"}, {"3"}}, rows{{"4"}}, rows{}, rows{}};
+  for (size_t i = 0; i < visible.size(); ++i) {
+    check(i + 1, false, visible[i]);
+    check(i + 1, true, i == 0 ? rows{{"1"}} : rows{});
+  }
+}
+
 TEST_CASE("Paimon statement floor decline preserves the bound join in every registration order",
           "[.][paimon_signed_capabilities]")
 {
@@ -600,16 +726,8 @@ TEST_CASE("Paimon statement floor decline preserves the bound join in every regi
 
   sirius::util::env_guard const enabled("SIRIUS_DISABLE", std::nullopt);
   sirius::test::GpuExecutionFixture fixture;
-  REQUIRE(fixture.db);
+  load_signed_paimon(fixture);
   auto& con = *fixture.con;
-  REQUIRE_FALSE(duckdb::Settings::Get<duckdb::AllowUnsignedExtensionsSetting>(*con.context->db));
-  REQUIRE_FALSE(
-    duckdb::Settings::Get<duckdb::AllowExtensionsMetadataMismatchSetting>(*con.context->db));
-  fixture.run_ok("SET autoinstall_known_extensions=false");
-  fixture.run_ok("SET autoload_known_extensions=false");
-  fixture.run_ok("LOAD paimon");
-  fixture.run_ok("SET gpu_execution=true");
-  fixture.run_ok("SET enable_paimon_gpu=true");
   sirius::test::disabled_optimizers_guard fixed_order{con, "join_order,build_side_probe_side"};
   auto ctx = sirius::test::get_registered_sirius_context(con);
   REQUIRE(ctx);
@@ -706,17 +824,9 @@ TEST_CASE("Paimon native SQL requires the selected keyed reader before admission
   REQUIRE(std::filesystem::path(root).is_absolute());
   sirius::util::env_guard const enabled("SIRIUS_DISABLE", std::nullopt);
   sirius::test::GpuExecutionFixture fixture;
-  REQUIRE(fixture.db);
+  load_signed_paimon(fixture);
   auto& con = *fixture.con;
-  REQUIRE_FALSE(duckdb::Settings::Get<duckdb::AllowUnsignedExtensionsSetting>(*con.context->db));
-  REQUIRE_FALSE(
-    duckdb::Settings::Get<duckdb::AllowExtensionsMetadataMismatchSetting>(*con.context->db));
-  fixture.run_ok("SET autoinstall_known_extensions=false");
-  fixture.run_ok("SET autoload_known_extensions=false");
-  fixture.run_ok("LOAD paimon");
-  fixture.run_ok("SET gpu_execution=true");
-  fixture.run_ok("SET enable_paimon_gpu=true");
-  auto ctx = sirius::test::get_registered_sirius_context(con);
+  auto ctx  = sirius::test::get_registered_sirius_context(con);
   REQUIRE(ctx);
   auto check = [&](char const* table,
                    int snapshot,
