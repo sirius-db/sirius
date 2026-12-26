@@ -388,6 +388,84 @@ TEST_CASE("Paimon append bounds projected workspace across files and row groups"
   REQUIRE(exact->buffer_limit + projected == exact->charge.decode_bytes());
 }
 
+// Preserve the verified file identity and schema while varying only cached chunk metadata.
+void publish_chunk_metadata(cucascade::io::datasource& source,
+                            sirius::op::scan::parquet_metadata const& proof,
+                            std::shared_ptr<cudf::io::parquet::FileMetaData> const& meta)
+{
+  REQUIRE(source.io_ctx()->metadata_store().invalidate(source.get_io_object().object_path()));
+  REQUIRE(source.store_metadata(
+    std::make_shared<sirius::op::scan::parquet_metadata>(meta,
+                                                         proof.footer_byte_len(),
+                                                         proof.encryption_evidence,
+                                                         proof.original_schema,
+                                                         proof.arrow_schema,
+                                                         proof.original_logical_annotations,
+                                                         proof.built_for_identity,
+                                                         proof.original_required_fields)));
+}
+
+TEST_CASE("Paimon projected chunks stay between the leading magic and the serialized footer",
+          "[scan][paimon_append][paimon_chunk_envelope]")
+{
+  // Use real local files on both paths. Reporting a non-uring type forces
+  // the ordinary cuDF ranges even for a flat, fully linked schema.
+  struct ordinary_io final : sirius::test::tracking_local_ioctx {
+    cucascade::io::io_context_type type() const noexcept override
+    {
+      return cucascade::io::io_context_type::restful;
+    }
+  };
+  enum class edge { exact, leading_magic, footer, trailer };
+  auto const boundary = GENERATE(edge::exact, edge::leading_magic, edge::footer, edge::trailer);
+  bool const uring    = GENERATE(true, false);
+  bool const prune    = GENERATE(false, true);
+  CAPTURE(boundary, uring, prune);
+  fixture f;
+  f.write(5000, "ZSTD", "i");
+  auto ctx    = uring ? sirius::test::make_test_local_ioctx() : std::make_shared<ordinary_io>();
+  auto seed   = f.open(0, ctx);
+  auto source = seed->sources.at(0).datasource;
+  REQUIRE((source->io_ctx()->type() == cucascade::io::io_context_type::uring) == uring);
+  auto proof = std::dynamic_pointer_cast<sirius::op::scan::parquet_metadata>(source->metadata());
+  REQUIRE(proof);
+  auto meta = std::make_shared<cudf::io::parquet::FileMetaData>(*proof->file_metadata());
+  REQUIRE(meta->row_groups.size() >= 3);
+  if (prune) {
+    // Keep only the middle group. Neither mutated group is to be decoded.
+    auto const key = meta->row_groups.front().num_rows;
+    f.range        = append_range{41, key, key};
+  }
+  auto const trailer = f.split->files.front().file_size - 8;
+  auto const footer  = trailer - static_cast<int64_t>(proof->footer_byte_len());
+  auto& first        = meta->row_groups.front().columns.at(0).meta_data;
+  auto& last         = meta->row_groups.back().columns.at(2).meta_data;
+  REQUIRE(first.path_in_schema.front() == "k");
+  REQUIRE(last.path_in_schema.front() == "v");
+  first.dictionary_page_offset = boundary == edge::leading_magic ? 3 : 4;
+  first.data_page_offset       = 5;
+  last.dictionary_page_offset  = 0;
+  auto const end = boundary == edge::trailer ? trailer + 1 : footer + (boundary == edge::footer);
+  last.data_page_offset = end - last.total_compressed_size;
+  REQUIRE(last.data_page_offset >= 4);
+  publish_chunk_metadata(*source, *proof, meta);
+  seed.reset();
+  REQUIRE(f.lease.expired());
+  if (boundary == edge::exact) {
+    auto input = f.open(0, ctx);
+    REQUIRE(input->sources.at(0).metadata.get() == meta.get());
+    CHECK(input->fadvise_hints().front().ranges.empty() == uring);
+    if (prune) {
+      CHECK(input->sources.at(0).row_group_indices == std::vector<int>{1});
+    } else {
+      CHECK(input->row_groups == meta->row_groups.size());
+    }
+  } else {
+    REQUIRE_THROWS_WITH(f.open(0, ctx), "Paimon byte range outside file");
+  }
+  CHECK(f.lease.expired());
+}
+
 TEST_CASE("Paimon uring checks projected chunk bounds even when it drops prefetch hints",
           "[scan][paimon_append][paimon_chunk_bounds]")
 {
@@ -408,16 +486,7 @@ TEST_CASE("Paimon uring checks projected chunk bounds even when it drops prefetc
   auto& last  = meta->row_groups.back().columns.at(2).meta_data;
   REQUIRE(last.path_in_schema.at(0) == "v");
   auto publish = [&] {
-    REQUIRE(ctx->metadata_store().invalidate(source->get_io_object().object_path()));
-    REQUIRE(
-      source->store_metadata(std::make_shared<parquet_metadata>(meta,
-                                                                proof->footer_byte_len(),
-                                                                proof->encryption_evidence,
-                                                                proof->original_schema,
-                                                                proof->arrow_schema,
-                                                                proof->original_logical_annotations,
-                                                                proof->built_for_identity,
-                                                                proof->original_required_fields)));
+    publish_chunk_metadata(*source, *proof, meta);
     seed.reset();
     REQUIRE(f.lease.expired());
   };
