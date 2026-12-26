@@ -202,6 +202,9 @@ class DecodeTests(unittest.TestCase):
             (0, dict(query_id=2)),
             (1, dict(snapshot_id=1)),
             (2, dict(scan_id=2)),
+            (2, dict(accepted_files=1)),
+            (2, dict(prepare_task=99)),
+            (2, dict(query_id=9)),
             (3, dict(backend="cpu")),
             (4, dict(scan_id=1)),
             (4, dict(batch_id=0)),
@@ -281,6 +284,23 @@ class DecodeTests(unittest.TestCase):
                 trace, _, receipts = fixture(root, 1, mutate=corrupt)
                 with self.assertRaisesRegex(ValueError, field):
                     check_route(trace, receipts, root, 1, descriptor=True)
+
+    def test_instrumented_trace_cannot_contradict_scan(self):
+        root = Path("/warehouse")
+        for index, changes in (
+            (0, dict(scan_count=2)),
+            (0, dict(partition_pruned_empty=True)),
+            (0, dict(planned_files=0)),
+            (1, dict(file_rows=999)),
+        ):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                check_run(
+                    *fixture(
+                        root, 1, mutate=lambda events: events[index].update(changes)
+                    ),
+                    root,
+                    1,
+                )
 
     def test_group_metrics_follow_bind_even_when_decodes_reordered(self):
         root = Path("/warehouse")
@@ -499,6 +519,16 @@ class DecodeTests(unittest.TestCase):
                     root,
                     1,
                     descriptor=True,
+                )
+        for before, after in (
+            ("ordinal=6", "ordinal=0"),
+            ("generation=6", f"generation={2**64}"),
+            ("starts=0", "starts=０"),
+        ):
+            with self.subTest(after=after), self.assertRaises(ValueError):
+                cpu = receipts["forced-cpu"].replace(before, after)
+                check_route(
+                    trace, {**receipts, "forced-cpu": cpu}, root, 1, descriptor=True
                 )
         cpu = receipts["forced-cpu"].replace("after=0", "after=1")
         with self.assertRaises(ValueError):

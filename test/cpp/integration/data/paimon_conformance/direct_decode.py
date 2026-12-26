@@ -133,10 +133,16 @@ def check_scan(
                 field_ids=[0, 1],
                 row_groups=[0],
             )
-            if descriptor:
-                # No pruning or deletes. Each inventory file has exactly one row group.
+            # No pruning or deletes. Each inventory file has exactly one row group.
+            require("partition" not in event, "unexpected partition on append scan")
+            if descriptor or "file_rows" in event:
                 check(event, file_rows=rows)
-                require("partition" not in event, "unexpected partition on append scan")
+            if "prepare_task" in event:
+                check(event, prepare_task=unit)
+            if "accepted_files" in event:
+                require(index == first, "accepted_files outside group leader")
+                check(event, accepted_files=size)
+            if descriptor:
                 if handles and index == first:
                     require(
                         "handle_share" in event and "group_row_groups" in event,
@@ -172,17 +178,19 @@ def check_scan(
     check_positions(origins[pos][0] for pos in physical)
     require([origins[pos][1] for pos in physical] == inventory, "wrong source files")
     check(budget, scan_id=scan, sdk_current_bytes=0)
+    # Older instrumented producers omit descriptor fields. A supplied
+    # declaration must still agree with the same physical inventory.
+    declarations = dict(
+        scan_count=scans,
+        dv_scans=0,
+        partition_equals={},
+        partition_pruned_empty=False,
+        planned_files=len(inventory),
+        planned_splits=origins[physical[-1]][0][0] + 1,
+    )
     if descriptor:
         require(explicit, "missing descriptor source coordinates")
-        check(
-            bind,
-            scan_count=scans,
-            dv_scans=0,
-            partition_equals={},
-            partition_pruned_empty=False,
-            planned_files=len(inventory),
-            planned_splits=origins[physical[-1]][0][0] + 1,
-        )
+        check(bind, **declarations)
         peak = number(bind, "sdk_plan_peak_bytes", 1)
         require(
             number(bind, "sdk_plan_bytes", 1)
@@ -194,6 +202,8 @@ def check_scan(
             peak <= number(budget, "sdk_peak_bytes") <= bind["sdk_pool_bytes"],
             "invalid SDK peak",
         )
+    else:
+        check(bind, **{k: v for k, v in declarations.items() if k in bind})
     if plan is not None:
         require(explicit, "missing explicit source coordinates")
         for row, pos in zip(plan, physical, strict=True):
@@ -374,18 +384,21 @@ def check_route(trace, receipts, warehouse, pid, *, descriptor, plans=None):
         bounds, activity, *facts, outcome = (
             line for line in receipt.splitlines() if "=" in line
         )
-        window = re.fullmatch(r"trace_range=(\d+),(\d+)", bounds)
+        window = re.fullmatch(r"trace_range=(\d+),(\d+)", bounds, re.ASCII)
         require(window, "invalid trace range")
         start, stop = map(int, window.groups())
         windows.append((start, stop))
         cpu = name == "forced-cpu"
         stats = re.fullmatch(
-            r"query_ordinal=\d+ planning_generation=\d+ gpu_execution=([01]) fallback=false "
+            r"query_ordinal=([1-9]\d*) planning_generation=(\d+) gpu_execution=([01]) fallback=false "
             r"window_tasks_started_before=(\d+) window_tasks_started_after=(\d+) gpu_task_starts=(\d+)",
             activity,
+            re.ASCII,
         )
         require(stats, "invalid SQL activity")
-        gpu, before, after, tasks = map(int, stats.groups())
+        values = tuple(map(int, stats.groups()))
+        require(max(values) < 2**64, "SQL activity counter overflow")
+        _, _, gpu, before, after, tasks = values
         require(
             gpu == (not cpu) and (tasks > 0) == (not cpu) and after - before == tasks,
             "wrong GPU activity",
@@ -408,12 +421,15 @@ def check_route(trace, receipts, warehouse, pid, *, descriptor, plans=None):
             if plans is not None:
                 require(isinstance(plans[name], list) and plans[name], "missing plan")
             require(
-                all(re.fullmatch(r"collector_input=\d+", line) for line in inputs),
+                all(
+                    re.fullmatch(r"collector_input=\d+", line, re.ASCII)
+                    for line in inputs
+                ),
                 "invalid collector input",
             )
             collected = [int(line.split("=")[1]) for line in inputs]
             destination = re.fullmatch(
-                r"gpu_device=(\d+) execution_id=([1-9]\d*)", outcome
+                r"gpu_device=(\d+) execution_id=([1-9]\d*)", outcome, re.ASCII
             )
             require(destination, "invalid GPU outcome")
             device, execution = destination.groups()
