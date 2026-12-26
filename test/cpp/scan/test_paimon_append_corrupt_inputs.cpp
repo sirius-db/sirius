@@ -19,6 +19,7 @@
 #endif
 
 #include <array>
+#include <barrier>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -26,6 +27,7 @@
 #include <map>
 #include <stop_token>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -709,9 +711,10 @@ TEST_CASE("Paimon charges live file mappings once across two scans",
 {
   namespace sm = sirius::scan_manager;
   using namespace paimon_parquet;
-  bool const reverse    = GENERATE(false, true);
-  bool const short_host = GENERATE(false, true);
-  CAPTURE(reverse, short_host);
+  enum class balance { short_host, exact, one_spare };
+  auto const room    = GENERATE(balance::short_host, balance::exact, balance::one_spare);
+  bool const reverse = GENERATE(false, true);
+  CAPTURE(reverse, static_cast<int>(room));
   planner p;
   auto const pool = p.env.limits.max_pool_bytes;
   auto const host = 2 * pool;
@@ -779,21 +782,66 @@ TEST_CASE("Paimon charges live file mappings once across two scans",
     CHECK(file_copy_heap_bytes(sample) == before);
     CHECK(file_copy_heap_bytes(sample) == file_copy_heap_bytes(copy));
     auto const available = host - retained[0] - retained[1];
-    REQUIRE(available > 1);
+    REQUIRE(available > 2);
     auto const first = reverse ? 1u : 0u;
     query.register_plan(first, {1, 1, 1, 1});
-    auto const floor = available - 1 + short_host;
-    if (short_host) {
-      REQUIRE_THROWS_AS(query.register_plan(1 - first, {floor, 1, floor, 1}),
+    if (room == balance::short_host) {
+      REQUIRE_THROWS_AS(query.register_plan(1 - first, {available, 1, available, 1}),
                         paimon_query_floor_error);
       REQUIRE_THROWS_AS(query.require_ready(), std::system_error);
     } else {
+      auto const floor = available - 1 - (room == balance::one_spare);
       query.register_plan(1 - first, {floor, 1, floor, 1});
       query.require_ready();
       delayed = plans[1]->raw_splits.back();
+      if (room == balance::one_spare) {
+        // Both plans and both execution floors stay live. Only HOST is scarce.
+        auto gate = std::make_shared<sm::preparation_gate>();
+        query.bind_wakeup(sm::preparation_wakeup{gate});
+        auto left  = query.reserve_group(first, 1, 1);
+        auto right = query.reserve_group(1 - first, floor, 1);
+        REQUIRE(left);
+        REQUIRE(right);
+        paimon_query_budget::notify_started(left);
+        paimon_query_budget::notify_started(right);
+        for (size_t i : {0u, 1u}) {
+          REQUIRE(query.available(i).host_bytes == 1);
+          REQUIRE(query.available(i).device_bytes == 1);
+        }
+        std::array<std::shared_ptr<void const>, 2> next;
+        std::barrier start(2);
+        auto claim = [&](size_t i) {
+          start.arrive_and_wait();
+          next[i] = query.reserve_group(i, 1, 1);
+        };
+        {
+          std::jthread worker(claim, 0);
+          claim(1);
+        }
+        REQUIRE(bool(next[0]) != bool(next[1]));
+        auto const waiting = next[0] ? 1u : 0u;
+        auto last          = next[1 - waiting];
+        next[1 - waiting].reset();
+        CHECK(gate->wake_generation == 0);
+        CHECK(query.available(waiting).host_bytes == 0);
+        last.reset();
+        CHECK(gate->wake_generation == 1);
+        auto retry = query.reserve_group(waiting, 1, 1);
+        REQUIRE(retry);
+        CHECK_FALSE(query.reserve_group(1 - waiting, 1, 1));
+        query.cancel();
+        CHECK(gate->wake_generation == 2);
+        for (size_t i : {0u, 1u}) {
+          REQUIRE_THROWS_AS(query.reserve_group(i, 1, 1), std::system_error);
+        }
+        retry.reset();
+        left.reset();
+        right.reset();
+        CHECK(gate->wake_generation == 2);
+      }
     }
   }
-  CHECK(provider.outstanding() == (short_host ? 0 : 1));
+  CHECK(provider.outstanding() == (room == balance::short_host ? 0 : 1));
   if (delayed) {
     CHECK(delayed->files.front().mapping.size() == 2);
     delayed.reset();
