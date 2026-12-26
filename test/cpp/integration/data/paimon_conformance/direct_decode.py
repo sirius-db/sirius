@@ -89,6 +89,7 @@ def check_execution(
     inventory = [
         (str(table / "bucket-0" / name), rows) for name, rows in FILES[:snapshot]
     ]
+    handles = number(bind, "handle_share") if descriptor else 0
     origins = {}
     explicit = None
     pending = {}
@@ -145,9 +146,18 @@ def check_execution(
             if descriptor:
                 # No pruning or deletes. Each inventory file has exactly one row group.
                 check(event, file_rows=rows)
-                if "group_row_groups" in event or event.get("handle_share"):
-                    require(index == first, "group_row_groups outside group leader")
-                    check(event, group_row_groups=size)
+                require("partition" not in event, "unexpected partition on append scan")
+                if handles and index == first:
+                    require(
+                        "handle_share" in event and "group_row_groups" in event,
+                        "missing handle_share or group_row_groups",
+                    )
+                    check(event, handle_share=handles, group_row_groups=size)
+                else:
+                    require(
+                        "handle_share" not in event and "group_row_groups" not in event,
+                        "unexpected handle_share or group_row_groups",
+                    )
             pending.setdefault(key, []).append(rows)
         else:
             require(

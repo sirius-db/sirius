@@ -113,6 +113,7 @@ def fixture(root, pid, history=False, mutate=None):
 
 def descriptor_events(events):
     events[0].update(
+        handle_share=events[0]["snapshot_id"],
         scan_count=1,
         dv_scans=0,
         partition_equals={},
@@ -132,7 +133,7 @@ def descriptor_events(events):
             )
             if event["file_index"] == event["first_file"]:
                 event.update(
-                    handle_share=events[0]["snapshot_id"],
+                    handle_share=events[0]["handle_share"],
                     group_row_groups=event["files"],
                 )
     events[-1].update(budgets=[dict(scan_id=1, sdk_current_bytes=0, sdk_peak_bytes=2)])
@@ -198,7 +199,9 @@ class DecodeTests(unittest.TestCase):
             (0, "dv_scans", 1),
             (0, "partition_equals", {"0": 1}),
             (0, "partition_pruned_empty", True),
+            (2, "partition", [{"field_id": 0, "value": 1}]),
             (2, "file_rows", 9),
+            (1, "handle_share", 1),
             (1, "group_row_groups", 1),
             (2, "group_row_groups", 2),
         ):
@@ -211,6 +214,24 @@ class DecodeTests(unittest.TestCase):
                 trace, _, receipts = fixture(root, 1, mutate=corrupt)
                 with self.assertRaisesRegex(ValueError, field):
                     check_route(trace, receipts, root, 1, descriptor=True)
+
+    def test_group_metrics_follow_bind_even_when_decodes_reordered(self):
+        root = Path("/warehouse")
+
+        def omit_metrics(events):
+            descriptor_events(events)
+            del events[1]["handle_share"], events[1]["group_row_groups"]
+            events[1], events[2] = events[2], events[1]
+
+        def disabled(events):
+            omit_metrics(events)
+            events[0]["handle_share"] = 0
+
+        trace, _, receipts = fixture(root, 1, mutate=disabled)
+        check_route(trace, receipts, root, 1, descriptor=True)
+        trace, _, receipts = fixture(root, 1, mutate=omit_metrics)
+        with self.assertRaisesRegex(ValueError, "handle_share"):
+            check_route(trace, receipts, root, 1, descriptor=True)
 
     def test_wrong_or_incomplete_route(self):
         root = Path("/warehouse")
