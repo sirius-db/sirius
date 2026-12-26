@@ -257,7 +257,7 @@ inline std::optional<paimon_parquet::file_mapping> map_file(auto const& file,
                                                             std::vector<column> const& logical,
                                                             auto const& partitions,
                                                             bool merge,
-                                                            bool filtered)
+                                                            bool filtered = false)
 {
   using namespace paimon_parquet;
   auto fields         = schema(file.GetFileReadSchema());
