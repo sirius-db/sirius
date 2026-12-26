@@ -121,6 +121,12 @@ struct paimon_syntax {
     auto visit = [&](unique_ptr<ParsedExpression>& expr) {
       inspect_expression(inspect_expression, expr, expr.get() == where);
     };
+    auto catalog_relation = [&](BaseTableRef const& table) {
+      return context &&
+             Catalog::GetEntry(*context,
+                               EntryLookupInfo(CatalogType::TABLE_ENTRY, table.GetQualifiedName()),
+                               OnEntryNotFound::RETURN_NULL);
+    };
     // DuckDB visits the WITH bodies with the same callback as the main query.
     // A body can see earlier CTEs, but its own name or a later one may bind a
     // view instead. An unused scan can then make the syntax count look right.
@@ -133,8 +139,10 @@ struct paimon_syntax {
           [](unique_ptr<ParsedExpression>&) {},
           [&](TableRef& ref) {
             if (ref.type != TableReferenceType::BASE_TABLE) return;
-            auto target = ctes.find(ref.Cast<BaseTableRef>().Table());
-            if (target != ctes.end() && target >= it) unknown = true;
+            auto& table = ref.Cast<BaseTableRef>();
+            auto target = ctes.find(table.Table());
+            // Nested or unused definitions can reuse names harmlessly.
+            if (target != ctes.end() && target >= it && catalog_relation(table)) unknown = true;
           });
       }
     }
@@ -152,10 +160,7 @@ struct paimon_syntax {
           outer = outer->parent;
         // A name in an enclosing WITH may also resolve to a view inside
         // its own definition. Syntax alone cannot distinguish that case.
-        if (!outer || (context && Catalog::GetEntry(*context,
-                                                    EntryLookupInfo(CatalogType::TABLE_ENTRY, name),
-                                                    OnEntryNotFound::RETURN_NULL)))
-          unknown = true;
+        if (!outer || catalog_relation(table)) unknown = true;
       }
       if (ref.type != TableReferenceType::TABLE_FUNCTION) return;
       auto& fn = ref.Cast<TableFunctionRef>().function;
