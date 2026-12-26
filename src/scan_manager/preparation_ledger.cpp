@@ -587,9 +587,13 @@ std::unique_ptr<preparation_ledger> preparation_admission::consume()
 }
 void preparation_admission::finish() noexcept
 {
-  std::lock_guard lock(mutex_);
-  consumed_ = true;
-  ledger_.reset();
+  // The final reservation can release a statement permit that reenters finish().
+  std::unique_ptr<preparation_ledger> retired;
+  {
+    std::lock_guard lock(mutex_);
+    consumed_ = true;
+    retired   = std::move(ledger_);
+  }
 }
 bool statement_dv_route_allowed(std::span<scan_dv_count const> scans)
 {
