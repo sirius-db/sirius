@@ -31,6 +31,7 @@
 #include <fstream>
 #include <future>
 #include <stdexcept>
+#include <stop_token>
 #include <string>
 #include <thread>
 #include <utility>
@@ -719,35 +720,49 @@ TEST_CASE("Paimon planning and device waits honor query deadlines", "[.][paimon_
   auto reservations = host.get_active_reservation_count();
   duckdb::Connection outer(*fixture.db);
   REQUIRE_FALSE(con.context->base_context);
-  enum class stage { sdk, first_error, device, outer_device };
-  for (auto phase : {stage::sdk, stage::first_error, stage::device, stage::outer_device}) {
+  enum class stage { sdk, first_error, device, outer_device, cancel, ready };
+  for (auto phase : {stage::sdk,
+                     stage::first_error,
+                     stage::device,
+                     stage::outer_device,
+                     stage::cancel,
+                     stage::ready}) {
     CAPTURE(static_cast<int>(phase));
     bool read = false, advanced = false, polled = false, worker_clear = false;
-    auto device = phase == stage::device || phase == stage::outer_device;
+    auto device = phase != stage::sdk && phase != stage::first_error;
+    if (device) fixture.run_ok("SET enable_duckdb_fallback=true");
     // Match the warmed HOST test budget. The SDK observer spans the entire
     // budget so the caller must notice expiry before accepting a ready plan.
     constexpr auto budget = 1000ms;
     if (phase == stage::sdk)
       fixture.run_ok("SET max_execution_time=" + std::to_string(budget.count()));
     auto before = ctx->get_transparent_execution_stats();
+    std::stop_token execution_stop;
+    REQUIRE(ctx->get_scan_manager().num_active_queries() == 0);
     if (phase == stage::outer_device) con.context->base_context = outer.context;
     if (device) {
-      // Exercise the admitted callback with a pending future on the real
-      // owner. Resolve it on a missed check so the negative case cannot hang.
+      // The scan enters the registry after the startup checks and before
+      // the owner polls in await_query_completion.
       ctx->window_repository_hook_for_testing = [&](auto id) {
-        auto check                     = ctx->window_completion(id)->interrupted;
-        auto& target                   = phase == stage::outer_device ? outer : con;
-        target.context->query_deadline = 1;
-        worker_clear                   = !std::async(std::launch::async, check).get();
-        std::promise<void> done;
-        auto pending = done.get_future();
-        ctx->get_scan_manager().await_query_completion(id, pending, [&] {
-          polled      = true;
-          auto cancel = check();
-          done.set_value();
-          return cancel;
-        });
-        throw std::runtime_error("missed device deadline");
+        auto completion = ctx->window_completion(id);
+        execution_stop  = completion->execution_stop_token();
+        completion->interrupted =
+          [&, check = completion->interrupted, owner = std::this_thread::get_id()] {
+            if (std::this_thread::get_id() != owner) return check();
+            if (!polled && ctx->get_scan_manager().num_active_queries()) {
+              polled = true;
+              if (phase == stage::cancel) {
+                con.Interrupt();
+              } else {
+                auto& target                   = phase == stage::outer_device ? outer : con;
+                target.context->query_deadline = 1;
+              }
+              worker_clear = !std::async(std::launch::async, check).get();
+            }
+            // Simulate expiry after the last poll. Let the real future finish
+            // successfully so only the check before publication can catch it.
+            return phase == stage::ready && polled ? false : check();
+          };
       };
     }
     auto result = [&] {
@@ -776,7 +791,8 @@ TEST_CASE("Paimon planning and device waits honor query deadlines", "[.][paimon_
     CHECK(read);
     CHECK(advanced == (phase != stage::sdk));
     CHECK(polled == device);
-    CHECK(worker_clear == device);
+    CHECK(worker_clear == (device && phase != stage::cancel));
+    CHECK(execution_stop.stop_requested() == (device && phase != stage::ready));
     REQUIRE(result->HasError());
     INFO(result->GetError());
     CHECK(result->RowCount() == 0);
@@ -785,19 +801,26 @@ TEST_CASE("Paimon planning and device waits honor query deadlines", "[.][paimon_
       CHECK(result->GetError().find("first planning failure") != std::string::npos);
     } else {
       CHECK(result->GetErrorType() == duckdb::ExceptionType::INTERRUPT);
-      CHECK(result->GetError().find("Query exceeded maximum execution time") != std::string::npos);
+      CHECK((result->GetError().find("Query exceeded maximum execution time") !=
+             std::string::npos) == (phase != stage::cancel));
     }
     result.reset();
     auto after = ctx->get_transparent_execution_stats();
+    CHECK(after.executions == before.executions + device);
     CHECK(after.fallbacks == before.fallbacks);
     CHECK(after.fallback_replans == before.fallback_replans);
     CHECK(after.runtime_fallbacks == before.runtime_fallbacks);
     CHECK(ctx->admission_counts().active_queries == 0);
     CHECK(ctx->admission_counts().queued_queries == 0);
+    CHECK(ctx->get_scan_manager().num_active_queries() == 0);
     CHECK(host.get_available_memory() == capacity);
     CHECK(host.get_active_reservation_count() == reservations);
     auto next = con.Query(sql);
     REQUIRE_FALSE(next->HasError());
+    auto recovered = ctx->get_transparent_execution_stats();
+    CHECK(recovered.executions == after.executions + 1);
+    CHECK(recovered.fallbacks == after.fallbacks);
+    CHECK(recovered.runtime_fallbacks == after.runtime_fallbacks);
     CHECK(fixture.collect_rows(*next, false) ==
           std::vector<std::vector<std::string>>{{"1"}, {"1"}, {"3"}});
   }
