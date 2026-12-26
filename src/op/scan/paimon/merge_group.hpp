@@ -286,7 +286,10 @@ inline uint64_t validated_workspace_bytes(merge_layout const& plan,
       scratch = add_bytes(scratch, table(packed));
       scratch = add_bytes(scratch, runs / 2 - 1, columns * 2 * 256);
     }
-    auto reduction = add_bytes(std::max(winners, scratch), 2, full);
+    // A single borrowed run skips both packing and merge. Drop one full
+    // table, retaining the allowance for predicates, compaction and output.
+    auto const full_tables = runs == 1 && packed == 0 ? 1 : 2;
+    auto reduction         = add_bytes(std::max(winners, scratch), full_tables, full);
     if (pieces) reduction = std::max(reduction, add_bytes(table(packed), concat(pieces, columns)));
     // Previous sections retain only key and payload. The three kind
     // scalars and one reduction scalar each own data and validity.

@@ -152,7 +152,16 @@ TEST_CASE("Paimon budgets reinsert runs and compacted output separately", "[paim
   p.files = {{"a", 1398102, 1, 4194304}, {"b", 1398101, 2, 4194302}, {"c", 1398101, 3, 4194303}};
   REQUIRE(deduplicate_workspace(p, 3) > grant);
 
-  // Even a single compacted run needs winners, predicates and output.
+  // At the same row count a borrowed run skips both merge and unique.
+  // Packing independent batches or merging two runs still needs the larger grant.
+  merge_layout sorted{{{"a", 500000, 1, 500000}, {"b", 500000, 500001, 1000000}}, {{{{0, 1}}}}};
+  auto const borrowed = deduplicate_workspace(sorted, 1);
+  REQUIRE(borrowed <= grant);
+  REQUIRE(deduplicate_workspace(sorted, 1, [](std::size_t) { return 1; }) > grant);
+  sorted.groups.front().runs = {{0}, {1}};
+  REQUIRE(deduplicate_workspace(sorted, 2) > grant);
+
+  // Even a single compacted run needs predicates and output.
   // At row 33 the wide data buffers cross a 256-byte boundary.
   merge_layout compacted{{{"a", 33, 1, 33}}, {{{{0}}}}};
   auto bytes         = deduplicate_workspace(compacted, 1);
