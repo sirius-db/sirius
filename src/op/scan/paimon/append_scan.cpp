@@ -384,13 +384,44 @@ owning_table_view restore_partition(owning_table_view data,
   return owning_table_view{std::move(state), cudf::table_view{views}};
 }
 
+// Charge only additional allocations in the scan. The planner already owns
+// the original splits, mappings and hints. Bound copies by source capacities,
+// then settle the capacities actually retained by the supported STL.
+struct read_cost {
+  uint64_t bytes{};
+
+  void add(uint64_t size, size_t count = 1)
+  {
+    if (count && size > (UINT64_MAX - bytes) / count)
+      throw std::length_error("Paimon read storage overflow");
+    bytes += size * count;
+  }
+
+  void projection(append_split const& split)
+  {
+    add(sizeof(read_group));
+    add(sizeof(field), split.fields.capacity());
+    for (auto const& f : split.fields)
+      add(field_copy_heap_bytes(f));
+    add(sizeof(partition_value), split.partition.capacity());
+  }
+
+  void files(std::vector<file> const& values, size_t capacity)
+  {
+    add(sizeof(file), capacity);
+    for (auto const& f : values)
+      add(file_copy_heap_bytes(f));
+  }
+};
+
 class append_source final : public gpu_ingestible {
+  std::shared_ptr<void const> backing_;
   scan_binding info_;
   std::vector<size_t> order_;
   // Output slots index the visible data followed by the ordered partition tuple.
   std::vector<size_t> slots_;
   plan_ptr plan_;
-  physical_inputs reads_;
+  std::shared_ptr<append_split const> read_;
   std::shared_ptr<read_layout const> layout_;
   group_limits limits_;
   uint64_t scan_id_;
@@ -497,30 +528,88 @@ class append_source final : public gpu_ingestible {
       keyed.scratch    = [share](size_t, size_t) { return share; };
     }
 #endif
+    bool pack    = !merge && hooks.available;
+    size_t count = 0;
     for (size_t i = 0; i < inputs.size(); ++i) {
       auto const& split = *inputs[i];
-      if (split.split_index != i || ((dv || merge || !parts.empty()) && !plan_->descriptor(i)) ||
+      bool const bound  = plan_->descriptor(i) != nullptr;
+      if (split.split_index != i || ((dv || merge || !parts.empty()) && !bound) ||
           inputs[i].owner_before(plan_->owner) || plan_->owner.owner_before(inputs[i]))
         throw std::invalid_argument("Unbound Paimon split");
+      pack &= bound;
+      if (split.files.size() > SIZE_MAX - count)
+        throw std::length_error("Paimon file count overflow");
+      count += split.files.size();
+    }
+
+    read_cost peak;
+    // The preparation source owns a vector of aliases. A packed source has just one.
+    peak.add(sizeof(inputs.front()), pack ? 1 : inputs.size());
+    auto resident = peak;
+    peak.add(sizeof(std::string), count);
+    for (auto const& s : inputs)
+      for (auto const& f : s->files)
+        peak.add(string_copy_heap_bytes(f.path));
+    if (pack) {
+      peak.add(sizeof(read_layout));
+      peak.add(sizeof(size_t), inputs.size());
+      if (inputs.size() > 1) {
+        peak.projection(first);
+        for (size_t i = 0; i < inputs.size(); ++i) {
+          if (i && inputs[i]->partition != inputs[i - 1]->partition) peak.add(sizeof(size_t));
+          peak.files(inputs[i]->files, inputs[i]->files.size());
+        }
+      }
+    }
+    // Both hooks execute synchronously in build_source. MOR computes its own
+    // layout peak there, so combine the claims before copying any paths.
+    auto claim = std::move(hooks.reserve_resident);
+    if (!claim) throw std::invalid_argument("Missing Paimon read budget");
+    auto reserve_reads = [&](uint64_t layout_peak) {
+      auto total = peak;
+      total.add(layout_peak);
+      backing_ = claim(total.bytes);
+      if (!backing_) throw std::length_error("Paimon read budget denied");
+      info_.paths.reserve(count);
+      for (auto const& s : inputs) {
 #ifdef SIRIUS_PAIMON_DV
-      if (dv) {
-        bind_dv_files(split, keyed.scratch, hooks.dv_capacity_bytes, info_.paths, limits_);
-        continue;
-      }
+        if (dv) {
+          bind_dv_files(*s, keyed.scratch, hooks.dv_capacity_bytes, info_.paths, limits_);
+          continue;
+        }
 #endif
-      for (auto const& f : split.files)
-        info_.paths.push_back(f.path);
-    }
-    if (!merge) {
-      bool bound = true;
-      for (size_t i = 0; i < inputs.size(); ++i)
-        if (!plan_->descriptor(i)) bound = false;
-      if (bound && hooks.available) {
+        for (auto const& f : s->files)
+          info_.paths.push_back(f.path);
+      }
+      resident.add(sizeof(std::string), info_.paths.capacity());
+      for (auto const& path : info_.paths)
+        resident.add(string_copy_heap_bytes(path));
+      return backing_;
+    };
+    if (merge) {
+      hooks.reserve_resident = reserve_reads;
+    } else {
+      reserve_reads(0);
+      if (pack) {
         auto layout = std::make_shared<read_layout>();
-        reads_      = pack_append_reads(inputs, *layout);
-        if (!reads_.empty()) layout_ = std::move(layout);
+        read_       = pack_append_reads(inputs, *layout, backing_).at(0);
+        resident.add(sizeof(read_layout));
+        resident.add(sizeof(size_t), layout->ends.capacity());
+        resident.add(sizeof(size_t), layout->partition_breaks.capacity());
+        if (inputs.size() > 1) {
+          resident.projection(*read_);
+          resident.files(read_->files, read_->files.capacity());
+        }
+        layout_ = std::move(layout);
       }
     }
+    auto register_bounds  = std::move(hooks.register_bounds);
+    hooks.register_bounds = [&](uint64_t host, uint64_t device, uint64_t window, uint64_t layouts) {
+      if (resident.bytes > peak.bytes)
+        throw std::length_error("Paimon read storage exceeded bound");
+      resident.add(layouts);
+      register_bounds(host, device, window, resident.bytes);
+    };
     // Register all bounds before lowering. Only the IO context arrives later,
     // on the query thread before the coordinator can publish the first job.
     source_ =
@@ -652,8 +741,8 @@ class append_source final : public gpu_ingestible {
       };
     }
 #endif
-    if (!reads_.empty())
-      return make_packed_append_source(reads_,
+    if (read_)
+      return make_packed_append_source({read_},
                                        info_.contract_id,
                                        scan_id_,
                                        limits_,
@@ -689,7 +778,7 @@ class append_source final : public gpu_ingestible {
     auto expected = plan_->raw_splits[group->split_index].get();
     if (layout_) {
       if (group->split_index != 0) throw std::invalid_argument("Wrong Paimon physical read");
-      expected = reads_.front().get();
+      expected = read_.get();
     }
     // A packed split holds all files and only the first tuple. Recover the
     // original descriptor for this accepted range, including retried tails.

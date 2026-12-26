@@ -99,35 +99,58 @@ struct read_layout {
   }
 };
 
-inline physical_inputs pack_append_reads(physical_inputs const& inputs, read_layout& layout)
+// Destruction releases the copied files before either grant or original plan.
+struct read_group {
+  std::shared_ptr<void const> backing;
+  std::shared_ptr<append_split const> anchor;
+  append_split split;
+};
+
+inline physical_inputs pack_append_reads(physical_inputs const& inputs,
+                                         read_layout& layout,
+                                         std::shared_ptr<void const> backing = {})
 {
   if (inputs.empty()) return {};
   auto const& first = inputs.front();
   if (first->admission == append_split::eligibility::merge) return {};
+  size_t count = 0, breaks = 0;
   for (size_t i = 0; i < inputs.size(); ++i) {
     auto const& s = inputs[i];
     if (s->admission != first->admission || s->split_index != i || s.owner_before(first) ||
         first.owner_before(s))
       return {};
+    if (s->files.size() > SIZE_MAX - count) throw std::length_error("Paimon file count overflow");
+    count += s->files.size();
+    if (i && s->partition != inputs[i - 1]->partition) ++breaks;
   }
-  // Alias the plan owner for the lifetime of the last outstanding read.
-  struct read_group : append_split {
-    std::shared_ptr<append_split const> anchor;
-  };
+  layout.ends.reserve(inputs.size());
   if (inputs.size() == 1) {
     layout.ends.push_back(first->files.size());
     return inputs;
   }
-  auto group = std::make_shared<read_group>(read_group{*first, first});
-  layout.ends.push_back(group->files.size());
-  for (size_t i = 1; i < inputs.size(); ++i) {
-    if (inputs[i]->partition != inputs[i - 1]->partition)
-      layout.partition_breaks.push_back(group->files.size());
+  layout.partition_breaks.reserve(breaks);
+  auto group     = std::make_shared<read_group>();
+  group->backing = std::move(backing);
+  group->anchor  = first;
+  auto& packed   = group->split;
+  packed         = {first->snapshot_id,
+                    first->schema_id,
+                    first->split_index,
+                    first->fields,
+                    {},
+                    first->admission,
+                    first->binding,
+                    first->projection_count,
+                    first->partition};
+  packed.files.reserve(count);
+  for (size_t i = 0; i < inputs.size(); ++i) {
+    if (i && inputs[i]->partition != inputs[i - 1]->partition)
+      layout.partition_breaks.push_back(packed.files.size());
     auto const& files = inputs[i]->files;
-    group->files.insert(group->files.end(), files.begin(), files.end());
-    layout.ends.push_back(group->files.size());
+    packed.files.insert(packed.files.end(), files.begin(), files.end());
+    layout.ends.push_back(packed.files.size());
   }
-  return {std::move(group)};
+  return {std::shared_ptr<append_split const>(std::move(group), &packed)};
 }
 
 struct workload {
