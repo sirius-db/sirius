@@ -1,6 +1,8 @@
 // Copyright 2026, Sirius Contributors. SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include <absl/container/inlined_vector.h>
+
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -67,7 +69,8 @@ struct filter_node {
   };
   op operation{op::and_op};
   int32_t field_id{-1};
-  std::vector<filter_literal> literals{};
+  // Keep a comparison inline even when deletion vectors need all pool headroom.
+  absl::InlinedVector<filter_literal, 1> literals{};
   std::vector<filter_node> children{};
   bool operator==(filter_node const&) const = default;
 };
