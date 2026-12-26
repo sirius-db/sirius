@@ -7,6 +7,7 @@
 #include "op/scan/paimon/append_packing.hpp"
 #ifdef SIRIUS_PAIMON_DV
 #include "op/scan/paimon/sdk_deletion_vectors.hpp"
+#include "sirius/exception.hpp"
 #endif
 #ifdef SIRIUS_PAIMON_MOR
 #include "op/scan/paimon/sdk_merge_decode.hpp"
@@ -678,6 +679,8 @@ class append_source final : public gpu_ingestible {
               std::vector<file_deletions> combined;
               combined.reserve(g.charge.files);
               auto const& full_domain = *g.positions.domain();
+              if (stop.stop_requested()) throw query_interrupted{};
+              dv_run_cursor runs{full_domain.file_runs};
               size_t remaining_budget = g.charge.bitmap_bytes;
               size_t rel_offset       = 0;
               for (auto seg = index; seg <= last; ++seg) {
@@ -685,11 +688,7 @@ class append_source final : public gpu_ingestible {
                 auto sub_dom         = std::make_shared<lineage_domain>();
                 sub_dom->files.assign(full_domain.files.begin() + rel_offset,
                                       full_domain.files.begin() + rel_offset + seg_files);
-                for (auto const& r : full_domain.file_runs) {
-                  if (r.file >= rel_offset && r.file < rel_offset + seg_files) {
-                    sub_dom->file_runs.push_back({r.file - rel_offset, r.first, r.count});
-                  }
-                }
+                sub_dom->file_runs = runs.take(rel_offset, seg_files);
                 row_lineage sub_pos{row_position_state::identity, std::move(sub_dom)};
                 auto seg_timings = timings.empty() ? std::span<dv::read_timing>{}
                                                    : std::span<dv::read_timing>{timings}.subspan(

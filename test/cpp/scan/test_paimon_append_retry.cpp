@@ -501,6 +501,39 @@ auto dv_test_split(std::vector<file> files)
                  2});
 }
 
+TEST_CASE("Paimon slices pruned DV runs without revisiting consumed descriptors",
+          "[scan][paimon_append][paimon_dv_packed_runs]")
+{
+  using run = sirius::op::scan::lineage_domain::file_run;
+  std::vector<run> input{{0, 4, 1}, {1, 6, 2}, {3, 9, 1}, {3, 0, 3}, {4, 2, 1}};
+  SECTION("cuts, an empty descriptor and a new attempt")
+  {
+    for (int attempt = 0; attempt < 2; ++attempt) {
+      dv_run_cursor cursor{input};
+      REQUIRE(cursor.take(0, 2) == std::vector<run>{{0, 4, 1}, {1, 6, 2}});
+      REQUIRE(cursor.remaining.size() == 3);
+      REQUIRE(cursor.take(2, 1).empty());
+      REQUIRE(cursor.remaining.size() == 3);
+      REQUIRE(cursor.take(3, 2) == std::vector<run>{{0, 9, 1}, {0, 0, 3}, {1, 2, 1}});
+      REQUIRE(cursor.remaining.empty());
+    }
+  }
+  SECTION("interleaved files keep their original order within each slice")
+  {
+    std::swap(input.front(), input.back());
+    dv_run_cursor cursor{input};
+    REQUIRE(cursor.take(0, 2) == std::vector<run>{{1, 6, 2}, {0, 4, 1}});
+    REQUIRE(cursor.take(2, 1).empty());
+    REQUIRE(cursor.take(3, 2) == std::vector<run>{{1, 2, 1}, {0, 9, 1}, {0, 0, 3}});
+  }
+  SECTION("all pruned")
+  {
+    dv_run_cursor cursor{{}};
+    REQUIRE(cursor.take(0, 2).empty());
+    REQUIRE(cursor.take(2, 3).empty());
+  }
+}
+
 TEST_CASE("Paimon prepares pruned DV runs across packed descriptor boundaries",
           "[scan][paimon_append][paimon_dv_packed_runs]")
 {
