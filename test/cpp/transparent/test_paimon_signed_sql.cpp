@@ -575,10 +575,6 @@ TEST_CASE("Paimon HOST admission waits outside the execution slot", "[.][paimon_
     REQUIRE_FALSE(hosts.empty());
     auto& host = *hosts.front();
     sm::host_reservation_provider provider(ctx->get_memory_manager());
-    auto const capacity = host.get_available_memory();
-    REQUIRE(capacity > 0);
-    auto const reservations = host.get_active_reservation_count();
-
     enum class action { available, release, exhaust, deadline, cancel, unavailable };
     auto run = [&](action mode) {
       CAPTURE(static_cast<int>(mode));
@@ -587,6 +583,11 @@ TEST_CASE("Paimon HOST admission waits outside the execution slot", "[.][paimon_
       if (mode == action::deadline) fixture.run_ok("SET max_execution_time=1000");
       auto const before = ctx->get_transparent_execution_stats();
       auto const slots  = ctx->admission_counts().completed_queries;
+      // A successful GPU query can populate runtime caches. Drain the live
+      // amount for this attempt and require exact restoration on every refusal.
+      auto const capacity = host.get_available_memory();
+      REQUIRE(capacity > 0);
+      auto const reservations = host.get_active_reservation_count();
       paimon_envelopes probe(*ctx);
       std::optional<sm::reservation_grant> held;
       sm::backing_blocks blocks{};
@@ -659,7 +660,7 @@ TEST_CASE("Paimon HOST admission waits outside the execution slot", "[.][paimon_
         }
       }
       result.reset();
-      CHECK(host.get_available_memory() == capacity);
+      if (!success) CHECK(host.get_available_memory() == capacity);
       CHECK(host.get_active_reservation_count() == reservations);
       if (mode == action::deadline) fixture.run_ok("RESET max_execution_time");
     };
