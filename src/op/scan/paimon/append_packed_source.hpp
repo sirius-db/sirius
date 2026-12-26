@@ -5,7 +5,7 @@
 namespace sirius::op::scan::paimon_parquet {
 struct read_layout;
 gpu_ingestible::preparation_source make_packed_append_source(
-  std::vector<std::shared_ptr<append_split const>> splits,
+  std::vector<std::shared_ptr<append_split const>> const& splits,
   scan_contract_id contract,
   uint64_t generation,
   group_limits limits,

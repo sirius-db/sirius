@@ -900,8 +900,9 @@ void check_native_partition(std::string const& name,
   REQUIRE(plan->admission == route);
   REQUIRE(plan->snapshot_id == snapshot);
   size_t grants = 0, registrations = 0, opens = 0;
-  uint64_t peak = 0;
-  auto bind     = [&](uint64_t capacity) {
+  uint64_t peak = 0, limit = UINT64_MAX, retained = 0;
+  std::weak_ptr<void const> storage;
+  auto bind = [&](uint64_t capacity) {
     return make_append_scan(
       plan,
       42,
@@ -916,14 +917,18 @@ void check_native_partition(std::string const& name,
       [&](uint64_t, uint64_t, uint64_t, uint64_t resident) {
         REQUIRE(resident > 0);
         REQUIRE(resident <= peak);
+        retained = resident;
         ++registrations;
       },
       [](auto const&) {},
       [](auto const&) {},
-      [&](uint64_t bytes) {
+      [&](uint64_t bytes) -> std::shared_ptr<void const> {
         REQUIRE(peak == 0);
         peak = bytes;
-        return std::make_shared<uint64_t>(bytes);
+        if (bytes > limit) return {};
+        auto lease = std::make_shared<uint64_t>(bytes);
+        storage    = lease;
+        return lease;
       },
       [capacity] { return group_capacity{4 << 20, 128 << 20, 1, 1, capacity}; },
       {},
@@ -938,6 +943,37 @@ void check_native_partition(std::string const& name,
     }
     REQUIRE(registrations == 0);
     REQUIRE(grants == 0);
+  }
+  if (name == "append_multi") {
+    // Inspect the actual copied containers independently of the reservation calculation.
+    auto const& inputs = plan->raw_splits;
+    REQUIRE(inputs.size() > 1);
+    read_layout layout;
+    auto copies        = pack_append_reads(inputs, layout);
+    auto const& packed = *copies.at(0);
+    auto expected      = sizeof(read_group) + sizeof(read_layout) + 2 * sizeof(inputs.front()) +
+                    (layout.ends.capacity() + layout.partition_breaks.capacity()) * sizeof(size_t) +
+                    packed.fields.capacity() * sizeof(field) +
+                    packed.partition.capacity() * sizeof(partition_value) +
+                    packed.files.capacity() * sizeof(file);
+    for (auto const& f : packed.fields)
+      expected += field_copy_heap_bytes(f);
+    for (auto const& f : packed.files) {
+      expected += file_copy_heap_bytes(f);
+      expected += sizeof(std::string) + string_copy_heap_bytes(f.path);
+    }
+    {
+      auto reader = bind(plan->dv_capacity_bytes());
+      REQUIRE(retained == expected);
+      REQUIRE_FALSE(storage.expired());
+    }
+    REQUIRE(storage.expired());
+    limit = peak - 1;
+    peak = registrations = 0;
+    REQUIRE_THROWS_AS(bind(plan->dv_capacity_bytes()), std::length_error);
+    REQUIRE(peak == limit + 1);
+    REQUIRE(registrations == 0);
+    limit = UINT64_MAX;
   }
   peak        = 0;
   auto reader = bind(plan->dv_capacity_bytes());

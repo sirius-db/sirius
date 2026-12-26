@@ -400,10 +400,10 @@ struct read_cost {
   void projection(append_split const& split)
   {
     add(sizeof(read_group));
-    add(sizeof(field), split.fields.capacity());
+    add(sizeof(field), split.fields.size());
     for (auto const& f : split.fields)
       add(field_copy_heap_bytes(f));
-    add(sizeof(partition_value), split.partition.capacity());
+    add(sizeof(partition_value), split.partition.size());
   }
 
   void files(std::vector<file> const& values, size_t capacity)
@@ -421,7 +421,7 @@ class append_source final : public gpu_ingestible {
   // Output slots index the visible data followed by the ordered partition tuple.
   std::vector<size_t> slots_;
   plan_ptr plan_;
-  std::shared_ptr<append_split const> read_;
+  physical_inputs reads_;
   std::shared_ptr<read_layout const> layout_;
   group_limits limits_;
   uint64_t scan_id_;
@@ -543,8 +543,9 @@ class append_source final : public gpu_ingestible {
     }
 
     read_cost peak;
-    // The preparation source owns a vector of aliases. A packed source has just one.
-    peak.add(sizeof(inputs.front()), pack ? 1 : inputs.size());
+    // The claim closure owns the split aliases. Packed scans also retain the
+    // one-entry read vector for identity checks at materialization.
+    peak.add(sizeof(inputs.front()), pack ? 2 : inputs.size());
     auto resident = peak;
     peak.add(sizeof(std::string), count);
     for (auto const& s : inputs)
@@ -592,13 +593,13 @@ class append_source final : public gpu_ingestible {
       reserve_reads(0);
       if (pack) {
         auto layout = std::make_shared<read_layout>();
-        read_       = pack_append_reads(inputs, *layout, backing_).at(0);
+        reads_      = pack_append_reads(inputs, *layout, backing_);
         resident.add(sizeof(read_layout));
         resident.add(sizeof(size_t), layout->ends.capacity());
         resident.add(sizeof(size_t), layout->partition_breaks.capacity());
         if (inputs.size() > 1) {
-          resident.projection(*read_);
-          resident.files(read_->files, read_->files.capacity());
+          resident.projection(*reads_.at(0));
+          resident.files(reads_.front()->files, reads_.front()->files.capacity());
         }
         layout_ = std::move(layout);
       }
@@ -741,8 +742,8 @@ class append_source final : public gpu_ingestible {
       };
     }
 #endif
-    if (read_)
-      return make_packed_append_source({read_},
+    if (!reads_.empty())
+      return make_packed_append_source(reads_,
                                        info_.contract_id,
                                        scan_id_,
                                        limits_,
@@ -778,7 +779,7 @@ class append_source final : public gpu_ingestible {
     auto expected = plan_->raw_splits[group->split_index].get();
     if (layout_) {
       if (group->split_index != 0) throw std::invalid_argument("Wrong Paimon physical read");
-      expected = read_.get();
+      expected = reads_.front().get();
     }
     // A packed split holds all files and only the first tuple. Recover the
     // original descriptor for this accepted range, including retried tails.

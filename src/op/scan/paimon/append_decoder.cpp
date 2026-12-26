@@ -884,7 +884,7 @@ using layout_slot = std::optional<merge_layout>;
 #endif
 
 static gpu_ingestible::preparation_source make_source(
-  std::vector<std::shared_ptr<append_split const>> splits,
+  std::vector<std::shared_ptr<append_split const>> const& splits,
   scan_contract_id contract,
   uint64_t generation,
   group_limits limits,
@@ -1014,7 +1014,8 @@ static gpu_ingestible::preparation_source make_source(
   gpu_ingestible::preparation_source source;
   source.bind_wakeup = std::move(bind_wakeup);
   source.coalescer   = make_append_coalescer(target);
-  source.try_claim   = [splits = std::move(splits),
+  // Copy aliases only after resident admission. Never retain a borrowed input.
+  source.try_claim = [splits = splits,
                       contract,
                       generation,
                       base_limits = limits,
@@ -1218,7 +1219,7 @@ static gpu_ingestible::preparation_source make_source(
 }
 
 gpu_ingestible::preparation_source make_append_source(
-  std::vector<std::shared_ptr<append_split const>> splits,
+  std::vector<std::shared_ptr<append_split const>> const& splits,
   scan_contract_id contract,
   uint64_t generation,
   group_limits limits,
@@ -1228,7 +1229,7 @@ gpu_ingestible::preparation_source make_append_source(
   keyed_read keyed,
   group_hooks hooks)
 {
-  return make_source(std::move(splits),
+  return make_source(splits,
                      contract,
                      generation,
                      limits,
@@ -1241,7 +1242,7 @@ gpu_ingestible::preparation_source make_append_source(
 }
 
 gpu_ingestible::preparation_source make_packed_append_source(
-  std::vector<std::shared_ptr<append_split const>> splits,
+  std::vector<std::shared_ptr<append_split const>> const& splits,
   scan_contract_id contract,
   uint64_t generation,
   group_limits limits,
@@ -1252,7 +1253,7 @@ gpu_ingestible::preparation_source make_packed_append_source(
   keyed_read keyed,
   std::shared_ptr<read_layout const> layout)
 {
-  return make_source(std::move(splits),
+  return make_source(splits,
                      contract,
                      generation,
                      limits,

@@ -55,7 +55,7 @@ struct keyed_read {
 // authorized splits. Bind the query budget wakeup to this coordinator. The
 // caller must retain both the plan and budget claim in each returned lease.
 gpu_ingestible::preparation_source make_append_source(
-  std::vector<std::shared_ptr<append_split const>> splits,
+  std::vector<std::shared_ptr<append_split const>> const& splits,
   scan_contract_id contract,
   uint64_t generation,
   group_limits limits,
