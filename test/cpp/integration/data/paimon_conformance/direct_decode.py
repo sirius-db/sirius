@@ -77,6 +77,7 @@ def check_scan(
     inventory = [
         (str(table / "bucket-0" / name), rows) for name, rows in FILES[:snapshot]
     ]
+    require(type(device) is int and 0 <= device < 2**64, "invalid GPU device")
     handles = number(bind, "handle_share") if descriptor else 0
     origins = {}
     explicit = None
@@ -270,6 +271,7 @@ def check_execution(
 
 
 def check_complete(end, pid, query, execution, sql, count, batches):
+    require(type(execution) is int and 0 < execution < 2**64, "invalid execution ID")
     check(
         end,
         event="complete",

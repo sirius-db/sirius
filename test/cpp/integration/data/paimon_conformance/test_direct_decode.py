@@ -500,6 +500,26 @@ class DecodeTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 check_run(corrupted, sdk, receipts, root, 1)
 
+    def test_matching_but_overflowing_gpu_identity(self):
+        root = Path("/warehouse")
+        for device, execution in ((2**64, 2), (0, 2**64)):
+
+            def corrupt(events):
+                for event in events:
+                    if event["event"] == "decode":
+                        event["device"] = device
+                events[-1]["execution_id"] = execution
+
+            trace, sdk, receipts = fixture(root, 1, mutate=corrupt)
+            receipts["gpu"] = receipts["gpu"].replace(
+                "gpu_device=0 execution_id=2",
+                f"gpu_device={device} execution_id={execution}",
+            )
+            with self.subTest(device=device, execution=execution), self.assertRaises(
+                ValueError
+            ):
+                check_run(trace, sdk, receipts, root, 1)
+
     def test_conflicting_route_receipts(self):
         root = Path("/warehouse")
         trace, _, receipts = fixture(root, 1, mutate=descriptor_events)
