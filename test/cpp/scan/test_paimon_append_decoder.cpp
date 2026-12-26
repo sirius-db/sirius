@@ -482,8 +482,9 @@ TEST_CASE("Paimon uring checks projected chunk bounds even when it drops prefetc
   REQUIRE(proof);
   auto meta = std::make_shared<cudf::io::parquet::FileMetaData>(*proof->file_metadata());
   REQUIRE(meta->row_groups.size() >= 2);
-  auto& first = meta->row_groups.front().columns.at(2).meta_data;
-  auto& last  = meta->row_groups.back().columns.at(2).meta_data;
+  auto const footer = bytes - 8 - static_cast<int64_t>(proof->footer_byte_len());
+  auto& first       = meta->row_groups.front().columns.at(2).meta_data;
+  auto& last        = meta->row_groups.back().columns.at(2).meta_data;
   REQUIRE(last.path_in_schema.at(0) == "v");
   auto publish = [&] {
     publish_chunk_metadata(*source, *proof, meta);
@@ -518,8 +519,8 @@ TEST_CASE("Paimon uring checks projected chunk bounds even when it drops prefetc
   }
   SECTION("dictionary starts the range and unused columns are not charged")
   {
-    last.data_page_offset                                                 = bytes - 1;
-    last.dictionary_page_offset                                           = bytes - 16;
+    last.data_page_offset                                                 = footer - 1;
+    last.dictionary_page_offset                                           = footer - 16;
     last.total_compressed_size                                            = 16;
     meta->row_groups.back().columns.at(1).meta_data.total_compressed_size = bytes;
     publish();
@@ -562,7 +563,7 @@ TEST_CASE("Paimon uring checks projected chunk bounds even when it drops prefetc
   {
     first.dictionary_page_offset = last.dictionary_page_offset = 0;
     first.data_page_offset = last.data_page_offset = 4;
-    first.total_compressed_size = last.total_compressed_size = bytes / 2 + 1;
+    first.total_compressed_size = last.total_compressed_size = (footer - 4) / 2 + 1;
     publish();
     REQUIRE_THROWS_WITH(f.open(0, ctx), "Paimon byte range outside file");
   }

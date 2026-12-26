@@ -491,8 +491,12 @@ std::unique_ptr<prepared_group> prepare_reserved(group_owner owner,
     bool direct        = uring && CUDF_VERSION_EQ(26, 12, 0) &&
                   options.is_enabled_case_sensitive_names() &&
                   leaves.size() == src.metadata->schema.size() - 1;
-    int64_t remaining = f.file_size;
-    int64_t offset    = 0;
+    // Projected chunks must fit between the leading PAR1 and the verified footer.
+    constexpr int64_t data_begin = 4;
+    auto const data_end          = f.file_size - 8 - static_cast<int64_t>(extent);
+    auto const payload_bytes     = data_end - data_begin;
+    int64_t remaining            = payload_bytes;
+    int64_t offset               = 0;
     if (std::cmp_greater(src.metadata->row_groups.size(), f.row_count))
       throw std::runtime_error("Invalid Paimon row group count");
     auto const selected =
@@ -536,7 +540,8 @@ std::unique_ptr<prepared_group> prepare_reserved(group_owner owner,
                                  ? std::min(col.data_page_offset, col.dictionary_page_offset)
                                  : col.data_page_offset;
             auto const size  = col.total_compressed_size;
-            direct = start >= 4 && size > 0 && size <= remaining && start <= f.file_size - size;
+            direct =
+              start >= data_begin && size > 0 && size <= remaining && start <= data_end - size;
             if (direct) remaining -= size;
           }
           if (col.total_uncompressed_size <= 0)
@@ -569,7 +574,7 @@ std::unique_ptr<prepared_group> prepare_reserved(group_owner owner,
       break;
     }
     domain->files.push_back({f.path, offset});
-    if (names.empty() || (direct && remaining < f.file_size)) {
+    if (names.empty() || (direct && remaining < payload_bytes)) {
       hints.push_back({src.datasource, {}});
       continue;
     }
@@ -578,10 +583,10 @@ std::unique_ptr<prepared_group> prepare_reserved(group_owner owner,
     bool const pruned = src.row_group_indices.size() != src.metadata->row_groups.size();
     auto ranges   = pruned ? column_chunk_ranges(*src.metadata, options, all_groups(*src.metadata))
                            : column_chunk_ranges(*src.metadata, options, src.row_group_indices);
-    uint64_t left = f.file_size;
+    uint64_t left = payload_bytes;
     for (auto const& range : ranges) {
-      if (range.offset() > uint64_t(f.file_size) ||
-          range.size() > uint64_t(f.file_size) - range.offset() || range.size() > left)
+      if (range.offset() < data_begin || range.offset() > uint64_t(data_end) ||
+          range.size() > uint64_t(data_end) - range.offset() || range.size() > left)
         throw std::runtime_error("Paimon byte range outside file");
       left -= range.size();
     }
