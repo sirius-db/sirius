@@ -505,7 +505,16 @@ TEST_CASE("Paimon DV pruning fits both mask allocations before scheduled decode"
   std::vector<int64_t> deleted{0, 600, 1100};
   std::vector<int> selected{0, 2, 4};
   size_t logical = 2062, aligned = 2304;
-  bool restore = true;
+  bool restore       = true;
+  bool omit_decision = false;
+  SECTION("all groups pruned still require a DV decision and pass GPU split validation")
+  {
+    threshold = -1;
+    selected.clear();
+    logical = aligned = 0;
+    restore           = false;
+    omit_decision     = GENERATE(false, true);
+  }
   SECTION("logical bytes exceed the original 2048") {}
   SECTION("logical bytes fit but separately rounded allocations do not")
   {
@@ -564,6 +573,7 @@ TEST_CASE("Paimon DV pruning fits both mask allocations before scheduled decode"
   keyed.read = [&](prepared_group const& g, sm::preparation_stop_token) {
     ++reads;
     REQUIRE(g.sources.front().row_group_indices == selected);
+    if (omit_decision) return std::vector<file_deletions>{};
     std::vector<uint8_t> bits(grant.bitmap_bytes);
     for (auto i : deleted)
       bits.at(i / 8) |= 1u << (i % 8);
@@ -588,11 +598,28 @@ TEST_CASE("Paimon DV pruning fits both mask allocations before scheduled decode"
     hooks,
     keyed,
     layout);
+  if (omit_decision) {
+    REQUIRE_THROWS_WITH(std::get<sm::preparation_job>(source.try_claim()).run({}),
+                        "Missing Paimon DV decision");
+    REQUIRE(reads == 1);
+    return;
+  }
   auto prepared = std::get<sm::preparation_job>(source.try_claim()).run({});
   REQUIRE(reads == 1);
   size_t cursor = 0;
   auto step     = source.coalescer->advance(*prepared, cursor, 1);
   REQUIRE(step.batch);
+
+  auto const validator = append_split_validator();
+  if (selected.empty()) {
+    auto identity = append_identity(*step.batch);
+    REQUIRE(identity);
+    REQUIRE(identity->raw_dv);
+    REQUIRE(identity->files == 1);
+    REQUIRE(identity->rows == 0);
+    REQUIRE_THROWS_AS(validator->inspect({43, {}, {}}, *step.batch), std::invalid_argument);
+  }
+  sirius::op::scan::validate_split_for_gpu(42, {}, std::nullopt, *step.batch, *validator, 17, {});
 
   rmm::cuda_stream stream;
   auto mr = cudf::get_current_device_resource_ref();
@@ -616,7 +643,13 @@ TEST_CASE("Paimon DV pruning fits both mask allocations before scheduled decode"
                            stream,
                            ::cuda::mr::device_resource_ref{cap});
   stream.synchronize();
-  auto view   = visible.view();
+  auto view = visible.view();
+  if (selected.empty()) {
+    REQUIRE(view.num_rows() == 0);
+    REQUIRE(view.num_columns() == 2);
+    REQUIRE(positions.domain()->files.at(0).identity == path.string());
+    return;
+  }
   auto ids    = download<int64_t>(view.column(0).head(), view.num_rows());
   auto values = download<int64_t>(view.column(1).head(), view.num_rows());
   std::vector<int64_t> expected, residual, actual;

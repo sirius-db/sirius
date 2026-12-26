@@ -22,10 +22,13 @@
 #include <utils/local_ioctx.hpp>
 #include <utils/tracking_local_ioctx.hpp>
 
+#include <atomic>
 #include <chrono>
 #include <filesystem>
 #include <functional>
 #include <iostream>
+#include <memory>
+#include <span>
 #include <sstream>
 #include <stop_token>
 #include <system_error>
@@ -1035,5 +1038,93 @@ TEST_CASE("Paimon append verifies every unnumbered column before decoding a proj
     REQUIRE(cents[0] == 1000);
     REQUIRE(cents[1] == 1000);
   }
+}
+
+TEST_CASE("Paimon append stops bulk submissions and drains issued reads on cancellation",
+          "[scan][paimon_append]")
+{
+  struct stopping_io final : sirius::test::tracking_local_ioctx {
+    explicit stopping_io(size_t n) : tracking_local_ioctx(true), stop_at(n) {}
+    size_t const stop_at;
+    size_t submitted{};
+    std::atomic<size_t> completed_with_lease{};
+    std::weak_ptr<void const> lease;
+    std::stop_source stop;
+    bool fail_last{};
+
+    cucascade::exec::semi_future<size_t> device_readv_async_io(
+      cucascade::io::io_object const& obj,
+      std::span<cucascade::io::slice const> slices,
+      ::cuda::stream_ref stream,
+      cucascade::io::io_priority priority) noexcept override
+    {
+      auto const ordinal = ++submitted;
+      auto read = tracking_local_ioctx::device_readv_async_io(obj, slices, stream, priority);
+      // The actual read has been issued, but its result cannot reach the caller until
+      // the datasource installs the completion callback after this method returns.
+      if (ordinal == stop_at) stop.request_stop();
+      return std::move(read).defer_value([this, ordinal](size_t bytes) {
+        if (!lease.expired()) ++completed_with_lease;
+        if (fail_last && ordinal == stop_at)
+          throw std::system_error(std::make_error_code(std::errc::io_error));
+        return bytes;
+      });
+    }
+  };
+
+  // Exercise the single-file reader, the initial issue loop, and the first refill
+  // after a full window (max_pending_fetches in parquet_materialize.cpp).
+  auto const files   = GENERATE(1u, 2u, 32u + 1);
+  auto const stop_at = files == 1 ? 1 : files - 1;
+  CAPTURE(files, stop_at);
+  fixture f;
+  // One null and one distinct value per file.
+  for (size_t i = 0; i < files; ++i)
+    f.write(2);
+  f.limits.handle_share = 2 * files;  // Buffered and direct descriptors.
+  auto ctx              = std::make_shared<stopping_io>(stop_at);
+  auto group            = f.open(0, ctx);
+  REQUIRE(group->charge.files == files);
+  REQUIRE(prefers_bulk_materialize(group->sources, group->options));
+  ctx->lease = f.lease;
+  rmm::cuda_stream stream;
+  auto mr   = cudf::get_current_device_resource_ref();
+  auto read = [&] {
+    return decode(std::move(group), stream, mr, sm::preparation_stop_token{ctx->stop.get_token()});
+  };
+  SECTION("an error from the last issued read takes precedence over cancellation")
+  {
+    ctx->fail_last = GENERATE(false, true);
+    CAPTURE(ctx->fail_last);
+    try {
+      read();
+      FAIL("Cancelled bulk read reached the consumer");
+    } catch (std::system_error const& e) {
+      CHECK(e.code() == (ctx->fail_last ? std::errc::io_error : std::errc::operation_canceled));
+    }
+  }
+  SECTION("a failed stream join retains the grant without starting decode")
+  {
+    namespace detail = sirius::op::scan::detail;
+    sirius::util::env_guard trace{"SIRIUS_PAIMON_TRACE", "/dev/null"};
+    detail::read_retirement_test_hooks hooks(std::nullopt, true);
+    REQUIRE_THROWS_AS(read(), sirius::unjoined_gpu_work);
+    auto retained = hooks.retained.get<decoded_group>();
+    REQUIRE(retained != nullptr);
+    CHECK(retained->source().metrics.device_read_bytes > 0);
+    CHECK(retained->source().metrics.decode_begin.time_since_epoch().count() == 0);
+    CHECK_FALSE(f.lease.expired());
+  }
+  CHECK(ctx->stop.stop_requested());
+  CHECK(ctx->submitted == stop_at);
+  CHECK(ctx->completed_with_lease.load() == stop_at);
+  REQUIRE(f.lease.expired());
+  group         = f.open(0, ctx);
+  ctx->lease    = f.lease;
+  auto reopened = decode(std::move(group), stream, mr, {});
+  REQUIRE(reopened->source().charge.files == files);
+  CHECK(ctx->submitted == stop_at + files);
+  CHECK(ctx->completed_with_lease.load() == ctx->submitted);
+  check_output(*reopened, *f.split, 0);
 }
 }  // namespace
