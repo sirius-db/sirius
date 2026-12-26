@@ -14,6 +14,7 @@
 
 #include <paimon/api.h>
 #include <paimon/catalog/catalog.h>
+#include <paimon/predicate/predicate_builder.h>
 #include <paimon/table/source/data_split.h>
 #endif
 
@@ -651,6 +652,148 @@ TEST_CASE("Paimon preserves corrupt input failures through later refusals and re
 }
 
 #if defined(SIRIUS_PAIMON_SPLIT_DESCRIPTOR)
+TEST_CASE("Paimon charges retained file predicates to disjoint statement pool grants",
+          "[paimon_append_plan][paimon_descriptor]")
+{
+  namespace sm = sirius::scan_manager;
+  using namespace paimon_parquet;
+  bool const multi_scan = GENERATE(false, true);
+  bool const packed     = GENERATE(false, true);
+  bool const short_host = GENERATE(false, true);
+  CAPTURE(multi_scan, packed, short_host);
+  planner p;
+  if (packed)
+    p.metadata.options = {{"source.split.target-size", "1"}, {"source.split.open-file-cost", "1"}};
+  p.metadata.filter =
+    filter_node{filter_node::op::greater_or_equal, 0, {{filter_literal::kind::bigint, 1}}, {}};
+  auto const scans = multi_scan ? 2u : 1u;
+  auto const pool  = p.env.limits.max_pool_bytes;
+  auto const host  = pool * scans;
+  sm::test::test_reservation_provider provider;
+  provider.grant_bytes = host;
+  std::shared_ptr<append_split const> delayed;
+  {
+    sm::preparation_ledger ledger(provider);
+    std::array envelope{sm::scan_envelope{{}, {host}, true}};
+    REQUIRE(ledger.admit(envelope, sm::memory_space_id(cucascade::memory::Tier::HOST, 0)).deferred);
+    paimon_query_budget query(host,
+                              {8, 8, 8, UINT64_MAX, 8},
+                              std::vector<paimon_query_budget::scan_limit>(scans, {pool, host, 1}));
+    query.prepare(ledger);
+    std::vector<std::shared_ptr<paimon_append_plan const>> plans;
+    auto remaining = host;
+    for (size_t i = 0; i < scans; ++i) {
+      uint64_t charge    = 0;
+      p.env.reserve_pool = [&](uint64_t bytes) { return query.reserve_pool(i, bytes); };
+      p.env.shrink_pool  = [&](uint64_t bytes) {
+        charge = bytes;
+        query.shrink_pool(i, bytes);
+      };
+      auto plan = p.run({1, 0});
+      REQUIRE(plan->raw_splits.size() == (packed ? 2 : 1));
+      uint64_t expected = plan->pool_usage().current_bytes;
+      size_t files      = 0;
+      for (auto const& split : plan->raw_splits) {
+        for (auto const& file : split->files) {
+          ++files;
+          REQUIRE(file.pushdown_filter == p.metadata.filter);
+          auto bytes = sizeof(file.pushdown_filter) +
+                       file.pushdown_filter->literals.capacity() * sizeof(filter_literal);
+          expected += packed ? 2 * bytes : bytes;
+        }
+      }
+      REQUIRE(files == 2);
+      REQUIRE(charge == expected);
+      REQUIRE(charge <= pool);
+      remaining -= charge;
+      plans.push_back(std::move(plan));
+    }
+    // Consume every byte except the retained plan charges. One extra byte cannot fit.
+    REQUIRE(remaining >= scans);
+    auto settle = [&] {
+      for (size_t i = 0; i < scans; ++i) {
+        auto const floor = i == 0 ? remaining - (scans - 1) + short_host : uint64_t{1};
+        query.register_plan(i, {floor, 1, floor, 1});
+      }
+    };
+    if (short_host) {
+      REQUIRE_THROWS_AS(settle(), paimon_query_floor_error);
+    } else {
+      settle();
+      query.require_ready();
+      CHECK(query.available(0).host_bytes == remaining - (scans - 1));
+    }
+    delayed = plans.front()->raw_splits.front();
+  }
+  REQUIRE(provider.outstanding() == 1);
+  CHECK(delayed->files.front().pushdown_filter == p.metadata.filter);
+  delayed.reset();
+  CHECK(provider.outstanding() == 0);
+}
+
+TEST_CASE("Paimon discards over-budget file predicates atomically and checks cancellation",
+          "[paimon_append_plan][paimon_descriptor]")
+{
+  using namespace paimon_parquet;
+  using namespace physical_read;
+  using builder = paimon::PredicateBuilder;
+  auto leaf     = builder::Equal(0, "id", paimon::FieldType::BIGINT, paimon::Literal(int64_t{1}));
+  auto tree     = leaf;
+  // Alternate operators so a flattened AND cannot stand in for a deep tree.
+  for (int depth = 0; depth < 8; ++depth) {
+    auto next = depth % 2 ? builder::Or({tree, leaf}) : builder::And({tree, leaf});
+    REQUIRE(next.ok());
+    tree = std::move(next).value();
+  }
+  auto wide = builder::Or(std::vector<std::shared_ptr<paimon::Predicate>>(64, tree));
+  REQUIRE(wide.ok());
+  field const id{7, "id", 0, 0, false};
+  auto resolve   = [&](int32_t index) { return index == 0 ? &id : nullptr; };
+  auto const one = sizeof(std::optional<filter_node>) + sizeof(filter_literal);
+  uint64_t room  = 2 * one;
+  auto first     = retain_file_filter(leaf.get(), resolve, room, false, [] {});
+  REQUIRE(first);
+  CHECK(first->field_id == id.id);
+  CHECK(room == one);
+  CHECK_FALSE(retain_file_filter(wide.value().get(), resolve, room, false, [] {}));
+  CHECK(room == one);
+  CHECK(retain_file_filter(leaf.get(), resolve, room, false, [] {}));
+  CHECK(room == 0);
+  CHECK_FALSE(retain_file_filter(leaf.get(), resolve, room, false, [] {}));
+  // Indexed plans must keep their entire SDK allowance. An inline null
+  // check needs no heap storage, even when the split is copied.
+  auto null_check = builder::IsNull(0, "id", paimon::FieldType::BIGINT);
+  auto hint       = retain_file_filter(null_check.get(), resolve, room, true, [] {});
+  REQUIRE(hint);
+  CHECK(hint->operation == filter_node::op::is_null);
+  CHECK(room == 0);
+  room = 2 * one - 1;
+  CHECK_FALSE(retain_file_filter(leaf.get(), resolve, room, true, [] {}));
+  CHECK(room == 2 * one - 1);
+  room = UINT64_MAX;
+  REQUIRE(retain_file_filter(wide.value().get(), resolve, room, false, [] {}));
+  auto const total = UINT64_MAX - room;
+  REQUIRE(total > 64 * one);
+  room = total - 1;
+  CHECK_FALSE(retain_file_filter(wide.value().get(), resolve, room, false, [] {}));
+  CHECK(room == total - 1);
+  room       = total;
+  int visits = 0;
+  auto stop  = [&] {
+    if (++visits == 4) throw std::system_error(std::make_error_code(std::errc::operation_canceled));
+  };
+  REQUIRE_THROWS_AS(retain_file_filter(wide.value().get(), resolve, room, false, stop),
+                    std::system_error);
+  CHECK(room == total);
+  REQUIRE(retain_file_filter(wide.value().get(), resolve, room, false, [] {}));
+  CHECK(room == 0);
+  std::vector<filter_node> nodes;
+  room = UINT64_MAX;
+  CHECK_FALSE(reserve_filter_storage(nodes, SIZE_MAX, room));
+  CHECK(nodes.capacity() == 0);
+  CHECK(room == UINT64_MAX);
+}
+
 TEST_CASE("Paimon SDK predicate pushdown validates filters and binds per-file descriptors",
           "[paimon_append_plan][paimon_descriptor]")
 {

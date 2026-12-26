@@ -2,7 +2,7 @@
 #include "op/scan/paimon/paimon_append_plan.hpp"
 
 #include "op/scan/paimon/paimon_manifest_admission.hpp"
-#include "sirius/exception.hpp"
+#include "sirius/message_exception.hpp"
 #include "yyjson.hpp"
 
 #include <paimon/catalog/identifier.h>
@@ -951,7 +951,7 @@ void bind_raw(paimon_append_plan& out,
               std::shared_ptr<paimon_plan_owner> const& owner,
               table_profile const& profile,
               paimon_parquet::plan_mappings layouts,
-              physical_read::plan_file_filters file_filters,
+              uint64_t* filter_room,
               token stop)
 {
   namespace pq       = paimon_parquet;
@@ -1011,13 +1011,26 @@ void bind_raw(paimon_append_plan& out,
     auto& mappings = layouts.at(s.split_index);
     if (mappings.size() != s.files.size())
       throw std::runtime_error("Incomplete Paimon file layouts");
-    auto* filters = s.split_index < file_filters.size() ? &file_filters[s.split_index] : nullptr;
-    if (filters && filters->size() != s.files.size())
-      throw std::runtime_error("Incomplete Paimon file filters");
     for (size_t i = 0; i < s.files.size(); ++i) {
+      if (filter_room) {
+        auto const& file = out.descriptor(s.split_index)->Files().at(i);
+        // FieldIndex is a file ordinal. Resolve it through the validated
+        // mapping before keyed_projection removes partition constants.
+        auto resolve = [&](int32_t ordinal) -> pq::field const* {
+          auto const& fields = file.FieldMapping();
+          for (size_t j = 0; j < fields.size(); ++j)
+            if (fields[j].source == physical_read::source::FILE &&
+                fields[j].source_index == ordinal)
+              return std::get_if<pq::field>(&mappings[i].at(j).from);
+          return nullptr;
+        };
+        s.files[i].pushdown_filter = physical_read::retain_file_filter(
+          file.GetPushDownPredicate(), resolve, *filter_room, out.splits.size() > 1, [&] {
+            check_paimon_stop(stop);
+          });
+      }
       if (profile.keyed()) physical_read::keyed_projection(mappings[i], mor);
       s.files[i].mapping = std::move(mappings[i]);
-      if (filters && !mor) s.files[i].pushdown_filter = std::move((*filters)[i]);
     }
     owner->raw.push_back(std::move(s));
   }
@@ -1045,7 +1058,6 @@ std::shared_ptr<paimon_append_plan const> plan_paimon_append(paimon_read_metadat
   auto out = std::make_shared<paimon_append_plan>();
 #if defined(SIRIUS_PAIMON_SPLIT_DESCRIPTOR)
   paimon_parquet::plan_mappings layouts;
-  physical_read::plan_file_filters file_filters;
   std::shared_ptr<paimon::Predicate> sdk_predicate;
 #endif
   table_profile profile;
@@ -1179,7 +1191,7 @@ std::shared_ptr<paimon_append_plan const> plan_paimon_append(paimon_read_metadat
       mor,
       profile.dv && owner->has_index,
       [&] { check_paimon_stop(stop); },
-      sdk_predicate ? &file_filters : nullptr);
+      bool(sdk_predicate));
     if (!admitted) {
       out->admission = paimon_split_decision::missing_split_eligibility;
       return out;
@@ -1289,10 +1301,24 @@ std::shared_ptr<paimon_append_plan const> plan_paimon_append(paimon_read_metadat
     out->admission = paimon_split_decision::missing_split_eligibility;
     return out;
   }
+  // Settle mandatory SDK work first. Each scan already owns a disjoint
+  // portion of the statement HOST grant. Optional filters may use only
+  // unused bytes of that portion, never another scan's execution floor.
+  owner->storage = env.filesystem;
+  scan.reset();
+  check_paimon_stop(stop);
+  auto const limit = env.limits.max_pool_bytes;
+  // The SDK hides the size of deferred deletion vectors. Leave all indexed
+  // pool headroom for visibility, retaining SDK scan and read predicates.
+  bool const hints  = m.filter && !mor;
+  auto const used   = !owner->has_index && (env.shrink_pool || hints) ? pool->shrink_to_current()
+                                                                      : pool->CurrentUsage();
+  auto const unused = limit - std::min(used, limit);
+  auto filter_room  = owner->has_index ? uint64_t{0} : unused;
   if (!out->splits.empty()) {
 #if defined(SIRIUS_PAIMON_SPLIT_DESCRIPTOR)
     if (out->descriptor(0)) {
-      bind_raw(*out, owner, profile, std::move(layouts), std::move(file_filters), stop);
+      bind_raw(*out, owner, profile, std::move(layouts), hints ? &filter_room : nullptr, stop);
       for (auto& split : out->splits)
         split.admission = out->admission;
     }
@@ -1302,18 +1328,11 @@ std::shared_ptr<paimon_append_plan const> plan_paimon_append(paimon_read_metadat
   }
   out->partition_pruned_empty =
     (!m.partition_equals.empty() || m.filter.has_value()) && out->splits.empty();
-  // Retire TableScan scratch before publishing the remaining DV capacity.
-  owner->storage = env.filesystem;
-  scan.reset();
   check_paimon_stop(stop);
   if (!owner->has_index && env.shrink_pool) {
-    auto const retained = pool->shrink_to_current();
-    owner->dv_capacity  = 0;
-    env.shrink_pool(retained);
+    env.shrink_pool(limit - filter_room);
   } else {
-    auto const pool_used = pool->CurrentUsage();
-    owner->dv_capacity =
-      pool_used >= env.limits.max_pool_bytes ? 0 : env.limits.max_pool_bytes - pool_used;
+    owner->dv_capacity = owner->has_index ? unused : filter_room;
   }
   return out;
 }
