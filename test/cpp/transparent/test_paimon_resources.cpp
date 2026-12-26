@@ -124,6 +124,19 @@ TEST_CASE("Paimon dynamic HOST share credits existing spill headroom before divi
   CHECK(resolve(3, 3) == 192);
   CHECK_THROWS_AS(resolve(8, 1), std::invalid_argument);
   CHECK_THROWS_AS(resolve(SIZE_MAX, 1), std::invalid_argument);
+  // With many scans the SDK shares need more than one block. Check both
+  // sides of the retry threshold against the actual budget calculation.
+  auto at = [&](uint64_t available) {
+    std::vector<memory_space_config> spaces{gpu, gpu, host};
+    return sirius::planner::resolve_paimon_resources(
+      spaces, 2, 4, 2, {}, 64, 1, block_for_node, {host.numa_id, available});
+  };
+  for (size_t scans : {1, 32}) {
+    auto const minimum = at(host.memory_capacity).minimum_host_available(scans);
+    CHECK_THROWS_AS(at(minimum - 1).sdk_pool(scans), std::invalid_argument);
+    auto const ready = at(minimum);
+    CHECK(ready.host_request(scans, 0, 1, ready.sdk_pool(scans), 0) > 0);
+  }
   constexpr uint64_t mib          = 1ULL << 20;
   host.block_size                 = mib - 1;
   host.memory_capacity            = 401 * mib - 1;

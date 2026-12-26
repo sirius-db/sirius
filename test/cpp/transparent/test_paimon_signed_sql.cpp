@@ -648,11 +648,13 @@ TEST_CASE("Paimon HOST admission waits outside the execution slot", "[.][paimon_
           CHECK(host.get_available_memory() == block);
           CHECK(pending.wait_for(budget / 4) == std::future_status::timeout);
           CHECK(ctx->admission_counts().completed_queries == slots + 1);
+          CHECK(ctx->admission_counts().active_queries == 0);
           partial = provider.request(host.get_id(), block);
           CHECK(partial);
           CHECK(host.get_available_memory() == 0);
           CHECK(pending.wait_for(budget / 4) == std::future_status::timeout);
           CHECK(ctx->admission_counts().completed_queries == slots + 1);
+          CHECK(ctx->admission_counts().active_queries == 0);
           if (partial) provider.release(std::move(*partial));
         } else if (delayed) {
           CHECK(pending.wait_for(budget / 2) == std::future_status::timeout);

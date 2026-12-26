@@ -22,13 +22,12 @@ namespace sirius::planner {
 inline constexpr auto paimon_interrupt_poll = std::chrono::milliseconds{10};
 
 // Only a live shortfall which would fit at full capacity is eligible for a retry.
-// Keep the failed sample: a release before the caller starts waiting must count.
 struct paimon_host_contention final : scan_manager::preparation_resource_error {
-  paimon_host_contention(char const* message, uint64_t available)
-    : preparation_resource_error(message, false), observed_available(available)
+  paimon_host_contention(char const* message, uint64_t minimum)
+    : preparation_resource_error(message, false), minimum_available(minimum)
   {
   }
-  uint64_t const observed_available;
+  uint64_t const minimum_available;
 };
 
 struct paimon_host_guard {
@@ -93,15 +92,27 @@ struct paimon_resources {
     return std::max<size_t>(1, std::min(window, workers / scans));
   }
 
+  uint64_t sdk_pool_divisor(size_t scans) const
+  {
+    auto inputs = memory::saturating_add(scans, memory::saturating_add(execution_slots, window));
+    auto downstream = memory::saturating_add(execution_slots, downgrade_workers);
+    return memory::saturating_add(scans, memory::saturating_add(inputs, downstream));
+  }
+
+  // After full-capacity admission succeeds, the spill block and at least
+  // one byte per share must fit in whole blocks outside protected headroom.
+  uint64_t minimum_host_available(size_t scans) const
+  {
+    auto const blocks = 1 + (sdk_pool_divisor(scans) - 1) / block;
+    return protected_host + block + blocks * block;
+  }
+
   // A plan and its DV jobs share one pool. More preparation workers must
   // not multiply the upfront reservation before we know the file count.
   uint64_t sdk_pool(size_t scans) const
   {
     if (!scans || host <= block) throw std::invalid_argument("Invalid Paimon SDK budget");
-    auto inputs = memory::saturating_add(scans, memory::saturating_add(execution_slots, window));
-    auto downstream = memory::saturating_add(execution_slots, downgrade_workers);
-    auto share =
-      (host - block) / memory::saturating_add(scans, memory::saturating_add(inputs, downstream));
+    auto share = (host - block) / sdk_pool_divisor(scans);
     if (!share) throw std::invalid_argument("Insufficient Paimon SDK share");
     return share;
   }

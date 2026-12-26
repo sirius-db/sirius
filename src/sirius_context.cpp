@@ -2624,8 +2624,8 @@ std::optional<SiriusContext::AdmittedQuery> SiriusContext::prepare_paimon(
   try {
     using clock = std::chrono::steady_clock;
     std::optional<clock::time_point> host_deadline;
+    execution_slot = admission_.acquire(admission::access::query, check_wait);
     for (;;) {
-      execution_slot   = admission_.acquire(admission::access::query, check_wait);
       auto grant_owner = std::make_shared<admission::permit>(
         paimon_grant_->acquire(admission::access::query, check_wait));
       check_cancel();
@@ -2653,21 +2653,26 @@ std::optional<SiriusContext::AdmittedQuery> SiriusContext::prepare_paimon(
             (context.base_context && context.base_context->query_deadline.IsValid());
           host_deadline =
             timed ? clock::time_point::max() : clock::now() + std::chrono::milliseconds{205};
-        } else if (clock::now() >= *host_deadline) {
-          throw;
         }
 
         // cuCascade's blocking reservation cannot be interrupted and would
         // reserve twice. Sample the same block pool without taking a slot.
         auto hosts = get_memory_manager().get_memory_spaces_for_tier(cucascade::memory::Tier::HOST);
         if (hosts.empty()) throw;
-        while (hosts.front()->get_available_memory() <= pressure.observed_available) {
-          auto const now = clock::now();
-          if (now >= *host_deadline) throw;
-          std::this_thread::sleep_until(
-            std::min(*host_deadline, now + sirius::planner::paimon_interrupt_poll));
+        auto check_retry = [&] {
           check_wait();
+          if (clock::now() >= *host_deadline) throw;
+        };
+        // Start at the old cancellation cadence for short holds, then back
+        // off to the SDK wait cadence without re-entering execution admission.
+        auto poll = std::chrono::milliseconds{1};
+        while (hosts.front()->get_available_memory() < pressure.minimum_available) {
+          std::this_thread::sleep_until(std::min(*host_deadline, clock::now() + poll));
+          check_retry();
+          poll = std::min(poll * 2, sirius::planner::paimon_interrupt_poll);
         }
+        // acquire checks synchronously on entry and again before granting.
+        execution_slot = admission_.acquire(admission::access::query, check_retry);
       }
     }
     permit_owner.reset();

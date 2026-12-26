@@ -983,13 +983,13 @@ void admit_paimon_query(duckdb::LogicalOperator& root,
     // Distinguish transient live HOST contention from an impossible static
     // configuration so prepare_paimon can drop its execution slot and retry
     // only when full configured capacity would admit this statement.
-    bool static_valid = false;
+    std::optional<uint64_t> minimum;
     try {
-      (void)compute_host_budget(std::numeric_limits<uint64_t>::max());
-      static_valid = true;
+      auto const full = compute_host_budget(std::numeric_limits<uint64_t>::max());
+      minimum         = full.resources.minimum_host_available(n);
     } catch (std::invalid_argument const&) {
     }
-    if (static_valid) throw paimon_host_contention(error.what(), available);
+    if (minimum) throw paimon_host_contention(error.what(), *minimum);
     throw;
   }
   auto const& resources = sized->resources;
