@@ -1136,6 +1136,7 @@ std::shared_ptr<paimon_append_plan const> plan_paimon_append(paimon_read_metadat
     out->admission = paimon_split_decision::missing_split_eligibility;
     return out;
   }
+  bool declined = false;
 #if defined(SIRIUS_PAIMON_SPLIT_DESCRIPTOR)
   if (fs->tracks_rows()) {
     out->admission = paimon_split_decision::missing_split_eligibility;
@@ -1192,11 +1193,10 @@ std::shared_ptr<paimon_append_plan const> plan_paimon_append(paimon_read_metadat
       profile.dv && owner->has_index,
       [&] { check_paimon_stop(stop); },
       bool(sdk_predicate));
-    if (!admitted) {
-      out->admission = paimon_split_decision::missing_split_eligibility;
-      return out;
-    }
-    layouts = std::move(*admitted);
+    // A capability decline (including a zero-row file) must not hide
+    // invalid file facts in this or another split.
+    declined = !admitted;
+    if (admitted) layouts = std::move(*admitted);
   } catch (paimon_pool_exhausted const&) {
     throw paimon_planning_error(paimon_refusal::limit, "Paimon max_pool_bytes exceeded");
   }
@@ -1226,12 +1226,18 @@ std::shared_ptr<paimon_append_plan const> plan_paimon_append(paimon_read_metadat
     }
   }
 #endif
-  out->owner    = owner;
-  bool declined = false;
+  out->owner = owner;
   std::set<path> mor_buckets;
   std::set<std::string> seen;
-  for (auto const& split : owner->plan->Splits()) {
+  auto const& splits = owner->plan->Splits();
+  for (size_t index = 0; index < splits.size(); ++index) {
     check_paimon_stop(stop);
+#if defined(SIRIUS_PAIMON_SPLIT_DESCRIPTOR)
+    auto const& descriptor = owner->descriptors.at(index);
+    // TABLE_READ declares no physical files. Continue checking its siblings.
+    if (declined && descriptor.GetReadType() == physical_read::reader::TABLE_READ) continue;
+#endif
+    auto const& split = splits[index];
     // Defend the bound profile even if a future SDK returns a different split shape.
     auto data = dynamic_cast<paimon::DataSplit const*>(split.get());
     require(data && data->Bucket() >= 0 && data->Bucket() < std::max(1, profile.buckets),
@@ -1239,7 +1245,7 @@ std::shared_ptr<paimon_append_plan const> plan_paimon_append(paimon_read_metadat
     auto dir = path(m.path);
 #if defined(SIRIUS_PAIMON_SPLIT_DESCRIPTOR)
     if (!profile.partitions.empty()) {
-      auto const& parts = out->descriptor(out->splits.size())->Partition();
+      auto const& parts = descriptor.Partition();
       for (size_t i = 0; i < parts.size(); ++i) {
         auto const& part  = parts[i];
         auto const& field = profile.fields[profile.partitions[i]];
@@ -1261,7 +1267,7 @@ std::shared_ptr<paimon_append_plan const> plan_paimon_append(paimon_read_metadat
     // together. Several splits for the same partition and bucket decline.
     if (mor && !mor_buckets.insert(dir).second) declined = true;
     paimon_plan_split group{
-      data->Bucket(), {}, paimon_split_decision::missing_split_eligibility, out->splits.size()};
+      data->Bucket(), {}, paimon_split_decision::missing_split_eligibility, index};
     auto append = [&](std::string const& name, int64_t size, int64_t rows, int64_t schema) {
       check_paimon_stop(stop);
       path file(name);
@@ -1279,7 +1285,7 @@ std::shared_ptr<paimon_append_plan const> plan_paimon_append(paimon_read_metadat
       group.files.push_back({name, size, rows, schema});
     };
 #ifdef SIRIUS_PAIMON_SPLIT_DESCRIPTOR
-    for (auto const& file : out->descriptor(out->splits.size())->Files()) {
+    for (auto const& file : descriptor.Files()) {
       auto const& f = file.FileMeta();
       append(f.file_path, f.file_size, f.row_count, f.schema_id);
     }
