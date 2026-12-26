@@ -45,6 +45,7 @@
 #include <chrono>
 #include <cstddef>
 #include <functional>
+#include <future>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -1976,8 +1977,11 @@ TEST_CASE("Paimon join admission distinguishes blocking build inputs from stream
     "aged Paimon handoff yields competing non-Paimon GPU_SCAN sources without blocking consumers "
     "and bounds reparks")
   {
-    bool const competing_scan = GENERATE(true, false);
-    CAPTURE(competing_scan);
+    enum class scenario { competing_scan, consumer, schedule_failure };
+    auto const mode =
+      GENERATE(scenario::competing_scan, scenario::consumer, scenario::schedule_failure);
+    CAPTURE(mode);
+    static constexpr auto step_timeout = 5s;
 
     op_t paimon_sink{type::PARTITION, duckdb::vector<sirius::logical_type>{}, 0};
     op_t other_scan_src{type::GPU_SCAN, duckdb::vector<sirius::logical_type>{}, 0};
@@ -2018,7 +2022,7 @@ TEST_CASE("Paimon join admission distinguishes blocking build inputs from stream
     consumer_state->set_completion_handler(f.completion);
 
     struct handoff_state {
-      std::atomic<bool> blocker_started{false}, blocker_release{false};
+      std::atomic<bool> blocker_running{false};
       std::atomic<bool> paimon_done{false}, fresh_done{false}, capped_done{false};
       std::atomic<bool> paimon_ran_before_fresh{false}, capped_ran_before_paimon{false};
       std::atomic<uint32_t> observed_reparks{0}, observed_fresh_yields{0},
@@ -2034,6 +2038,7 @@ TEST_CASE("Paimon join admission distinguishes blocking build inputs from stream
       enum class role { blocker, paimon, fresh_scan, capped_scan, consumer } kind{};
       size_t bytes{};
       std::shared_ptr<handoff_state> shared;
+      std::future<void> blocker_release;
       pl::reservation_size_info get_estimated_reservation_size_info(
         cucascade::memory::memory_space const*) const override
       {
@@ -2057,10 +2062,13 @@ TEST_CASE("Paimon join admission distinguishes blocking build inputs from stream
           throw std::logic_error("short reservation in handoff test");
         }
         if (kind == role::blocker) {
-          shared->blocker_started.store(true);
-          while (!shared->blocker_release.load()) {
-            std::this_thread::sleep_for(1ms);
+          shared->blocker_running.store(true);
+          // Allow the parent to observe startup and then wait for admission. An abandoned
+          // promise also wakes wait_for on stack unwinding, without rethrowing broken_promise.
+          if (blocker_release.wait_for(2 * step_timeout) != std::future_status::ready) {
+            throw std::runtime_error("Timed out waiting for handoff blocker release");
           }
+          shared->blocker_running.store(false);
           return;
         }
         if (kind == role::consumer) {
@@ -2090,7 +2098,7 @@ TEST_CASE("Paimon join admission distinguishes blocking build inputs from stream
     };
 
     auto until = [](auto condition) {
-      auto deadline = std::chrono::steady_clock::now() + 5s;
+      auto deadline = std::chrono::steady_clock::now() + step_timeout;
       while (!condition() && std::chrono::steady_clock::now() < deadline)
         std::this_thread::sleep_for(1ms);
       return condition();
@@ -2106,6 +2114,44 @@ TEST_CASE("Paimon join admission distinguishes blocking build inputs from stream
     shared->space         = f.mem_space;
     shared->preempt_bytes = limit - kReservationSize / 2;
 
+    // Only the parent owns the release promise, including during schedule(). It goes out
+    // of scope before the fixture joins the worker even if a submission or REQUIRE throws.
+    auto block_worker = [&](uint64_t task_id) {
+      std::promise<void> release;
+      auto b = std::make_unique<handoff_task>(
+        task_id, std::make_unique<pl::gpu_pipeline_task_local_state>(nullptr), consumer_state);
+      b->kind            = handoff_task::role::blocker;
+      b->bytes           = kReservationSize / 8;
+      b->shared          = shared;
+      b->blocker_release = release.get_future();
+      f.executor->schedule(std::move(b));
+      if (!until([&] { return shared->blocker_running.load(); })) {
+        throw std::runtime_error("Timed out starting handoff blocker");
+      }
+      return release;
+    };
+
+    if (mode == scenario::schedule_failure) {
+      auto done               = f.completion->get_awaitable();
+      auto fail_while_blocked = [&] {
+        auto release = block_worker(2);
+        auto local   = std::make_unique<pl::gpu_pipeline_task_local_state>(nullptr);
+        local->set_preferred_device_id(1);  // The fixture only configures device 0.
+        // This task tries to report success on destruction. The scheduling error must win.
+        f.executor->schedule(
+          std::make_unique<admission_test::scan>(3, std::move(local), consumer_state));
+      };
+      REQUIRE_THROWS_AS(fail_while_blocked(), sirius::transparent::classified_execution_error);
+      REQUIRE(until([&] { return !shared->blocker_running.load(); }));
+      REQUIRE(done.wait_for(0s) == std::future_status::ready);
+      REQUIRE_THROWS_WITH(done.get(), "GPU task requires a device without a configured executor");
+      hold.reset();
+      sirius::test::retire_scheduler_query(f.lifecycle, *f.executor, id);
+      f.executor->stop();
+      REQUIRE(f.mem_space->get_total_reserved_memory() == 0);
+      return;
+    }
+
     // 1. Park Paimon scan and age it past the 50 ms priority threshold.
     {
       auto p1 = std::make_unique<handoff_task>(
@@ -2119,21 +2165,13 @@ TEST_CASE("Paimon join admission distinguishes blocking build inputs from stream
     std::this_thread::sleep_for(65ms);
 
     // 2. Occupy the sole worker thread so admitted tasks queue at the handoff boundary.
-    {
-      auto b = std::make_unique<handoff_task>(
-        2, std::make_unique<pl::gpu_pipeline_task_local_state>(nullptr), consumer_state);
-      b->kind   = handoff_task::role::blocker;
-      b->bytes  = kReservationSize / 8;
-      b->shared = shared;
-      f.executor->schedule(std::move(b));
-    }
-    REQUIRE(until([&] { return shared->blocker_started.load(); }));
+    auto release = block_worker(2);
 
     // 3. Free memory so admission_loop probes ready == true, reschedules P1, and arms handoff.
     hold.reset();
     REQUIRE(until([&] { return f.lifecycle.diagnostics().back().memory_waiters == 0; }));
 
-    if (competing_scan) {
+    if (mode == scenario::competing_scan) {
       // Queue two competing non-Paimon GPU_SCAN sources ahead of P1:
       //  1) `s_capped` has already reached `kMaxHandoffYields` (must NOT yield/starve),
       //  2) `s_fresh` has 0 yields (must yield once behind P1 so P1 runs before `s_fresh`).
@@ -2154,7 +2192,7 @@ TEST_CASE("Paimon join admission distinguishes blocking build inputs from stream
         REQUIRE(exec.schedule(std::move(s_fresh)));
       });
 
-      shared->blocker_release.store(true);
+      release.set_value();
       REQUIRE(until([&] {
         return shared->paimon_done.load() && shared->fresh_done.load() &&
                shared->capped_done.load();
@@ -2170,17 +2208,7 @@ TEST_CASE("Paimon join admission distinguishes blocking build inputs from stream
       // Preempt three times so P1 exercises reparks == 3 (2 ms exponential micro-backoff).
       for (uint32_t round = 1; round <= 3; ++round) {
         if (round >= 2) {
-          shared->blocker_started.store(false);
-          shared->blocker_release.store(false);
-          auto b2 = std::make_unique<handoff_task>(
-            20 + round,
-            std::make_unique<pl::gpu_pipeline_task_local_state>(nullptr),
-            consumer_state);
-          b2->kind   = handoff_task::role::blocker;
-          b2->bytes  = kReservationSize / 8;
-          b2->shared = shared;
-          f.executor->schedule(std::move(b2));
-          REQUIRE(until([&] { return shared->blocker_started.load(); }));
+          release = block_worker(20 + round);
           {
             std::lock_guard lock(shared->hold_mutex);
             shared->preempt_hold.reset();
@@ -2194,7 +2222,7 @@ TEST_CASE("Paimon join admission distinguishes blocking build inputs from stream
         c->bytes  = kReservationSize / 8;
         c->shared = shared;
         f.executor->schedule(std::move(c));
-        shared->blocker_release.store(true);
+        release.set_value();
         REQUIRE(until([&] {
           return shared->fresh_done.load() && f.lifecycle.diagnostics().back().memory_waiters == 1;
         }));
