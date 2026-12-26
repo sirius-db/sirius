@@ -1055,7 +1055,7 @@ TEST_CASE("Paimon append verifies every unnumbered column before decoding a proj
 }
 
 TEST_CASE("Paimon append stops bulk submissions and drains issued reads on cancellation",
-          "[scan][paimon_append]")
+          "[scan][paimon_append][paimon_append_retirement]")
 {
   struct stopping_io final : sirius::test::tracking_local_ioctx {
     explicit stopping_io(size_t n) : tracking_local_ioctx(true), stop_at(n) {}
@@ -1064,7 +1064,8 @@ TEST_CASE("Paimon append stops bulk submissions and drains issued reads on cance
     std::atomic<size_t> completed_with_lease{};
     std::weak_ptr<void const> lease;
     std::stop_source stop;
-    bool fail_last{};
+    size_t fail_at{};
+    bool cancel{true};
 
     cucascade::exec::semi_future<size_t> device_readv_async_io(
       cucascade::io::io_object const& obj,
@@ -1076,11 +1077,10 @@ TEST_CASE("Paimon append stops bulk submissions and drains issued reads on cance
       auto read = tracking_local_ioctx::device_readv_async_io(obj, slices, stream, priority);
       // The actual read has been issued, but its result cannot reach the caller until
       // the datasource installs the completion callback after this method returns.
-      if (ordinal == stop_at) stop.request_stop();
+      if (cancel && ordinal == stop_at) stop.request_stop();
       return std::move(read).defer_value([this, ordinal](size_t bytes) {
         if (!lease.expired()) ++completed_with_lease;
-        if (fail_last && ordinal == stop_at)
-          throw std::system_error(std::make_error_code(std::errc::io_error));
+        if (ordinal == fail_at) throw std::system_error(std::make_error_code(std::errc::io_error));
         return bytes;
       });
     }
@@ -1108,13 +1108,26 @@ TEST_CASE("Paimon append stops bulk submissions and drains issued reads on cance
   };
   SECTION("an error from the last issued read takes precedence over cancellation")
   {
-    ctx->fail_last = GENERATE(false, true);
-    CAPTURE(ctx->fail_last);
+    ctx->fail_at = GENERATE(false, true) ? stop_at : 0;
+    CAPTURE(ctx->fail_at);
     try {
       read();
       FAIL("Cancelled bulk read reached the consumer");
     } catch (std::system_error const& e) {
-      CHECK(e.code() == (ctx->fail_last ? std::errc::io_error : std::errc::operation_canceled));
+      CHECK(e.code() == (ctx->fail_at ? std::errc::io_error : std::errc::operation_canceled));
+    }
+  }
+  if (stop_at > 1) {
+    SECTION("the first asynchronous error alone prevents refill while siblings drain")
+    {
+      ctx->cancel  = false;
+      ctx->fail_at = 1;
+      try {
+        read();
+        FAIL("Failed bulk read reached the consumer");
+      } catch (std::system_error const& e) {
+        REQUIRE(e.code() == std::errc::io_error);
+      }
     }
   }
   SECTION("a failed stream join retains the grant without starting decode")
@@ -1129,7 +1142,7 @@ TEST_CASE("Paimon append stops bulk submissions and drains issued reads on cance
     CHECK(retained->source().metrics.decode_begin.time_since_epoch().count() == 0);
     CHECK_FALSE(f.lease.expired());
   }
-  CHECK(ctx->stop.stop_requested());
+  CHECK(ctx->stop.stop_requested() == ctx->cancel);
   CHECK(ctx->submitted == stop_at);
   CHECK(ctx->completed_with_lease.load() == stop_at);
   REQUIRE(f.lease.expired());

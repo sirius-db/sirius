@@ -1,6 +1,7 @@
 // Copyright 2026, Sirius Contributors. SPDX-License-Identifier: Apache-2.0
 #include "io/bulk_read.hpp"
 #include "op/scan/detail/read_retirement.hpp"
+#include "op/scan/owning_table_view.hpp"
 #include "op/scan/paimon/append_packed_source.hpp"
 #include "op/scan/paimon/append_packing.hpp"
 #include "scan/paimon_append_test_fixture.hpp"
@@ -577,6 +578,107 @@ TEST_CASE("Paimon append prepares the next footer during device materialization"
   run.runner.finish();
   REQUIRE_FALSE(run.runner.completion.has_error());
   REQUIRE(run.live.load() == 0);
+}
+
+TEST_CASE("Paimon scheduled decode holds its exact grant through final delivery",
+          "[scan][paimon_append][paimon_append_schedule][paimon_append_retirement]")
+{
+  fixture f;
+  f.write(4097);  // Two full row groups and a tail.
+  auto const grant     = next_group(f.split->files, f.split->projection().size(), f.limits);
+  f.limits.host_bytes  = grant.host_bytes;
+  f.limits.grant_limit = grant.device_bytes;
+  rmm::cuda_stream stream;
+  auto mr = cudf::get_current_device_resource_ref();
+
+  auto deliver = [&](scheduled_scan& run) {
+    run.start(f.limits, {f.split});
+    auto input = run.next();
+    REQUIRE(metadata(*input).preparation_bytes() == grant.host_bytes);
+    auto batch = decode_scheduled(metadata(*input), 42, 17, stream, mr, {});
+    input.reset();
+    run.runner.finish();
+    REQUIRE_FALSE(run.runner.completion.has_error());
+    REQUIRE(run.requested_device.load() == grant.device_bytes);
+    REQUIRE(run.starts.load() == 1);
+    REQUIRE(run.finishes.load() == 1);
+    REQUIRE(run.live.load() == 1);
+    check_output(*batch, *f.split, 0);
+    return batch;
+  };
+
+  SECTION("one byte short fails before opening")
+  {
+    auto limits     = f.limits;
+    auto const host = GENERATE(false, true);
+    CAPTURE(host);
+    if (host)
+      --limits.host_bytes;
+    else
+      --limits.grant_limit;
+    scheduled_scan denied;
+    REQUIRE_THROWS_AS(denied.start(limits, {f.split}), std::length_error);
+    REQUIRE(denied.claims.load() == 0);
+    REQUIRE(denied.opened.load() == 0);
+  }
+  SECTION("cancellation after taking the input cannot replay it even with a fresh token")
+  {
+    scheduled_scan cancelled;
+    cancelled.start(f.limits, {f.split});
+    auto input       = cancelled.next();
+    auto const& info = metadata(*input);
+    cancel_on_allocation stop{mr, {}};
+    try {
+      decode_scheduled(info,
+                       42,
+                       17,
+                       stream,
+                       ::cuda::mr::device_resource_ref{stop},
+                       sm::preparation_stop_token{stop.stop.get_token()});
+      FAIL("Cancelled decode returned a batch");
+    } catch (std::system_error const& e) {
+      REQUIRE(e.code() == std::errc::operation_canceled);
+    }
+    REQUIRE(stop.stop.stop_requested());
+    REQUIRE_THROWS_WITH(decode_scheduled(info, 42, 17, stream, mr, {}),
+                        "Paimon group already consumed");
+    cancelled.runner.finish();
+    REQUIRE(cancelled.starts.load() == 1);
+    REQUIRE(cancelled.finishes.load() == 1);
+    REQUIRE(cancelled.live.load() == 0);
+  }
+  SECTION("an unconfirmed delivery copy retains both the source and grant")
+  {
+    scheduled_scan run;
+    auto batch                                    = deliver(run);
+    std::weak_ptr<cucascade::io::datasource> file = batch->source().sources.front().datasource;
+    auto view                                     = batch->view();
+    sirius::op::scan::owning_table_view consumer{std::move(batch), view};
+    namespace detail = sirius::op::scan::detail;
+    {
+      detail::read_retirement_test_hooks hooks(detail::read_checkpoint::COPY, true);
+      REQUIRE_THROWS_AS(consumer.release(stream, mr), sirius::unjoined_gpu_work);
+      REQUIRE(hooks.checkpoint_reached);
+      REQUIRE(hooks.retained.has_value());
+      REQUIRE_FALSE(file.expired());
+      REQUIRE(run.live.load() == 1);
+    }
+    // The test hook only exposes retained storage after a real stream join.
+    REQUIRE(file.expired());
+    REQUIRE(run.live.load() == 0);
+  }
+
+  // The copy runs after both preparation and the running slot have drained.
+  scheduled_scan run;
+  auto batch = deliver(run);
+  auto view  = batch->view();
+  sirius::op::scan::owning_table_view consumer{std::move(batch), view};
+  auto copy = consumer.release(stream, mr);
+  REQUIRE(run.live.load() == 0);
+  REQUIRE(copy->num_rows() == f.split->files.front().row_count);
+  auto keys = download<int64_t>(copy->view().column(1).head(), copy->num_rows());
+  for (size_t i = 0; i < keys.size(); ++i)
+    if (keys[i] != static_cast<int64_t>(i % 13)) FAIL("Incorrect delivered key at row " << i);
 }
 
 TEST_CASE("Paimon append retires a stopped job and late device failure before reopening",
