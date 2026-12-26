@@ -15,6 +15,9 @@
  */
 
 #include "planner/connector_registry.hpp"
+#ifdef SIRIUS_PAIMON_NATIVE_SCAN
+#include "planner/paimon_connector.hpp"
+#endif
 
 #include "exec/stream_plan_bindings.hpp"
 #include "log/logging.hpp"
@@ -893,6 +896,14 @@ lookup_outcome lookup_connector_classified_impl(Function const& function,
                                                 duckdb::FunctionData const* bind,
                                                 duckdb::ClientContext& context)
 {
+#ifdef SIRIUS_PAIMON_NATIVE_SCAN
+  if constexpr (std::is_same_v<Function, duckdb::BoundTableFunction>) {
+    if (function.GetName() == "paimon_scan") {
+      auto* entry = lookup_paimon(function, bind, context);
+      return {entry, entry ? lookup_decline::none : lookup_decline::bind_data_mismatch};
+    }
+  }
+#endif
   bool function_known = false;
 #ifdef SIRIUS_TEST_CONNECTOR_OVERRIDES
   auto const scoped_overrides = overrides_for(duckdb::DatabaseInstance::GetDatabase(context));

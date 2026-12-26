@@ -12,3 +12,7 @@ target_sources(
           parquet_footer_statistics_limits.cpp
           push_narrowing_expressions.cpp
           sirius_optimizer_extension.cpp)
+
+if(SIRIUS_PAIMON_NATIVE_SCAN)
+  target_sources(sirius_objects PRIVATE paimon_trace.cpp)
+endif()

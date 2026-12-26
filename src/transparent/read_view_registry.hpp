@@ -99,6 +99,7 @@ struct declined_lookup_record {
 class read_view_registry {
  public:
   op::scan::test_injections injections;
+  std::shared_ptr<struct paimon_trace> paimon_events;
   std::shared_ptr<op::scan::physical_profile_table> profiles =
     std::make_shared<op::scan::physical_profile_table>();
 

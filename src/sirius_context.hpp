@@ -33,6 +33,7 @@
 #include "pipeline/sirius_pipeline.hpp"
 #include "pipeline/task_scheduler.hpp"
 #include "planner/delim_cte_proof.hpp"
+#include "planner/paimon_sql.hpp"
 #include "planner/query.hpp"
 #include "scan_manager/sirius_scan_manager.hpp"
 #include "sirius_config.hpp"
@@ -87,9 +88,14 @@ class distributed_session;
 class exchange_service;
 }  // namespace sirius::exchange
 
+namespace sirius::transparent {
+class PhysicalSiriusExecution;
+}  // namespace sirius::transparent
+
 namespace duckdb {
 
 class Connection;
+class ExecutionContext;
 class QueryResult;
 
 /// \brief Per-connection Sirius state, registered on every ClientContext under
@@ -122,6 +128,7 @@ class SiriusConnectionState : public ClientContextState {
   void QueryBegin(ClientContext& context) final
   {
     if (is_internal_query_active()) return;
+    bound_paimon_.reset();
     captured_plan_.reset();
     captured_original_views_.reset();
     staged_cte_reader_proofs_.reset();
@@ -140,6 +147,7 @@ class SiriusConnectionState : public ClientContextState {
     pinned_update_guard_.reset();
     execution_options.reset();
     gpu_rewrite_ = gpu_rewrite::none;
+    bound_paimon_.reset();
   }
 
   // Access is serialized by the owning ClientContext. Workers only see execution_options.
@@ -191,9 +199,52 @@ class SiriusConnectionState : public ClientContextState {
     captured_cte_reader_proofs_.reset();
     decline_reason_ = sirius::transparent::decline_reason::none;
     gpu_rewrite_    = gpu_rewrite::none;
+    bound_paimon_.reset();
   }
 
   [[nodiscard]] uint64_t planning_generation() const noexcept { return planning_generation_; }
+
+  // Physical discovery can fail before reaching a scan seen by the optimizer.
+  void capture_bound_paimon(LogicalOperator& plan, ClientContext& context)
+  {
+    clear_captured_plan();
+    bound_paimon_.emplace().capture(plan, context, paimon_provider_);
+  }
+  void clear_bound_paimon() noexcept { bound_paimon_.reset(); }
+  void check_bound_paimon(LogicalOperator& plan, ClientContext& context)
+  {
+    if (!bound_paimon_) {
+      bound_paimon_.emplace();  // A late sighting has no trusted original.
+      return;
+    }
+    bound_paimon_->check_optimized(plan, context, paimon_provider_.get());
+  }
+  [[nodiscard]] bool has_bound_paimon() const noexcept { return bound_paimon_.has_value(); }
+  [[nodiscard]] bool has_paimon_inputs() const noexcept
+  {
+    return bound_paimon_ && !bound_paimon_->inputs.empty();
+  }
+  auto* paimon_request() noexcept { return bound_paimon_ ? &*bound_paimon_ : nullptr; }
+  auto const* paimon_provider() const noexcept { return paimon_provider_.get(); }
+  [[nodiscard]] size_t paimon_input_count() const noexcept
+  {
+    return bound_paimon_ ? bound_paimon_->inputs.size() : 0;
+  }
+  [[nodiscard]] bool all_paimon_inputs_verified() const noexcept
+  {
+    if (!paimon_input_count()) return false;
+    for (auto const& input : bound_paimon_->inputs)
+      // Keep the authenticated binding for drift detection, but require the
+      // fallback predicate guard outside the verified projection profile.
+      if (!input.binding ||
+          input.schema.size() > sirius::planner::paimon_sql_request::max_native_columns)
+        return false;
+    return true;
+  }
+  [[nodiscard]] std::string paimon_diagnostic() const
+  {
+    return bound_paimon_ ? bound_paimon_->diagnostic() : std::string{};
+  }
 
   /// \brief The pre-optimize hook edited DuckDB's plan in this planning attempt, so the CPU plan
   /// DuckDB builds from it is not the one DuckDB would have made alone.
@@ -400,6 +451,8 @@ class SiriusConnectionState : public ClientContextState {
     replanning_for_cpu,  ///< DuckDB is planning the statement again, without the rewrites
   };
   gpu_rewrite gpu_rewrite_ = gpu_rewrite::none;
+  std::optional<sirius::planner::paimon_sql_request> bound_paimon_;
+  std::unique_ptr<sirius::planner::paimon_metadata_provider const> paimon_provider_;
   /// Label set by `sirius_set_query_label`, consumed by the next
   /// sirius_interface construction on this connection.
   std::optional<std::string> pending_query_label_;
@@ -424,6 +477,7 @@ class SiriusConnectionState::nested_planning {
   explicit nested_planning(SiriusConnectionState& state) noexcept
     : state_(state),
       rewrite_(std::exchange(state.gpu_rewrite_, gpu_rewrite::none)),
+      bound_paimon_(std::exchange(state.bound_paimon_, std::nullopt)),
       captured_generation_(state.captured_generation_),
       captured_plan_(std::move(state.captured_plan_)),
       captured_original_views_(std::exchange(state.captured_original_views_, std::nullopt)),
@@ -434,6 +488,7 @@ class SiriusConnectionState::nested_planning {
   ~nested_planning() noexcept
   {
     state_.gpu_rewrite_                = rewrite_;
+    state_.bound_paimon_               = std::move(bound_paimon_);
     state_.captured_generation_        = captured_generation_;
     state_.captured_plan_              = std::move(captured_plan_);
     state_.captured_original_views_    = std::move(captured_original_views_);
@@ -446,6 +501,7 @@ class SiriusConnectionState::nested_planning {
  private:
   SiriusConnectionState& state_;
   gpu_rewrite rewrite_;
+  std::optional<sirius::planner::paimon_sql_request> bound_paimon_;
   uint64_t captured_generation_;
   unique_ptr<LogicalOperator> captured_plan_;
   std::optional<sirius::op::scan::logical_bound_read_view_capture> captured_original_views_;
@@ -802,6 +858,7 @@ class SiriusContext : public ClientContextState {
 
    private:
     friend class StandaloneQueryScope;
+    friend class SiriusContext;
     AdmittedQuery(SiriusContext& runtime,
                   sirius::exec::query_admission::permit permit,
                   std::function<bool()> interrupted)
@@ -813,6 +870,10 @@ class SiriusContext : public ClientContextState {
     sirius::exec::query_admission::permit permit_;
     std::function<bool()> interrupted_;
   };
+
+  // First pull only. An empty result selects the original bound CPU plan.
+  std::optional<AdmittedQuery> prepare_paimon(
+    ExecutionContext& execution, const sirius::transparent::PhysicalSiriusExecution& op);
 
   /// Owns a registered execution until finish or the noexcept unwind backstop. Workers can
   /// call query_id and report_failure concurrently while ownership is stable. Synchronize
@@ -846,6 +907,7 @@ class SiriusContext : public ClientContextState {
       std::string_view label,
       sirius::exec::query_admission::access kind = sirius::exec::query_admission::access::query,
       std::optional<sirius::exec::cancel_token> token = std::nullopt);
+    StandaloneQueryScope(AdmittedQuery&& admitted, ClientContext& context, std::string_view label);
     StandaloneQueryScope(StandaloneQueryScope&&) = delete;
     RetiredQuery finish() &&;
     using ActiveQuery::query_id;
@@ -1150,6 +1212,12 @@ class SiriusContext : public ClientContextState {
 
   mutable std::mutex mutex_;
   sirius::exec::query_admission admission_;
+  // Separate from execution permits. Only native Paimon uses a HOST planning queue.
+  std::unique_ptr<sirius::exec::query_admission> paimon_admission_;
+  // Serializes the HOST snapshot through the grant check via access::query (limit 1)
+  // and tracks active/waiting prepare_paimon stack frames via access::planning so
+  // release_resources() drains Paimon admission waiters before tearing down members.
+  std::unique_ptr<sirius::exec::query_admission> paimon_grant_;
   // See runtime_health: latched when a mandatory cleanup step fails.
   std::atomic<bool> runtime_unavailable_{false};
   void release_resources() noexcept;

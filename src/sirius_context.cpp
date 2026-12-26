@@ -22,6 +22,8 @@
 #include "cuda/gpu_completion.hpp"
 #include "data/sirius_converter_registry.hpp"
 #include "data/spill_io_stats.hpp"
+#include "duckdb/catalog/catalog.hpp"
+#include "duckdb/catalog/catalog_entry.hpp"
 #include "duckdb/common/helper.hpp"
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/main/client_context.hpp"
@@ -47,7 +49,13 @@
 #include "memory/topology_index.hpp"
 #include "op/discard_copy_function.hpp"
 #include "planner/distributed_plan.hpp"
+#include "planner/paimon_connector.hpp"
+#ifdef SIRIUS_PAIMON_NATIVE_SCAN
+#include "planner/paimon_resources.hpp"
+#endif
+#include "planner/paimon_sql.hpp"
 #include "planner/sirius_physical_plan_generator.hpp"
+#include "scan_manager/preparation_ledger.hpp"
 #include "sirius/exception.hpp"
 #include "sirius_sql_rewrite.hpp"
 #include "transparent/connection_provenance.hpp"
@@ -72,15 +80,20 @@
 #include <cucascade/memory/reservation_aware_resource_adaptor.hpp>
 #include <cucascade/memory/small_pinned_host_memory_resource.hpp>
 #include <duckdb/common/allocator.hpp>
+#include <duckdb/common/enums/prepared_statement_mode.hpp>
 #include <duckdb/common/string_util.hpp>
+#include <duckdb/execution/execution_context.hpp>
+#include <duckdb/execution/executor.hpp>
 #include <duckdb/execution/operator/helper/physical_execute.hpp>
 #include <duckdb/execution/operator/helper/physical_prepare.hpp>
+#include <duckdb/execution/operator/helper/physical_result_collector.hpp>
 #include <duckdb/execution/operator/persistent/physical_copy_to_file.hpp>
 #include <duckdb/execution/operator/persistent/physical_insert.hpp>
 #include <duckdb/execution/operator/persistent/physical_merge_into.hpp>
 #include <duckdb/execution/operator/persistent/physical_update.hpp>
 #include <duckdb/execution/physical_plan_generator.hpp>
 #include <duckdb/main/connection.hpp>
+#include <duckdb/parallel/pipeline.hpp>
 #include <duckdb/transaction/meta_transaction.hpp>
 #include <unistd.h>  // for isatty/fileno
 
@@ -97,6 +110,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 
 namespace duckdb {
@@ -946,6 +960,13 @@ SiriusContext::StandaloneQueryScope::StandaloneQueryScope(
 {
 }
 
+SiriusContext::StandaloneQueryScope::StandaloneQueryScope(AdmittedQuery&& admitted,
+                                                          ClientContext& context,
+                                                          std::string_view label)
+  : ActiveQuery(std::move(admitted).open(label, &context))
+{
+}
+
 SiriusContext::ActiveQuery SiriusContext::AdmittedQuery::open(std::string_view label,
                                                               ClientContext* host) &&
 {
@@ -1172,6 +1193,12 @@ void SiriusContext::initialize(const sirius::parsed_sirius_config& config)
   sirius::compression::apply_spill_compression_config(config_.get_compression_config());
   admission_ = sirius::exec::query_admission{};
   admission_.configure(config_.max_concurrent_queries());
+#ifdef SIRIUS_PAIMON_NATIVE_SCAN
+  paimon_admission_ = std::make_unique<sirius::exec::query_admission>();
+  paimon_admission_->configure(config_.max_concurrent_queries());
+  paimon_grant_ = std::make_unique<sirius::exec::query_admission>();
+  paimon_grant_->configure(1);
+#endif
   if (config_.max_concurrent_queries() > 1) {
     for (auto const& space : config_.get_memory_space_configs()) {
       if (auto gpu = std::get_if<cucascade::memory::gpu_memory_space_config>(&space);
@@ -1430,9 +1457,15 @@ void SiriusContext::release_resources() noexcept
 {
   // A failed initialization has admitted no queries and must remain retryable.
   if (is_initialized_) {
+    if (paimon_admission_) paimon_admission_->close();
+    if (paimon_grant_) paimon_grant_->close();
     admission_.close();
     mark_runtime_unavailable();
     admission_.wait_until_idle();
+    // Drains every active and waiting prepare_paimon stack frame before
+    // tearing down runtime members; statement_permit_ owners attached to
+    // retained HOST grants drain below once scan_manager_ and repositories reset.
+    if (paimon_grant_) paimon_grant_->wait_until_idle();
     query_lifecycle_.quiesce_all();
   }
   // Keep independent cleanup stages running if one reports an error.
@@ -1560,6 +1593,22 @@ void SiriusContext::release_resources() noexcept
   // downgrade executors (the only other holders of a manager reference) were destroyed above,
   // so no borrower can outlive this.
   data_repository_registry_.clear();
+  // Every prepare_paimon waiter already exited at paimon_grant_->wait_until_idle()
+  // above, and query_lifecycle_.clear(), scan_manager_.reset(), and
+  // data_repository_registry_.clear() ran outside cleanup(...) and released every
+  // retained HOST reservation backing (including its attached statement_permit_).
+  if (paimon_admission_) {
+    auto const remaining = paimon_admission_->snapshot();
+    if (remaining.active_queries || remaining.queued_queries) {
+      cleanup([&] {
+        SIRIUS_LOG_WARN(
+          "SiriusContext teardown waiting for Paimon statement permits (active={}, queued={})",
+          remaining.active_queries,
+          remaining.queued_queries);
+      });
+    }
+    paimon_admission_->wait_until_idle();
+  }
 
   // The GPU executors own the task streams. Outputs and batches released above enqueue their
   // frees on those streams, so the scheduler goes after them.
@@ -1702,6 +1751,11 @@ std::string SiriusContext::describe_distributed_plan(ClientContext& context, std
   std::shared_ptr<sirius::planner::delim_cte_proofs const> cte_reader_proofs;
   if (conn_state) {
     plan_statement();
+#ifdef SIRIUS_PAIMON_NATIVE_SCAN
+    // Do not copy or replan a local binding for a distributed description.
+    if (conn_state->has_bound_paimon())
+      throw NotImplementedException("Paimon native scans require local execution");
+#endif
     // No distributed plan to describe: the statement stays with DuckDB when it runs, too
     // (should_use_duckdb decides both). The empty description says so: encode() never returns
     // one.
@@ -2419,6 +2473,19 @@ void apply_plan_decline_policy(std::exception_ptr error,
     } else if (!message.starts_with("read-view mismatch:")) {
       SIRIUS_LOG_INFO("Transparent execution fallback (unsupported): {}", message);
     }
+  } catch (sirius::not_implemented_exception& e) {
+    auto const message = sirius::sanitized_message(e);
+    sirius::transparent::require_s3_cpu_replay(source_policy, sql, message);
+    if (!duckdb_fallback_enabled(context)) {
+      throw NotImplementedException("GPU plan generation failed: " + message);
+    }
+    sirius::transparent::require_non_s3_cpu_replay(source_policy, message);
+    sirius_context.record_transparent_fallback();
+    if (stage == plan_decline_stage::replan) {
+      SIRIUS_LOG_INFO("Transparent execution fallback (replan unsupported): {}", message);
+    } else if (!message.starts_with("read-view mismatch:")) {
+      SIRIUS_LOG_INFO("Transparent execution fallback (unsupported): {}", message);
+    }
   } catch (std::exception& e) {
     auto const message = sirius::sanitized_message(e);
     sirius::transparent::require_s3_cpu_replay(source_policy, sql, message);
@@ -2498,6 +2565,166 @@ void print_cpu_fallback_banner(std::string_view reason)
   std::fflush(stdout);
 }
 
+#ifdef SIRIUS_PAIMON_NATIVE_SCAN
+static void permit_original_paimon(sirius::transparent::plan_source_policy& source_policy)
+{
+  // No takeover or native execution occurred. Running the original bound
+  // DuckDB plan here cannot replay a native scan or rebind its snapshot.
+  // Preserve every other source veto, including mixed-plan restrictions.
+  for (auto& scan : source_policy.scans) {
+    if (scan.source == sirius::transparent::byte_source_class::native_reader &&
+        scan.function_name == "paimon_scan") {
+      scan.permits_cpu_replay = true;
+      scan.reason.clear();
+    }
+  }
+}
+
+std::optional<SiriusContext::AdmittedQuery> SiriusContext::prepare_paimon(
+  ExecutionContext& execution, const sirius::transparent::PhysicalSiriusExecution& op)
+{
+  auto& context = execution.client;
+  auto conn     = get_sirius_connection_state(context);
+  auto logical  = std::move(op.logical_plan_);
+  if (!logical || !conn || !conn->all_paimon_inputs_verified() || !op.logical_original_views_ ||
+      op.logical_original_views_->planning_generation != conn->planning_generation() ||
+      !op.cpu_fallback_prepared_ || op.plan_rewritten_ ||
+      op.captured_transaction_id_ != context.transaction.ActiveTransaction().global_transaction_id)
+    throw InvalidInputException("Paimon validated plan expired; refusing SQL rebind");
+  if (conn->execution_window_active || conn->has_pinned_update_guard())
+    throw InvalidInputException("Nested Paimon admission is unsupported");
+
+  // Never wait for execution capacity while holding a HOST reservation.
+  // DuckDB installs the result buffer before launching tasks. Close clears
+  // it under the executor mutex before draining workers, without setting
+  // the client interrupt flag. Check the actual collector: a custom hook
+  // can return DuckDB's default sink even if Close already cleared its buffer.
+  auto& executor      = Executor::Get(context);
+  auto sink           = execution.pipeline ? execution.pipeline->GetSink() : nullptr;
+  bool const buffered = sink && sink->type == PhysicalOperatorType::RESULT_COLLECTOR &&
+                        !sink->Cast<PhysicalResultCollector>().BuildsOwnResult();
+  auto check_cancel = [&] {
+    context.BlockingInterruptCheck();
+    if (buffered && !executor.GetResultBuffer()) throw InterruptException();
+  };
+  auto check_wait = [&] {
+    if (get_runtime_health() == runtime_health::UNAVAILABLE) throw_runtime_unavailable();
+    check_cancel();
+  };
+  using admission = sirius::exec::query_admission;
+  // Track the full prepare_paimon stack frame on paimon_grant_ without
+  // limiting concurrency, so release_resources() drains threads waiting on
+  // paimon_admission_ before destroying SiriusContext members.
+  auto prepare_scope = paimon_grant_->acquire(admission::access::planning, check_wait);
+  auto permit_owner  = std::make_shared<admission::permit>(
+    paimon_admission_->acquire(admission::access::query, check_wait));
+  // This permit also excludes maintenance. A second planning or query
+  // acquire could deadlock behind maintenance waiting for this very permit.
+  admission::permit execution_slot;
+  try {
+    using clock = std::chrono::steady_clock;
+    std::optional<clock::time_point> host_deadline;
+    execution_slot = admission_.acquire(admission::access::query, check_wait);
+    for (;;) {
+      auto grant_owner = std::make_shared<admission::permit>(
+        paimon_grant_->acquire(admission::access::query, check_wait));
+      check_cancel();
+      if (get_scan_manager().pin_registry_epoch() != op.validated_plan_pin_epoch_)
+        throw InvalidInputException("Paimon validated plan expired; refusing SQL rebind");
+      try {
+        sirius::planner::admit_paimon_query(*logical,
+                                            conn->paimon_input_count(),
+                                            context,
+                                            buffered,
+                                            permit_owner,
+                                            std::move(grant_owner));
+        break;
+      } catch (sirius::planner::paimon_host_contention const& pressure) {
+        // The failed call already dropped the grant. Keep only FIFO position and
+        // shutdown protection, so maintenance and executing queries can free HOST.
+        execution_slot.reset();
+        check_wait();
+        if (!host_deadline) {
+          // BlockingInterruptCheck owns both local and outer DuckDB deadlines.
+          // With neither, preserve the old backoff sum (2+4+8+16+7*25 ms) as one
+          // compatibility grace period, never restarted by partial releases.
+          bool const timed =
+            context.query_deadline.IsValid() ||
+            (context.base_context && context.base_context->query_deadline.IsValid());
+          host_deadline =
+            timed ? clock::time_point::max() : clock::now() + std::chrono::milliseconds{205};
+        }
+
+        // cuCascade's blocking reservation cannot be interrupted and would
+        // reserve twice. Sample the same block pool without taking a slot.
+        auto hosts = get_memory_manager().get_memory_spaces_for_tier(cucascade::memory::Tier::HOST);
+        if (hosts.empty()) throw;
+        auto check_retry = [&] {
+          check_wait();
+          if (clock::now() >= *host_deadline) throw;
+        };
+        // Start at the old cancellation cadence for short holds, then back
+        // off to the SDK wait cadence without re-entering execution admission.
+        auto poll = std::chrono::milliseconds{1};
+        while (hosts.front()->get_available_memory() < pressure.minimum_available) {
+          std::this_thread::sleep_until(std::min(*host_deadline, clock::now() + poll));
+          check_retry();
+          poll = std::min(poll * 2, sirius::planner::paimon_interrupt_poll);
+        }
+        // acquire checks synchronously on entry and again before granting.
+        execution_slot = admission_.acquire(admission::access::query, check_retry);
+      }
+    }
+    permit_owner.reset();
+    auto validated = sirius::transparent::validate_gpu_plan(*this,
+                                                            context,
+                                                            *op.cpu_fallback_prepared_,
+                                                            std::move(logical),
+                                                            op.logical_plan_origin_,
+                                                            &*op.logical_original_views_,
+                                                            op.cte_reader_proofs_,
+                                                            op.query_sql_,
+                                                            conn.get());
+    check_cancel();
+    // Only the DuckDB task may check deadlines and the result buffer during
+    // open, startup and await. Scan workers only observe the interrupt flag.
+    auto interrupted = [&context, &executor, buffered, owner = std::this_thread::get_id()] {
+      if (std::this_thread::get_id() != owner) return context.IsInterrupted();
+      context.BlockingInterruptCheck();
+      return buffered && !executor.GetResultBuffer();
+    };
+    AdmittedQuery admitted(*this, std::move(execution_slot), interrupted);
+    op.validated_sirius_plan_ = std::move(validated.plan);
+    return admitted;
+  } catch (std::exception& error) {
+    // Keep the native replay veto intact for execution. Only a rolled-back
+    // eligibility refusal or an unsupported parent before preparation can
+    // run the original bound plan, after dropping all admission and grant owners.
+    logical.reset();
+    execution_slot.reset();
+    permit_owner.reset();
+    auto policy = op.source_policy_;
+    if (conn->paimon_request() &&
+        (dynamic_cast<sirius::planner::paimon_read_plan_declined*>(&error) ||
+         (!conn->paimon_request()->preparation_started &&
+          (dynamic_cast<NotImplementedException*>(&error) ||
+           dynamic_cast<sirius::not_implemented_exception*>(&error))))) {
+      // Recheck before replay, without masking an earlier terminal failure
+      // when a deadline passes during cleanup.
+      check_cancel();
+      permit_original_paimon(policy);
+    }
+    apply_plan_decline_policy(std::current_exception(),
+                              plan_decline_stage::validation,
+                              policy,
+                              op.query_sql_,
+                              context,
+                              *this);
+    return std::nullopt;
+  }
+}
+#endif
+
 RebindQueryInfo SiriusContext::OnFinalizePrepare(ClientContext& context,
                                                  PreparedStatementData& statement,
                                                  PreparedStatementMode mode)
@@ -2548,14 +2775,19 @@ RebindQueryInfo SiriusContext::OnFinalizePrepare(ClientContext& context,
   unique_ptr<LogicalOperator> logical_plan;
   std::optional<sirius::op::scan::logical_bound_read_view_capture> logical_original_views;
   std::shared_ptr<sirius::planner::delim_cte_proofs const> cte_reader_proofs;
+  bool declined_attempt = false;
   if (conn_state) {
     logical_plan           = conn_state->take_captured_plan_if_current();
     logical_original_views = conn_state->take_captured_original_views_if_current();
     cte_reader_proofs      = conn_state->take_captured_cte_reader_proofs_if_current();
-    if (sirius::transparent::should_use_duckdb(context, nullptr, &prepared.properties) !=
-        sirius::transparent::decline_reason::none) {
+    using sirius::transparent::decline_reason;
+    auto reason = sirius::transparent::should_use_duckdb(context, nullptr, &prepared.properties);
+    declined_attempt = reason != decline_reason::none;
+    // A failed classification is not proof of a safe CPU predicate. Preserve
+    // internal connection isolation and never attempt a GPU plan on this path.
+    if (declined_attempt && (reason == decline_reason::provider_internal ||
+                             !sirius::planner::paimon_sql_request::enabled(context)))
       return leave_to_duckdb();
-    }
   }
   auto const candidate_source = logical_plan ? sirius::transparent::candidate_origin::copy
                                              : sirius::transparent::candidate_origin::replan;
@@ -2576,12 +2808,12 @@ RebindQueryInfo SiriusContext::OnFinalizePrepare(ClientContext& context,
   if (!is_initialized_) { return RebindQueryInfo::DO_NOT_REBIND; }
 
   // In v2, SQL and C++ prepared executions both have an EXECUTE wrapper.
-  auto statement_type = prepared.statement_type;
-  if (statement_type == StatementType::EXECUTE_STATEMENT && prepared.physical_plan &&
+  auto const* underlying = &prepared;
+  if (prepared.statement_type == StatementType::EXECUTE_STATEMENT && prepared.physical_plan &&
       prepared.physical_plan->Root().type == PhysicalOperatorType::EXECUTE) {
-    statement_type =
-      prepared.physical_plan->Root().Cast<PhysicalExecute>().prepared->statement_type;
+    underlying = prepared.physical_plan->Root().Cast<PhysicalExecute>().prepared.get();
   }
+  auto const statement_type = underlying->statement_type;
   bool const sirius_runs_it =
     statement_type == StatementType::SELECT_STATEMENT ||
     (statement_type == StatementType::COPY_STATEMENT && is_gpu_copy_candidate(prepared));
@@ -2592,6 +2824,14 @@ RebindQueryInfo SiriusContext::OnFinalizePrepare(ClientContext& context,
     bool const plain_explain = statement_type == StatementType::EXPLAIN_STATEMENT &&
                                !(prepared.physical_plan && prepared.physical_plan->Root().type ==
                                                              PhysicalOperatorType::EXPLAIN_ANALYZE);
+    // CTAS, CSV COPY and EXPLAIN ANALYZE can execute a filtered scan even
+    // when the extension optimizer never saw it. Do not publish opaque rows.
+    if (!plain_explain && prepared.physical_plan &&
+        (!conn_state || !conn_state->all_paimon_inputs_verified()) &&
+        sirius::planner::paimon_sql_request::enabled(context) &&
+        sirius::transparent::contains_paimon_scan(
+          sirius::transparent::derive_plan_source_policy(prepared.physical_plan->Root(), context)))
+      throw InvalidInputException("Cannot verify Paimon predicates outside transparent planning");
     return plain_explain ? RebindQueryInfo::DO_NOT_REBIND : leave_to_duckdb();
   }
   // Try to capture the SQL string while the active query context is alive —
@@ -2610,6 +2850,65 @@ RebindQueryInfo SiriusContext::OnFinalizePrepare(ClientContext& context,
   auto source_policy = prepared.physical_plan ? sirius::transparent::derive_plan_source_policy(
                                                   prepared.physical_plan->Root(), context)
                                               : sirius::transparent::plan_source_policy{{}, false};
+
+  // Rebinding SQL or copying the table function can select a newer snapshot.
+  // EXECUTE only names the statement. Before a SQL replan, check the saved syntax
+  // too, in case DuckDB eliminated the scan with extension hooks disabled.
+  auto const physical_paimon = sirius::transparent::contains_paimon_scan(source_policy);
+  if (declined_attempt && !physical_paimon && (!conn_state || !conn_state->has_bound_paimon()))
+    return leave_to_duckdb();
+  bool retained_paimon = false;
+#ifdef SIRIUS_PAIMON_NATIVE_SCAN
+  retained_paimon =
+    !declined_attempt && physical_paimon && conn_state &&
+    conn_state->all_paimon_inputs_verified() && !query_operator_options(context)->distributed() &&
+    logical_plan && logical_original_views && !conn_state->plan_rewritten() &&
+    mode == PreparedStatementMode::PREPARE_AND_EXECUTE &&
+    statement.statement_type == StatementType::SELECT_STATEMENT &&
+    source_policy.discovery_complete &&
+    source_policy.scans.size() == conn_state->paimon_request()->inputs.size() &&
+    std::all_of(source_policy.scans.begin(), source_policy.scans.end(), [](auto const& scan) {
+      return scan.source == sirius::transparent::byte_source_class::native_reader;
+    });
+#endif
+  if (!retained_paimon &&
+      ((conn_state && conn_state->has_bound_paimon()) || physical_paimon ||
+       (!logical_plan && underlying->unbound_statement &&
+        sirius::transparent::contains_paimon_scan(*underlying->unbound_statement)))) {
+#ifdef SIRIUS_PAIMON_NATIVE_SCAN
+    permit_original_paimon(source_policy);
+#endif
+    auto const allow_fallback = duckdb_fallback_enabled(context);
+    sirius::transparent::require_bound_paimon_fallback(
+      source_policy,
+      current_query_sql,
+      allow_fallback,
+      !allow_fallback && conn_state ? conn_state->paimon_diagnostic() : std::string{});
+    if (conn_state && conn_state->plan_rewritten()) {
+      throw NotImplementedException("Cannot replay a rewritten Paimon plan");
+    }
+    auto const captured = conn_state ? conn_state->paimon_input_count() : 0;
+    if ((physical_paimon || captured) &&
+        (!conn_state || !conn_state->all_paimon_inputs_verified()) &&
+        sirius::planner::paimon_sql_request::enabled(context)) {
+      auto const scans =
+        std::count_if(source_policy.scans.begin(), source_policy.scans.end(), [](auto const& scan) {
+          return StringUtil::CIEquals(scan.function_name, "paimon_scan");
+        });
+      sirius::transparent::require_safe_paimon_predicates(context,
+                                                          underlying->unbound_statement.get(),
+                                                          current_query_sql,
+                                                          std::max<size_t>(scans, captured));
+      // A search-path macro can hide a filtered, aliased scan behind the
+      // very same name. Resolve its catalog kind without rebinding the scan.
+      if (Catalog::GetEntry(
+            context, CatalogType::TABLE_FUNCTION_ENTRY, QualifiedName(Identifier("paimon_scan")))
+            .type != CatalogType::TABLE_FUNCTION_ENTRY)
+        throw InvalidInputException("Cannot verify Paimon predicates through a table macro");
+    }
+    record_transparent_fallback();
+    return RebindQueryInfo::DO_NOT_REBIND;
+  }
 
   if (!logical_plan) {
     if (current_query_sql.empty()) { return leave_to_duckdb(); }
@@ -2635,6 +2934,9 @@ RebindQueryInfo SiriusContext::OnFinalizePrepare(ClientContext& context,
       Parser parser(context);
       parser.ParseQuery(current_query_sql);
       if (parser.statements.size() != 1) { return leave_to_duckdb(); }
+      if (sirius::transparent::contains_paimon_scan(*parser.statements[0])) {
+        throw NotImplementedException("Table function 'paimon_scan' is not supported in Sirius");
+      }
       Planner planner(context);
       planner.CreatePlan(std::move(parser.statements[0]));
       if (!planner.plan) { throw ExecutorException("replan produced no logical plan"); }
@@ -2666,11 +2968,13 @@ RebindQueryInfo SiriusContext::OnFinalizePrepare(ClientContext& context,
     // Finish it before taking a planning permit so maintenance cannot wait on our own permit.
     duckdb::unique_ptr<duckdb::LogicalOperator> validation_plan;
     // An execution that cannot use the validated plan plans a parameterless SELECT again from its
-    // text, through the optimizer hooks, so that statement needs no template.
-    bool const replannable = candidate_source == sirius::transparent::candidate_origin::copy &&
+    // text, through the optimizer hooks, so that statement needs no template. Retained Paimon
+    // defers validation to first execution and hands logical_plan directly to the operator.
+    bool const replannable = !retained_paimon &&
+                             candidate_source == sirius::transparent::candidate_origin::copy &&
                              statement.statement_type == StatementType::SELECT_STATEMENT &&
                              prepared.value_map.empty() && !current_query_sql.empty();
-    bool plan_is_copyable = !replannable;
+    bool plan_is_copyable = !retained_paimon && !replannable;
     if (plan_is_copyable) {
       try {
         validation_plan = sirius::transparent::copy_logical_plan(*logical_plan, context);
@@ -2685,16 +2989,23 @@ RebindQueryInfo SiriusContext::OnFinalizePrepare(ClientContext& context,
     SlotGuard plan_window(*this, context, sirius::exec::query_admission::access::planning);
     // Without a copy, validation consumes the logical plan. An execution that cannot use the
     // validated plan then plans from SQL again.
-    auto validated = sirius::transparent::validate_gpu_plan(
-      *this,
-      context,
-      prepared,
-      std::move(plan_is_copyable ? validation_plan : logical_plan),
-      candidate_source,
-      logical_original_views ? &*logical_original_views : nullptr,
-      cte_reader_proofs,
-      current_query_sql,
-      conn_state.get());
+    // Submit can return without driving the source. Keep the one-shot bound plan
+    // but no HOST grant or admission while another connection uses this thread.
+    sirius::transparent::validated_gpu_plan validated{};
+    if (retained_paimon) {
+      validated.pin_epoch = get_scan_manager().pin_registry_epoch();
+    } else {
+      validated = sirius::transparent::validate_gpu_plan(
+        *this,
+        context,
+        prepared,
+        std::move(plan_is_copyable ? validation_plan : logical_plan),
+        candidate_source,
+        logical_original_views ? &*logical_original_views : nullptr,
+        cte_reader_proofs,
+        current_query_sql,
+        conn_state.get());
+    }
     if (context.IsInterrupted()) {
       // The plan never runs. Its query, if numbered, fails on every worker and retires here, as
       // when distribute_plan throws: a peer would wait for this worker.

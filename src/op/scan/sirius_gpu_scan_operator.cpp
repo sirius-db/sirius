@@ -37,6 +37,9 @@
 #include <sirius/exception.hpp>
 #include <sirius_context.hpp>
 #include <transparent/read_view_registry.hpp>
+#ifdef SIRIUS_PAIMON_NATIVE_SCAN
+#include <transparent/paimon_trace.hpp>
+#endif
 
 // cudf
 #include <cudf/binaryop.hpp>
@@ -919,6 +922,15 @@ std::unique_ptr<op::operator_data> sirius_gpu_scan_operator::execute(
       std::string(typeid(input_data).name()));
   }
   auto validation = validate_input(*scan_input, false);
+#ifdef SIRIUS_PAIMON_NATIVE_SCAN
+  auto trace_delivery = [&](std::size_t rows, uint64_t batch_id) {
+    if (!_read_views || !_read_views->paimon_events) return;
+    auto const* info = !scan_input->compressed_passthrough && scan_input->has_scan_metadata()
+                         ? &scan_input->get_scan_info()
+                         : nullptr;
+    _read_views->paimon_events->consume(*_ingestible, info, rows, batch_id);
+  };
+#endif
   // Prepared GPU inputs must belong to the executing device. Reject a known mismatch
   // before assembly; preparation handles cross-device copies.
   if (auto const* space = scan_input->gpu_memory_space;
@@ -951,7 +963,11 @@ std::unique_ptr<op::operator_data> sirius_gpu_scan_operator::execute(
       _emitted_rows += emitted_rows;
       _emitted_bytes += emitted_bytes;
     }
-    return std::make_unique<pipelineable_operator_data>(std::move(batches));
+    auto output = std::make_unique<pipelineable_operator_data>(std::move(batches));
+#ifdef SIRIUS_PAIMON_NATIVE_SCAN
+    trace_delivery(emitted_rows, batch_id);
+#endif
+    return output;
   }
 
   auto receipt        = decode_receipt(*this, *scan_input);
@@ -1011,6 +1027,9 @@ std::unique_ptr<op::operator_data> sirius_gpu_scan_operator::execute(
     }
     static_cast<scan_output_operator_data&>(*output).install_receipt(std::move(receipt));
   }
+#ifdef SIRIUS_PAIMON_NATIVE_SCAN
+  trace_delivery(emitted_rows, batch_id);
+#endif
   return output;
 }
 
