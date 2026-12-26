@@ -1,3 +1,12 @@
+if(SIRIUS_PAIMON_MOR)
+  if(NOT SIRIUS_PAIMON_NATIVE_SCAN
+     OR NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/scan/paimon/append_source.hpp")
+    message(
+      FATAL_ERROR "Paimon MOR requires the native Paimon scan implementation")
+  endif()
+endif()
+target_sources(sirius_objects PRIVATE scan/paimon/deduplicate.cpp)
+
 target_sources(
   sirius_objects
   PRIVATE aggregate/aggregate_op_util.cpp
