@@ -95,6 +95,67 @@ TEST_CASE("Paimon distinguishes statement floors regardless of the last register
   CHECK(provider.outstanding() == 0);
 }
 
+TEST_CASE("Paimon protects unreturned scan pools during layout construction",
+          "[paimon_append_plan]")
+{
+  namespace sm = sirius::scan_manager;
+  using budget = paimon_query_budget;
+  // Both pools shrink from 8 to 4. The larger layout can use 20 when
+  // built first, or 22 after its peer returns 4 and retains 2. The
+  // original zero-layout control leaves 24. Neither may borrow future refunds.
+  bool const large_first = GENERATE(false, true);
+  uint64_t const small   = GENERATE(0, 2);
+  uint64_t const peak    = GENERATE(20, 21, 22, 23, 24, 25);
+  CAPTURE(large_first, small, peak);
+  bool const fits         = peak <= (large_first ? 20 : 24 - small);
+  constexpr uint64_t host = 32;
+  sm::test::test_reservation_provider provider;
+  provider.grant_bytes = host;
+  std::array<std::shared_ptr<void const>, 2> layouts;
+  {
+    sm::preparation_ledger ledger(provider);
+    std::array envelope{sm::scan_envelope{{}, {host}, true}};
+    REQUIRE(ledger.admit(envelope, sm::memory_space_id(cucascade::memory::Tier::HOST, 0)).deferred);
+    budget query(host, {16, 16, 16, 16, 16}, {{8, 16, 16}, {8, 16, 16}});
+    query.prepare(ledger);
+    std::array<std::shared_ptr<void>, 2> pools;
+    auto bind = [&](size_t slot) {
+      pools[slot] = query.reserve_pool(slot, 8);
+      query.shrink_pool(slot, 4);
+      auto bytes = slot ? peak : small;
+      if (bytes) layouts[slot] = query.reserve_resident(slot, bytes);
+      query.register_plan(slot, {8, 1, 8, 1, slot ? 6 : small});
+    };
+    auto both = [&] {
+      bind(large_first ? 1 : 0);
+      bind(large_first ? 0 : 1);
+    };
+    if (fits) {
+      both();
+      query.require_ready();
+      auto gate = std::make_shared<sm::preparation_gate>();
+      query.bind_wakeup(sm::preparation_wakeup{gate});
+      auto a = query.reserve_group(0, 8, 1);
+      auto b = query.reserve_group(1, 8, 1);
+      REQUIRE(a);
+      REQUIRE(b);
+      budget::notify_started(a);
+      budget::notify_started(b);
+      query.cancel();
+      budget::notify_finished(a);
+      budget::notify_finished(b);
+    } else {
+      refuses(paimon_refusal::limit, both, "layout peak exceeds host grant");
+      query.cancel();
+    }
+    REQUIRE_THROWS_AS(query.require_ready(), std::system_error);
+    REQUIRE_THROWS_AS(query.reserve_group(0, 1, 1), std::system_error);
+  }
+  CHECK(provider.outstanding() == ((!large_first && small) || fits ? 1 : 0));
+  layouts = {};
+  CHECK(provider.outstanding() == 0);
+}
+
 TEST_CASE("Paimon protects progress and shares spare capacity across two scans",
           "[paimon_append_plan]")
 {
