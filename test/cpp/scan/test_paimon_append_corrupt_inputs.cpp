@@ -652,6 +652,83 @@ TEST_CASE("Paimon preserves corrupt input failures through later refusals and re
 }
 
 #if defined(SIRIUS_PAIMON_SPLIT_DESCRIPTOR)
+TEST_CASE("Paimon charges live file mappings once across two scans",
+          "[paimon_append_plan][paimon_descriptor]")
+{
+  namespace sm = sirius::scan_manager;
+  using namespace paimon_parquet;
+  bool const reverse    = GENERATE(false, true);
+  bool const short_host = GENERATE(false, true);
+  CAPTURE(reverse, short_host);
+  planner p;
+  auto const pool = p.env.limits.max_pool_bytes;
+  auto const host = 2 * pool;
+  sm::test::test_reservation_provider provider;
+  provider.grant_bytes = host;
+  std::shared_ptr<append_split const> delayed;
+  {
+    sm::preparation_ledger ledger(provider);
+    std::array envelope{sm::scan_envelope{{}, {host}, true}};
+    REQUIRE(ledger.admit(envelope, sm::memory_space_id(cucascade::memory::Tier::HOST, 0)).deferred);
+    paimon_query_budget query(host, {8, 8, 8, 8, 8}, {{pool, host, 1}, {pool, host, 1}});
+    query.prepare(ledger);
+    std::array<std::shared_ptr<paimon_append_plan const>, 2> plans;
+    std::array<uint64_t, 2> retained{}, extra{};
+    for (size_t step = 0; step < plans.size(); ++step) {
+      auto const slot    = reverse ? 1 - step : step;
+      auto ids           = slot ? std::vector<int32_t>{1, 0} : std::vector<int32_t>{0};
+      p.metadata.options = {{"source.split.target-size", "1"},
+                            {"source.split.open-file-cost", "1"}};
+      p.env.reserve_pool = [&](uint64_t bytes) { return query.reserve_pool(slot, bytes); };
+      p.env.shrink_pool  = [&](uint64_t bytes) {
+        retained[slot] = bytes;
+        query.shrink_pool(slot, bytes);
+      };
+      auto const& plan = plans[slot] = p.run(ids);
+      REQUIRE(plan->raw_splits.size() == 2);
+      REQUIRE(plan->splits.size() == 2);
+      auto const sdk = plan->pool_usage().current_bytes;
+      REQUIRE(retained[slot] >= sdk);
+      extra[slot] = retained[slot] - sdk;
+      // Independent lower bound. Even the elements alone outlive the SDK scan.
+      uint64_t minimum = 0;
+      for (auto const& s : plan->raw_splits) {
+        REQUIRE(s->files.size() == 1);
+        auto const& f = s->files.front();
+        REQUIRE(f.mapping.size() == ids.size());
+        REQUIRE(f.path.size() > sizeof(std::string));
+        minimum += sizeof(file) + f.path.size() + 1 + s->fields.size() * sizeof(field) +
+                   f.mapping.size() * sizeof(mapped_field);
+        CHECK(plan->splits.at(s->split_index).files.data() == s->files.data());
+      }
+      INFO("fields=" << ids.size() << " sdk=" << sdk << " extra=" << extra[slot]
+                     << " minimum=" << minimum);
+      CHECK(extra[slot] >= minimum);
+    }
+    CHECK(extra[1] > extra[0]);
+    auto const available = host - retained[0] - retained[1];
+    REQUIRE(available > 1);
+    auto const first = reverse ? 1u : 0u;
+    query.register_plan(first, {1, 1, 1, 1});
+    auto const floor = available - 1 + short_host;
+    if (short_host) {
+      REQUIRE_THROWS_AS(query.register_plan(1 - first, {floor, 1, floor, 1}),
+                        paimon_query_floor_error);
+      REQUIRE_THROWS_AS(query.require_ready(), std::system_error);
+    } else {
+      query.register_plan(1 - first, {floor, 1, floor, 1});
+      query.require_ready();
+      delayed = plans[1]->raw_splits.back();
+    }
+  }
+  CHECK(provider.outstanding() == (short_host ? 0 : 1));
+  if (delayed) {
+    CHECK(delayed->files.front().mapping.size() == 2);
+    delayed.reset();
+    CHECK(provider.outstanding() == 0);
+  }
+}
+
 TEST_CASE("Paimon charges retained file predicates to disjoint statement pool grants",
           "[paimon_append_plan][paimon_descriptor]")
 {
