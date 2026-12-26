@@ -18,6 +18,7 @@ from run_paimon_sdk_tests import (
     DESCRIPTOR_CASES,
     MOR_POLICY_CASES,
     NATIVE_CASES,
+    NATIVE_SIGNED_CASES,
     GROUPS,
     CASES,
     HISTORY_CASES,
@@ -555,7 +556,9 @@ if (mode == "exit" and not listing) or (mode=="discovery-exit" and listing) or (
                 names["[paimon_sql_policy]"].extend(sorted(SESSION_REQUIRED))
             names["[paimon_e2e]"] = sorted(CASES)
             names["[paimon_e2e_history]"] = sorted(HISTORY_CASES)
-            names[SIGNED_SQL] = sorted(SIGNED_CASES)
+            names[SIGNED_SQL] = sorted(
+                NATIVE_SIGNED_CASES if "--read-plan" in options else SIGNED_CASES
+            )
             if omit:
                 tag, fragment = omit
                 selected = names[f"[{tag}]"]
@@ -742,6 +745,10 @@ if (mode == "exit" and not listing) or (mode=="discovery-exit" and listing) or (
             with self.subTest(component=component):
                 self.run_driver("stock", component=component)
 
+        self.run_driver(
+            "stock", component="append", omit=("paimon_append", "projected chunks stay")
+        )
+
     def test_required_native_cases(self):
         for tag, fragment in (
             ("paimon_append_plan", "budget coordinator"),
@@ -751,6 +758,9 @@ if (mode == "exit" and not listing) or (mode=="discovery-exit" and listing) or (
             ("paimon_sql_policy", "resources"),
             ("paimon_signed_capabilities", "statement floor"),
             ("paimon_signed_capabilities", "MOR value pushdown"),
+            ("paimon_append", "projected chunks stay"),
+            ("paimon_append", "DV compaction accounts"),
+            ("paimon_signed_sql", "HOST admission waits"),
             ("paimon_append", "DV pruning fits"),
             ("paimon_admission_failure", None),
             ("paimon_limit_fanout", None),

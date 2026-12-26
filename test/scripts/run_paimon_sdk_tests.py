@@ -56,6 +56,7 @@ DESCRIPTOR_CASES = {
 COMPONENT_CASES = {
     "append": {
         "paimon_append": {
+            "Paimon projected chunks stay between the leading magic and the serialized footer",
             "Paimon append prunes Parquet row groups and applies reader pushdown filters safely",
             "Paimon mapped append decodes writer names and synthesizes only explicit constants",
             "Adaptive Paimon claims respect skew, envelope, grant pressure and observed work",
@@ -103,6 +104,7 @@ NATIVE_CASES = {
         "Paimon retries only before the scheduled append take",
         "Paimon retries only before taking the scheduled MOR input",
         "Paimon retries only before taking the scheduled DV input",
+        "Paimon DV compaction accounts for temporary storage within retired decode space",
         "Paimon DV pruning fits both mask allocations before scheduled decode",
         "Paimon binds DV scratch per original file before registration",
     },
@@ -163,6 +165,9 @@ SESSION_REQUIRED = {
 }
 SIGNED_SQL = "[paimon_signed_sql]"
 SIGNED_CASES = {"Bound Paimon joins keep their original rows or fail before execution"}
+NATIVE_SIGNED_CASES = SIGNED_CASES | {
+    "Paimon HOST admission waits outside the execution slot"
+}
 
 ORACLE_CASES = {
     "Paimon SDK copies append rows at the bound snapshot before closing the reader",
@@ -388,7 +393,8 @@ def main():
             if args.read_plan:
                 policy.update(MOR_POLICY_CASES)
         groups["policy"] = ("[paimon_sql_policy]", len(policy), policy)
-        groups["signed-sql"] = (SIGNED_SQL, len(SIGNED_CASES), SIGNED_CASES)
+        signed = NATIVE_SIGNED_CASES if args.read_plan else SIGNED_CASES
+        groups["signed-sql"] = (SIGNED_SQL, len(signed), signed)
     keyed_env = {}
     if args.read_plan and args.sql_policy == "session":
         keyed_db = os.environ.get("SIRIUS_PAIMON_KEYED_DB")
