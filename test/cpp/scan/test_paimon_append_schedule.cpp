@@ -206,7 +206,7 @@ TEST_CASE("Paimon adaptive source retries a smaller group before the minimum or 
   hooks.window   = 2;
   uint64_t floor = 0, sum = 0;
   for (auto const& file : f.split->files) {
-    auto cost = parquet.file_size + footer_allowance(parquet, f.limits);
+    auto cost = file.file_size + footer_allowance(file, f.limits);
     floor     = std::max(floor, cost);
     sum += cost;
   }
