@@ -34,6 +34,7 @@
 #include <duckdb/parser/expression/subquery_expression.hpp>
 #include <duckdb/parser/parsed_expression_iterator.hpp>
 #include <duckdb/parser/parser.hpp>
+#include <duckdb/parser/query_node/recursive_cte_node.hpp>
 #include <duckdb/parser/query_node/select_node.hpp>
 #include <duckdb/parser/statement/copy_statement.hpp>
 #include <duckdb/parser/statement/prepare_statement.hpp>
@@ -46,6 +47,8 @@
 #include <algorithm>
 #include <functional>
 #include <stdexcept>
+#include <utility>
+#include <vector>
 
 namespace sirius::transparent {
 namespace {
@@ -59,11 +62,26 @@ struct paimon_syntax {
   bool unknown                   = false;
 
   struct scope {
-    duckdb::QueryNode& node;
-    scope const* parent;
+    duckdb::CommonTableExpressionMap& definitions;
+    scope* parent;
+    std::vector<bool> referenced;
+
+    bool reference(duckdb::Identifier const& name)
+    {
+      for (auto* current = this; current; current = current->parent) {
+        auto const& entries = current->definitions.map;
+        auto it             = entries.find(name);
+        if (it == entries.end()) continue;
+        auto index = static_cast<size_t>(it - entries.begin());
+        if (index >= current->referenced.size()) continue;
+        current->referenced[index] = true;
+        return true;
+      }
+      return false;
+    }
   };
 
-  void inspect(duckdb::SQLStatement& statement, scope const* parent = nullptr)
+  void inspect(duckdb::SQLStatement& statement, scope* parent = nullptr)
   {
     using namespace duckdb;
     QueryNode* root = nullptr;
@@ -74,7 +92,41 @@ struct paimon_syntax {
     else if (statement.type == StatementType::PREPARE_STATEMENT)
       return inspect(*statement.Cast<PrepareStatement>().statement);
     if (!root) return;
-    scope local{*root, parent};
+    // DuckDB's visitor includes unused WITH definitions. Only opaque fallback
+    // needs a private syntax tree to separate them. Nested scopes share it.
+    if (!context || root->cte_map.map.empty()) return inspect_body(root, parent);
+    if (parent) return inspect_query(root, parent);
+    auto copy = root->Copy();
+    inspect_query(copy.get(), nullptr);
+  }
+
+  void inspect_query(duckdb::QueryNode* root, scope* parent)
+  {
+    if (root->cte_map.map.empty()) return inspect_body(root, parent);
+    duckdb::CommonTableExpressionMap definitions;
+    std::swap(definitions.map, root->cte_map.map);
+    auto& entries = definitions.map;
+    scope local{definitions, parent, std::vector<bool>(entries.size())};
+    inspect_body(root, &local);
+    // A CTE sees only earlier definitions. Pop before visiting so self and
+    // forward references cannot hide a view. Visit shared definitions once.
+    for (auto it = entries.rbegin(); it != entries.rend(); ++it) {
+      auto* body      = it->second->query_node.get();
+      bool const used = local.referenced.back();
+      // Only the recursive term can see its own binding.
+      if (used && body && body->type == duckdb::QueryNodeType::RECURSIVE_CTE_NODE) {
+        auto& recursive = body->Cast<duckdb::RecursiveCTENode>();
+        inspect_query(recursive.right.get(), &local);
+        body = recursive.left.get();
+      }
+      local.referenced.pop_back();
+      if (used && body) inspect_query(body, &local);
+    }
+  }
+
+  void inspect_body(duckdb::QueryNode* root, scope* parent)
+  {
+    using namespace duckdb;
     // A positive WHERE expression cannot be referenced as a SELECT alias.
     // Track negation locally in this filter. Other expressions can be
     // substituted below NOT by alias expansion during binding.
@@ -86,7 +138,7 @@ struct paimon_syntax {
       if (!expr) return;
       if (expr->GetExpressionClass() == ExpressionClass::SUBQUERY) {
         auto& subquery = expr->Cast<SubqueryExpression>().SubqueryMutable();
-        if (subquery) inspect(*subquery, &local);
+        if (subquery) inspect(*subquery, parent);
       }
       // Operators and ordinary functions can both resolve to macros.
       // Resolve catalog kinds, without invoking the binder or the scan.
@@ -121,31 +173,6 @@ struct paimon_syntax {
     auto visit = [&](unique_ptr<ParsedExpression>& expr) {
       inspect_expression(inspect_expression, expr, expr.get() == where);
     };
-    auto catalog_relation = [&](BaseTableRef const& table) {
-      return context &&
-             Catalog::GetEntry(*context,
-                               EntryLookupInfo(CatalogType::TABLE_ENTRY, table.GetQualifiedName()),
-                               OnEntryNotFound::RETURN_NULL);
-    };
-    // DuckDB visits the WITH bodies with the same callback as the main query.
-    // A body can see earlier CTEs, but its own name or a later one may bind a
-    // view instead. An unused scan can then make the syntax count look right.
-    if (context) {
-      auto const& ctes = root->cte_map.map;
-      for (auto it = ctes.begin(); it != ctes.end(); ++it) {
-        if (!it->second->query_node) continue;
-        ParsedExpressionIterator::EnumerateQueryNodeChildren(
-          *it->second->query_node,
-          [](unique_ptr<ParsedExpression>&) {},
-          [&](TableRef& ref) {
-            if (ref.type != TableReferenceType::BASE_TABLE) return;
-            auto& table = ref.Cast<BaseTableRef>();
-            auto target = ctes.find(table.Table());
-            // Nested or unused definitions can reuse names harmlessly.
-            if (target != ctes.end() && target >= it && catalog_relation(table)) unknown = true;
-          });
-      }
-    }
     ParsedExpressionIterator::EnumerateQueryNodeChildren(*root, visit, [&](TableRef& ref) {
       if (ref.type == TableReferenceType::BASE_TABLE) {
         auto& table      = ref.Cast<BaseTableRef>();
@@ -154,13 +181,7 @@ struct paimon_syntax {
           unknown = true;
           return;
         }
-        if (root->cte_map.map.contains(table.Table())) return;
-        auto outer = parent;
-        while (outer && !outer->node.cte_map.map.contains(table.Table()))
-          outer = outer->parent;
-        // A name in an enclosing WITH may also resolve to a view inside
-        // its own definition. Syntax alone cannot distinguish that case.
-        if (!outer || catalog_relation(table)) unknown = true;
+        if (!parent || !parent->reference(table.Table())) unknown = true;
       }
       if (ref.type != TableReferenceType::TABLE_FUNCTION) return;
       auto& fn = ref.Cast<TableFunctionRef>().function;
