@@ -31,6 +31,7 @@
 #include <cucascade/memory/reservation_aware_resource_adaptor.hpp>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -91,6 +92,18 @@ class gpu_pipeline_task_local_state : public sirius_pipeline_task_local_state {
 
   /// Number of times this task has been retried due to OOM (0 = first attempt).
   uint32_t retry_count = 0;
+  // A reservation miss returns this same unconsumed task to the scheduler.
+  struct admission_ticket {
+    admission_ticket(uint64_t n, std::chrono::steady_clock::time_point s) : number(n), since(s) {}
+    uint64_t number;
+    std::chrono::steady_clock::time_point since;
+    mutable std::atomic<uint32_t> reparks{0};
+    mutable uint64_t active_handoff{0};
+  };
+  std::shared_ptr<admission_ticket const> paimon_ticket;
+  uint64_t paimon_tried_devices               = 0;
+  static constexpr uint32_t kMaxHandoffYields = 2;
+  uint32_t handoff_yields                     = 0;
   /// Task ID of the original (non-retried) task; only meaningful when retry_count > 0.
   std::optional<uint64_t> original_task_id = std::nullopt;
 
@@ -191,6 +204,9 @@ class gpu_pipeline_task : public sirius_pipeline_itask {
    * @param stream CUDA stream used for device memory operations and kernel launches
    */
   void execute(::cuda::stream_ref stream) override;
+
+  /// On the first miss only, redirect a fresh round-robin scan to an admitted peer.
+  bool redirect_append_scan(int current, std::vector<int> const& admitted);
 
   /**
    * @brief Get the preferred GPU device ID for this task.

@@ -19,10 +19,9 @@
 // Turning a set of parquet row-group slices into a cudf table, by whichever
 // route the backend serving them prefers.
 //
-// Kept in a neutral header (like row_group_metadata.hpp) so the scan operator
-// and the io benchmarks can share it without either depending on the other's
-// headers -- parquet_gpu_ingestible.hpp pulls in DuckDB, which a benchmark has
-// no business including.
+// Kept in a neutral header (like row_group_metadata.hpp) so the table scan
+// operator, native Paimon GPU scan, and the I/O benchmarks can share it without
+// pulling in DuckDB headers via parquet_gpu_ingestible.hpp.
 
 #include <cudf/io/experimental/hybrid_scan.hpp>
 #include <cudf/io/parquet.hpp>
@@ -36,8 +35,10 @@
 
 #include <cucascade/cudf/datasource.hpp>
 
+#include <chrono>
 #include <memory>
 #include <span>
+#include <stop_token>
 #include <vector>
 
 namespace sirius::op::scan {
@@ -83,6 +84,22 @@ class column_chunk_range_cache {
   std::unique_ptr<cudf::io::parquet::experimental::hybrid_scan_reader> _reader;
 };
 
+/// Optional diagnostic for a single materialization call:
+///   - @c issued, @c joined, and @c device_read_bytes are populated only on the
+///     @c bulk route (where vectored device reads complete before decode begins).
+///     They remain zero/default on the @c general route (which interleaves I/O
+///     and decode inside @c cudf::io::read_parquet) and on all-pruned or
+///     constant-only batches that read zero physical column chunks.
+///   - @c decode_begin is stamped immediately before @c materialize_all_columns
+///     (@c bulk), before @c cudf::io::read_parquet (@c general), or by the
+///     caller when synthesizing an all-pruned empty table or constant-only
+///     projection; @c retired is stamped by the caller once stream work joins.
+struct parquet_read_metrics {
+  using clock = std::chrono::steady_clock;
+  clock::time_point issued{}, joined{}, decode_begin{}, retired{};
+  std::size_t device_read_bytes{};
+};
+
 /// Materialize @p sources into one table.
 ///
 /// Takes one of two routes, picked from what the backend says it wants:
@@ -115,6 +132,14 @@ class column_chunk_range_cache {
   std::span<std::vector<cudf::io::text::byte_range_info> const> ranges,
   ::cuda::stream_ref stream,
   ::cuda::mr::device_resource_ref mr);
+[[nodiscard]] std::unique_ptr<cudf::table> materialize_parquet_profiled(
+  std::span<parquet_source const> sources,
+  cudf::io::parquet_reader_options const& options,
+  std::span<std::vector<cudf::io::text::byte_range_info> const> ranges,
+  ::cuda::stream_ref stream,
+  ::cuda::mr::device_resource_ref mr,
+  parquet_read_metrics* metrics,
+  std::stop_token stop = {});
 
 /// Whether @c materialize_parquet would take the bulk route for @p sources and
 /// @p options.  Exposed so a caller can decide *before* paying to build the

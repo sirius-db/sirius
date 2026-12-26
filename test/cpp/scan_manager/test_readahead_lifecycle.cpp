@@ -482,6 +482,34 @@ TEST_CASE("teardown does not wait out the drain on a gate that never armed",
   CHECK(std::chrono::steady_clock::now() - before < std::chrono::milliseconds{150});
 }
 
+TEST_CASE("stop interrupts an idle-polling eager worker without waiting out 10 ms",
+          "[scan_manager][readahead]")
+{
+  single_scan_query query;
+  auto sm = make_event_publisher();
+  readahead_scan_manager m{*sm, 4};
+  m.prepare_for_query(query.get());
+  m.start();
+
+  // Wait until the worker has entered at least one idle poll on the open operator.
+  auto const wait_deadline = std::chrono::steady_clock::now() + std::chrono::seconds{2};
+  while (m.counters().idle_polls.load(std::memory_order_relaxed) == 0 &&
+         std::chrono::steady_clock::now() < wait_deadline) {
+    std::this_thread::yield();
+  }
+  REQUIRE(m.counters().idle_polls.load(std::memory_order_relaxed) >= 1);
+  // Let the worker enter wait_for(k_idle_wait) after releasing the gate ticket.
+  std::this_thread::sleep_for(std::chrono::microseconds{200});
+
+  auto const before = std::chrono::steady_clock::now();
+  m.stop();
+  auto const elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
+    std::chrono::steady_clock::now() - before);
+  INFO("stop() elapsed_us=" << elapsed.count());
+  CHECK(elapsed < std::chrono::milliseconds{5});
+  CHECK_FALSE(m.is_running());
+}
+
 TEST_CASE("update is safe on a manager that was never started", "[scan_manager][readahead]")
 {
   auto sm = make_event_publisher();

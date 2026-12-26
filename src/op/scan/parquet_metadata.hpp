@@ -24,9 +24,11 @@
 #include <cucascade/cudf/datasource.hpp>
 #include <cucascade/io/types.hpp>
 
+#include <chrono>
 #include <cstddef>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <stop_token>
 #include <string>
 #include <utility>
@@ -98,15 +100,24 @@ struct parquet_metadata_resolution {
   std::string identity;
 };
 
+struct parquet_footer_timing {
+  std::chrono::steady_clock::duration fetch{}, parse{};
+  size_t loads{};
+};
+
 // The three footer producers must publish the same complete evidence. Cache hits
-// return the very same record, including the original serialized schema.
+// return the very same record, including the original serialized schema. When
+// the caller has already validated the 8-byte trailer (`known_footer_bytes`),
+// an uncached load fetches the footer body directly without re-reading the trailer.
 parquet_metadata_resolution resolve_parquet_metadata_with_identity(
   cucascade::io::datasource& source,
   scan_contract_id contract,
   std::string const& identity,
   cudf::io::parquet_reader_options const& options,
-  bool* cache_hit      = nullptr,
-  std::stop_token stop = {});
+  bool* cache_hit                               = nullptr,
+  std::stop_token stop                          = {},
+  parquet_footer_timing* timing                 = nullptr,
+  std::optional<std::size_t> known_footer_bytes = std::nullopt);
 
 std::shared_ptr<parquet_metadata> resolve_parquet_metadata(
   cucascade::io::datasource& source,

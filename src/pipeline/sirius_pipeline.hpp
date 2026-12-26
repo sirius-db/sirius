@@ -184,6 +184,15 @@ class sirius_pipeline : public std::enable_shared_from_this<sirius_pipeline> {
   [[nodiscard]] sirius::query_id_t get_query_id() const noexcept { return query_id_; }
   //! Returns the parent pipelines (pipelines that depend on this pipeline)
   std::vector<sirius_pipeline*> get_parents() const;
+  //! Whether work from this producer can unblock a downstream join build or full barrier.
+  //! Safe to call concurrently from executor/admission threads once pipeline graph construction
+  //! and port wiring have completed before execution starts (topology edges are immutable during
+  //! execution, while dynamic pipeline completion predicates use atomic loads).
+  [[nodiscard]] bool feeds_join() const;
+  //! Whether an exhausted inline LIMIT covers this pipeline or all consumers at its first fork.
+  //! Safe to call concurrently during execution under the same immutable-topology contract;
+  //! inline LIMIT exhaustion is observed through atomic loads.
+  [[nodiscard]] bool feeds_exhausted_limit() const;
 
   std::vector<op::sirius_physical_operator*> get_output_consumers() const;
 

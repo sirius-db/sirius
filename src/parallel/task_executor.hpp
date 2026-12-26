@@ -37,6 +37,11 @@ class telemetry_context;
 
 namespace parallel {
 
+/// Drain a stopped dispatch queue. Dropping open GPU work must fail its
+/// query before the last task destructor can finalize its pipeline.
+void drain_stopped_tasks(exec::multi_index_priority_queue<itask>& queue,
+                         exec::query_lifecycle_registry& lifecycle);
+
 /**
  * @brief Abstract base class for all task executors.
  *
@@ -117,12 +122,12 @@ class itask_executor {
 
   /// Validate successful completion after publication settles. Never drops queued execution
   /// tasks or waits for workers; the owner uses the lifecycle work barrier afterward.
-  void validate_query_empty(sirius::query_id_t query_id);
+  virtual void validate_query_empty(sirius::query_id_t query_id);
 
   /// Discard this query's queued pool callables after publication settles, without waiting.
   /// Accepted staging tasks stay queued for their manager to preserve readiness handoffs.
   /// The owner must wait for work leases before releasing query resources.
-  void discard_query_tasks(sirius::query_id_t query_id);
+  virtual void discard_query_tasks(sirius::query_id_t query_id);
 
  protected:
   /**
@@ -176,10 +181,8 @@ class itask_executor {
   virtual void on_stop() {}
 
   /**
-   * @brief Called from stop() after the thread pool has been stopped.
-   *
-   * Override for any final cleanup (e.g. destroying a CUDA stream in
-   * downgrade_executor).
+   * @brief Called after the manager has joined and workers are idle, both
+   * on stop and on whole-executor drain. A drain may restart the manager.
    */
   virtual void on_stopped() {}
 

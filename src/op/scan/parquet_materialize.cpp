@@ -37,6 +37,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <type_traits>
 #include <utility>
 
@@ -155,13 +156,21 @@ struct pending_fetch {
 };
 static_assert(std::is_nothrow_move_constructible_v<pending_fetch>);
 
+void check_read_stop(std::stop_token const& stop)
+{
+  if (stop.stop_requested())
+    throw std::system_error(std::make_error_code(std::errc::operation_canceled));
+}
+
 /// Start one logical vectored read of every column chunk of @p src into device
 /// memory.  The backend may serve it from cache or split it into physical reads.
 pending_fetch begin_fetch(parquet_source const& src,
                           cudf::io::parquet_reader_options const& options,
                           std::span<cudf::io::text::byte_range_info const> ranges,
                           ::cuda::stream_ref stream,
-                          ::cuda::mr::device_resource_ref mr)
+                          ::cuda::mr::device_resource_ref mr,
+                          parquet_read_metrics* metrics,
+                          std::stop_token stop)
 {
   // Derive the ranges when the caller did not already have them.  A caller that
   // fadvised this split does, and passing them avoids re-walking the footer.
@@ -192,6 +201,11 @@ pending_fetch begin_fetch(parquet_source const& src,
                            static_cast<std::uint8_t*>(out.chunks.buffers[i].data()));
   }
 
+  check_read_stop(stop);  // Allocating the destination buffers may have taken time.
+  if (metrics) {
+    if (!metrics->device_read_bytes) metrics->issued = parquet_read_metrics::clock::now();
+    metrics->device_read_bytes += out.requested;
+  }
   out.read = src.datasource->device_read_ranges_async(out.reads, stream);
   return out;
 }
@@ -274,16 +288,22 @@ std::unique_ptr<cudf::table> materialize_bulk(
   cudf::io::parquet_reader_options const& options,
   std::span<std::vector<cudf::io::text::byte_range_info> const> ranges,
   ::cuda::stream_ref stream,
-  ::cuda::mr::device_resource_ref mr)
+  ::cuda::mr::device_resource_ref mr,
+  parquet_read_metrics* metrics,
+  std::stop_token stop)
 {
   drain_stream_for_cufile(sources, stream);
 
   if (sources.size() == 1) {
     // Single file: the single-source reader, whose chunk data is flat.
-    auto const& src   = sources.front();
-    auto const chunks = finish_fetch(begin_fetch(src, options, ranges_for(ranges, 0), stream, mr));
+    auto const& src = sources.front();
+    auto const chunks =
+      finish_fetch(begin_fetch(src, options, ranges_for(ranges, 0), stream, mr, metrics, stop));
 
+    if (metrics) metrics->joined = parquet_read_metrics::clock::now();
+    check_read_stop(stop);
     hybrid_scan_reader reader(*src.metadata, options);
+    if (metrics) metrics->decode_begin = parquet_read_metrics::clock::now();
     auto result =
       reader.materialize_all_columns(cudf::host_span<cudf::size_type const>(
                                        src.row_group_indices.data(), src.row_group_indices.size()),
@@ -326,7 +346,9 @@ std::unique_ptr<cudf::table> materialize_bulk(
     if (!failures.any()) {
       try {
         for (auto j = fetches.size(); j < sources.size() && j - i < max_pending_fetches; ++j) {
-          fetches.push_back(begin_fetch(sources[j], options, ranges_for(ranges, j), stream, mr));
+          if (stop.stop_requested()) break;  // Drain issued reads before reporting cancellation.
+          fetches.push_back(
+            begin_fetch(sources[j], options, ranges_for(ranges, j), stream, mr, metrics, stop));
         }
       } catch (...) {
         failures.note(fetches.size(), std::current_exception());
@@ -344,10 +366,13 @@ std::unique_ptr<cudf::table> materialize_bulk(
     }
   }
   failures.rethrow_if_any();
+  if (metrics) metrics->joined = parquet_read_metrics::clock::now();
+  check_read_stop(stop);
 
   cudf::io::parquet::experimental::hybrid_scan_multifile reader(
     cudf::host_span<cudf::io::parquet::FileMetaData const>(metadatas.data(), metadatas.size()),
     options);
+  if (metrics) metrics->decode_begin = parquet_read_metrics::clock::now();
   auto result = reader.materialize_all_columns(
     cudf::host_span<std::vector<cudf::size_type> const>(rg_per_src.data(), rg_per_src.size()),
     cudf::host_span<cudf::device_span<std::uint8_t const> const>(spans.data(), spans.size()),
@@ -361,7 +386,8 @@ std::unique_ptr<cudf::table> materialize_bulk(
 std::unique_ptr<cudf::table> materialize_general(std::span<parquet_source const> sources,
                                                  cudf::io::parquet_reader_options const& options,
                                                  ::cuda::stream_ref stream,
-                                                 ::cuda::mr::device_resource_ref mr)
+                                                 ::cuda::mr::device_resource_ref mr,
+                                                 parquet_read_metrics* metrics)
 {
   std::vector<std::unique_ptr<cudf::io::datasource>> cudf_sources;
   std::vector<cudf::io::parquet::FileMetaData> metadatas;
@@ -384,6 +410,7 @@ std::unique_ptr<cudf::table> materialize_general(std::span<parquet_source const>
     opts.set_row_groups(std::move(rg_per_src));
   }
 
+  if (metrics) metrics->decode_begin = parquet_read_metrics::clock::now();
   auto [table, _] =
     cudf::io::read_parquet(std::move(cudf_sources), std::move(metadatas), opts, stream, mr);
   return std::move(table);
@@ -422,11 +449,25 @@ std::unique_ptr<cudf::table> materialize_parquet(
   ::cuda::stream_ref stream,
   ::cuda::mr::device_resource_ref mr)
 {
+  return materialize_parquet_profiled(sources, options, ranges, stream, mr, nullptr);
+}
+
+std::unique_ptr<cudf::table> materialize_parquet_profiled(
+  std::span<parquet_source const> sources,
+  cudf::io::parquet_reader_options const& options,
+  std::span<std::vector<cudf::io::text::byte_range_info> const> ranges,
+  ::cuda::stream_ref stream,
+  ::cuda::mr::device_resource_ref mr,
+  parquet_read_metrics* metrics,
+  std::stop_token stop)
+{
+  if (metrics) *metrics = {};
   if (sources.empty()) { return nullptr; }
+  check_read_stop(stop);
   if (prefers_bulk_materialize(sources, options)) {
-    return materialize_bulk(sources, options, ranges, stream, mr);
+    return materialize_bulk(sources, options, ranges, stream, mr, metrics, stop);
   }
-  return materialize_general(sources, options, stream, mr);
+  return materialize_general(sources, options, stream, mr, metrics);
 }
 
 }  // namespace sirius::op::scan

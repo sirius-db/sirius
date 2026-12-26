@@ -31,6 +31,14 @@ endif()
 if(NOT SIRIUS_BUILD_SHARED AND NOT SIRIUS_BUILD_STATIC)
   message(FATAL_ERROR "Enable at least one Sirius library output")
 endif()
+option(SIRIUS_PAIMON_NATIVE_SCAN
+       "Enable native Paimon Append using physical read plans" OFF)
+option(SIRIUS_PAIMON_DV "Enable native Paimon deletion vectors" OFF)
+option(SIRIUS_PAIMON_MOR "Enable native Paimon merge-on-read" OFF)
+if((SIRIUS_PAIMON_DV OR SIRIUS_PAIMON_MOR) AND NOT SIRIUS_PAIMON_NATIVE_SCAN)
+  message(FATAL_ERROR "Paimon DV and MOR require SIRIUS_PAIMON_NATIVE_SCAN")
+endif()
+
 option(SIRIUS_BUILD_TESTS "Build Sirius C++ tests" OFF)
 option(
   SIRIUS_DISTRIBUTION_DEFAULTS

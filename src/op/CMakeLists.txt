@@ -63,6 +63,7 @@ target_sources(
           scan/field_id_mapping.cpp
           scan/arrow_materializer.cpp
           scan/parquet_materialize.cpp
+          scan/paimon/append_decoder.cpp
           scan/duckdb_native_gpu_ingestible.cpp
           scan/table_scan/owned_arrow_scan.cpp
           scan/table_scan/split_validation.cpp
@@ -146,3 +147,30 @@ target_sources(
           scan/equality_delete_mask.cu)
 
 add_subdirectory(scan/arrow)
+
+if(SIRIUS_PAIMON_NATIVE_SCAN)
+  if(NOT SIRIUS_ENABLE_PAIMON_SDK OR NOT SIRIUS_PAIMON_SPLIT_DESCRIPTOR)
+    message(FATAL_ERROR "Native Paimon Append requires a physical read plan")
+  endif()
+  set(_paimon_required paimon_append_plan.hpp paimon_append_plan.cpp paimon_split.hpp)
+  if(SIRIUS_PAIMON_DV)
+    list(APPEND _paimon_required sdk_deletion_vectors.hpp deletion_visibility.hpp)
+  endif()
+  if(SIRIUS_PAIMON_MOR)
+    list(APPEND _paimon_required sdk_merge_decode.hpp sdk_merge_plan.hpp merge_group.hpp)
+  endif()
+  foreach(_file IN LISTS _paimon_required)
+    if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/scan/paimon/${_file}")
+      message(FATAL_ERROR "Missing requested Paimon implementation: ${_file}")
+    endif()
+  endforeach()
+  target_sources(sirius_objects PRIVATE scan/paimon/append_scan.cpp)
+  set_property(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/scan/paimon/append_scan.cpp"
+               TARGET_DIRECTORY sirius_objects APPEND PROPERTY
+               INCLUDE_DIRECTORIES "${SIRIUS_PAIMON_ARROW_INCLUDE_DIR}")
+  foreach(_feature NATIVE_SCAN DV MOR)
+    if(SIRIUS_PAIMON_${_feature})
+      target_compile_definitions(sirius_objects PRIVATE SIRIUS_PAIMON_${_feature}=1)
+    endif()
+  endforeach()
+endif()

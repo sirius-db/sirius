@@ -439,7 +439,7 @@ std::pair<sirius::query_id_t, exec::queue_priority> request_keys_for(
 
 }  // namespace
 
-void task_creator::reschedule(std::unique_ptr<parallel::itask> task)
+void task_creator::reschedule(std::unique_ptr<parallel::itask>&& task)
 {
   if (!_task_scheduler) { throw std::logic_error("creator has no scheduler for retry"); }
   _task_scheduler->schedule(std::move(task));
