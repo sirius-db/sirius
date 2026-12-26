@@ -199,6 +199,7 @@ TEST_CASE("Bound Paimon joins keep their original rows or fail before execution"
                 ", snapshot_from_id=2";
   auto same = source + ") AS t(amount,id)";
   fixture.run_ok("CREATE VIEW swapped AS SELECT amount" + same + " WHERE id = 10");
+  fixture.run_ok("CREATE TEMP TABLE sink(i BIGINT)");
   fixture.run_ok("SET gpu_execution=true");
   fixture.run_ok("SET enable_duckdb_fallback=true");
   auto context = con.context->registered_state->Get<duckdb::SiriusContext>("sirius_state");
@@ -343,7 +344,11 @@ TEST_CASE("Bound Paimon joins keep their original rows or fail before execution"
                     ") SELECT * FROM swapped) SELECT * FROM swapped",
                   {{"1"}});
     fallback_rows("WITH swapped AS (SELECT * FROM swapped) " + direct, {{"1"}});
+    fallback_rows("SELECT * FROM (WITH t AS (" + direct + ") SELECT * FROM t) s", {{"1"}});
     for (auto const& sql : {
+           "WITH d AS (INSERT INTO sink SELECT * FROM swapped RETURNING *) "
+           "SELECT * FROM (WITH unused AS (" +
+             direct + ") SELECT 1) s",
            "WITH swapped AS (SELECT * FROM swapped), unused AS (" + direct +
              ") SELECT * FROM swapped",
            "WITH x AS (SELECT * FROM swapped), swapped AS (" + direct + ") SELECT * FROM x",
