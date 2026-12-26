@@ -36,10 +36,13 @@
 #include <duckdb/parser/parser.hpp>
 #include <duckdb/parser/query_node/recursive_cte_node.hpp>
 #include <duckdb/parser/query_node/select_node.hpp>
+#include <duckdb/parser/query_node/set_operation_node.hpp>
 #include <duckdb/parser/statement/copy_statement.hpp>
 #include <duckdb/parser/statement/prepare_statement.hpp>
 #include <duckdb/parser/statement/select_statement.hpp>
 #include <duckdb/parser/tableref/basetableref.hpp>
+#include <duckdb/parser/tableref/joinref.hpp>
+#include <duckdb/parser/tableref/subqueryref.hpp>
 #include <duckdb/parser/tableref/table_function_ref.hpp>
 #include <duckdb/planner/operator/logical_copy_to_file.hpp>
 #include <duckdb/planner/operator/logical_get.hpp>
@@ -81,7 +84,7 @@ struct paimon_syntax {
     }
   };
 
-  void inspect(duckdb::SQLStatement& statement, scope* parent = nullptr)
+  void inspect(duckdb::SQLStatement& statement)
   {
     using namespace duckdb;
     QueryNode* root = nullptr;
@@ -94,37 +97,50 @@ struct paimon_syntax {
     if (!root) return;
     // DuckDB's visitor includes unused WITH definitions. Only opaque fallback
     // needs a private syntax tree to separate them. Nested scopes share it.
-    if (!context || root->cte_map.map.empty()) return inspect_body(root, parent);
-    if (parent) return inspect_query(root, parent);
+    if (!context) return inspect_body(root, nullptr, false);
+    if (root->type == QueryNodeType::SELECT_NODE && root->cte_map.map.empty()) {
+      auto const& from = root->Cast<SelectNode>().from_table;
+      if (from && from->type == TableReferenceType::TABLE_FUNCTION)
+        return inspect_body(root, nullptr, false);
+    }
     auto copy = root->Copy();
     inspect_query(copy.get(), nullptr);
   }
 
   void inspect_query(duckdb::QueryNode* root, scope* parent)
   {
-    if (root->cte_map.map.empty()) return inspect_body(root, parent);
+    if (root->cte_map.map.empty()) return inspect_body(root, parent, true);
     duckdb::CommonTableExpressionMap definitions;
     std::swap(definitions.map, root->cte_map.map);
     auto& entries = definitions.map;
     scope local{definitions, parent, std::vector<bool>(entries.size())};
-    inspect_body(root, &local);
+    inspect_body(root, &local, true);
     // A CTE sees only earlier definitions. Pop before visiting so self and
     // forward references cannot hide a view. Visit shared definitions once.
     for (auto it = entries.rbegin(); it != entries.rend(); ++it) {
-      auto* body      = it->second->query_node.get();
+      auto* body = it->second->query_node.get();
+      // DuckDB executes modifying CTEs and COPY even without a reference.
+      // Only read-only definitions can be skipped or used to prove fallback safe.
+      using duckdb::QueryNodeType;
+      if (!body || (body->type != QueryNodeType::SELECT_NODE &&
+                    body->type != QueryNodeType::SET_OPERATION_NODE &&
+                    body->type != QueryNodeType::RECURSIVE_CTE_NODE)) {
+        unknown = true;
+        return;
+      }
       bool const used = local.referenced.back();
       // Only the recursive term can see its own binding.
-      if (used && body && body->type == duckdb::QueryNodeType::RECURSIVE_CTE_NODE) {
+      if (used && body->type == QueryNodeType::RECURSIVE_CTE_NODE) {
         auto& recursive = body->Cast<duckdb::RecursiveCTENode>();
         inspect_query(recursive.right.get(), &local);
         body = recursive.left.get();
       }
       local.referenced.pop_back();
-      if (used && body) inspect_query(body, &local);
+      if (used) inspect_query(body, &local);
     }
   }
 
-  void inspect_body(duckdb::QueryNode* root, scope* parent)
+  void inspect_body(duckdb::QueryNode* root, scope* parent, bool private_copy)
   {
     using namespace duckdb;
     // A positive WHERE expression cannot be referenced as a SELECT alias.
@@ -138,7 +154,12 @@ struct paimon_syntax {
       if (!expr) return;
       if (expr->GetExpressionClass() == ExpressionClass::SUBQUERY) {
         auto& subquery = expr->Cast<SubqueryExpression>().SubqueryMutable();
-        if (subquery) inspect(*subquery, parent);
+        if (subquery) {
+          if (!private_copy)
+            inspect(*subquery);
+          else
+            inspect_query(subquery->node.get(), parent);
+        }
       }
       // Operators and ordinary functions can both resolve to macros.
       // Resolve catalog kinds, without invoking the binder or the scan.
@@ -173,7 +194,7 @@ struct paimon_syntax {
     auto visit = [&](unique_ptr<ParsedExpression>& expr) {
       inspect_expression(inspect_expression, expr, expr.get() == where);
     };
-    ParsedExpressionIterator::EnumerateQueryNodeChildren(*root, visit, [&](TableRef& ref) {
+    auto visit_ref = [&](TableRef& ref) {
       if (ref.type == TableReferenceType::BASE_TABLE) {
         auto& table      = ref.Cast<BaseTableRef>();
         auto const& name = table.GetQualifiedName();
@@ -192,7 +213,36 @@ struct paimon_syntax {
       } else {
         unknown = true;
       }
-    });
+    };
+    // The generic visitor flattens nested query blocks, including their WITH
+    // lists. Keep their scopes separate and let DuckDB visit the expressions.
+    if (private_copy && root->type == QueryNodeType::SET_OPERATION_NODE) {
+      for (auto& child : root->Cast<SetOperationNode>().children)
+        inspect_query(child.get(), parent);
+      ParsedExpressionIterator::EnumerateQueryNodeModifiers(*root, visit);
+      return;
+    }
+    if (private_copy && root->type == QueryNodeType::SELECT_NODE) {
+      auto& from = root->Cast<SelectNode>().from_table;
+      if (from &&
+          (from->type == TableReferenceType::SUBQUERY || from->type == TableReferenceType::JOIN)) {
+        auto inspect_from = [&](auto const& self, TableRef& ref) -> void {
+          if (ref.type == TableReferenceType::SUBQUERY) {
+            inspect_query(ref.Cast<SubqueryRef>().subquery->node.get(), parent);
+          } else if (ref.type == TableReferenceType::JOIN) {
+            auto& join = ref.Cast<JoinRef>();
+            self(self, *join.left);
+            self(self, *join.right);
+            visit(join.condition);
+          } else {
+            ParsedExpressionIterator::EnumerateTableRefChildren(ref, visit, visit_ref);
+          }
+        };
+        auto source = std::move(from);
+        inspect_from(inspect_from, *source);
+      }
+    }
+    ParsedExpressionIterator::EnumerateQueryNodeChildren(*root, visit, visit_ref);
   }
 };
 }  // namespace
