@@ -118,6 +118,7 @@ class FixtureTests(unittest.TestCase):
             .split("  schedule:", 1)[0]
         )
         patterns = re.findall(r'^      - "([^"]+)"$', paths, re.MULTILINE)
+        self.assertIn("test/cpp/scan/data/paimon/**", patterns)
         for name in (
             "test_paimon_resources.cpp",
             "test_paimon_signed_sql.cpp",
@@ -182,6 +183,7 @@ class FixtureTests(unittest.TestCase):
             write(
                 "test/scripts/run_paimon_sdk_tests.py",
                 "import os, sys; from pathlib import Path\n"
+                "assert Path(os.environ['SIRIUS_TEST_PROJECT_ROOT']) == Path.cwd()\n"
                 "if '--read-plan' in sys.argv:\n"
                 "    print(Path(os.environ['SIRIUS_PAIMON_KEYED_DB']).resolve())\n"
                 "else: print(sys.argv[3:])",
@@ -231,6 +233,7 @@ class FixtureTests(unittest.TestCase):
                                 "CONDA_PREFIX": str(ci_root),
                                 "PAIMON_REVISION": "sdk",
                                 "PAIMON_NATIVE": str(int(native)),
+                                "SIRIUS_TEST_PROJECT_ROOT": str(package),
                                 "SIRIUS_PAIMON_KEYED_DB": str(root / "shadow"),
                                 "RUNTIME_SHA": run("sha256sum", bundle)
                                 .decode()
@@ -350,7 +353,41 @@ class FixtureTests(unittest.TestCase):
                 )
             )
             script = fixture_script
+            # Standalone tests above use no native retry files. A full build
+            # must reject even a self-consistent inventory missing one input.
+            check(native=True)  # No scan directory on either runner.
+            scan = "test/cpp/scan/data/paimon"
+            for name in (
+                "dv-a",
+                "dv-b",
+                "dv-1536-1",
+                "dv-1792-1",
+                "dv-1792-8",
+                "mor-a",
+            ):
+                fixtures.append(f"{scan}/{name}.parquet")
+                write(fixtures[-1])
+            commit()
+            inventory.write_bytes(manifest())
+            check(native=True)
+            last = f"{scan}/mor-b.parquet"
+            write(last)
+            check(native=True)  # Untracked, present on only this runner.
+            commit()
+            check(native=True)  # The build inventory still has only six files.
+            fixtures.append(last)
+            inventory.write_bytes(manifest())
             check(database.resolve(), native=True)
+            extra = f"{scan}/unexpected.parquet"
+            write(extra)
+            check(native=True)
+            (source / extra).unlink()
+            write(last, "changed")
+            check(native=True)
+            inventory.write_bytes(manifest())
+            check(native=True)  # Even a matching manifest cannot admit a dirty tree.
+            (source / last).unlink()
+            check(native=True)
 
     def test_committed_keyed_fixtures(self):
         keyed_root = (

@@ -131,12 +131,26 @@ if [[ "$phase" == build || "$phase" == test ]]; then
   configs=(test/cpp/scan/memory.yaml test/cpp/integration/integration{,-2gpu}.yaml)
   sql=(src/planner/paimon_sql.{hpp,cpp})
   session=$(git ls-tree -r --name-only HEAD -- "${sql[@]}")
-  changes=$(git status --porcelain --untracked-files=all -- "${sql[@]}" src/transparent/plan_source_policy.hpp "${planner[@]}" "$planning" "$warehouse" "$keyed_root" "${configs[@]}")
+  inputs=("$warehouse")
+  # Only the full profile enables the DV and MOR retry readers. Check their
+  # fixed input names even if both jobs checked out the same incomplete tree.
+  if [[ ${PAIMON_NATIVE:-0} == 1 ]]; then
+    scan=test/cpp/scan/data/paimon
+    retry_files=("$scan"/{dv-a,dv-b,dv-1536-1,dv-1792-1,dv-1792-8,mor-a,mor-b}.parquet)
+    git ls-files --error-unmatch -- "${retry_files[@]}" >/dev/null
+    for file in "${retry_files[@]}"; do
+      if [[ ! -f "$file" || -L "$file" ]]; then
+        echo "Expected regular scan fixture: $file" >&2
+        exit 1
+      fi
+    done
+    inputs+=("$scan")
+  fi
+  changes=$(git status --porcelain --untracked-files=all -- "${sql[@]}" src/transparent/plan_source_policy.hpp "${planner[@]}" "$planning" "${inputs[@]}" "$keyed_root" "${configs[@]}")
   if [[ -n "$changes" ]]; then
     printf 'Unexpected SDK checkout changes:\n%s\n' "$changes" >&2
     exit 1
   fi
-  inputs=("$warehouse")
   if [[ -n "$native" ]]; then
     # Planning reads metadata, so even a missing Parquet file can go unnoticed.
     git ls-files --error-unmatch -- "${planner[@]}" >/dev/null
@@ -315,6 +329,9 @@ elif [[ "$phase" == test ]]; then
   test "$(cat "$runtime/sirius-revision.txt")" = "$(git rev-parse HEAD)"
   test "$(cat "$runtime/paimon-revision.txt")" = "$PAIMON_REVISION"
 
+  # Resolve fixtures in the checkout whose inventory just matched the build.
+  SIRIUS_TEST_PROJECT_ROOT=$(pwd -P)
+  export SIRIUS_TEST_PROJECT_ROOT
   executable="$runtime/bin/sirius_unittest"
   export SIRIUS_TEST_PAIMON_SDK_LIB_DIR="$runtime/lib"
   export LD_LIBRARY_PATH="$runtime/lib:$CONDA_PREFIX/lib:$CONDA_PREFIX/targets/x86_64-linux/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"

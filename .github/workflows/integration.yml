@@ -25,6 +25,7 @@ on:
       - "test/cpp/pipeline/test_oom_reschedule.cpp"
       - "test/cpp/unittest.cpp"
       - "test/cpp/scan/memory.yaml"
+      - "test/cpp/scan/data/paimon/**"
       - "test/cpp/integration/integration*.yaml"
       - "test/cpp/scan/*paimon*"
       - "test/cpp/scan/test_arrow_import_*.cpp"
@@ -225,7 +226,6 @@ jobs:
 
       - name: Verify and run Paimon-enabled Sirius tests
         env:
-          SIRIUS_TEST_PROJECT_ROOT: ${{ github.workspace }}
           RUNTIME_SHA: ${{ needs.build.outputs.runtime-sha }}
         run: bash test/scripts/paimon_sdk.sh test
 
