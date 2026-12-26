@@ -705,7 +705,27 @@ TEST_CASE("Paimon charges live file mappings once across two scans",
                      << " minimum=" << minimum);
       CHECK(extra[slot] >= minimum);
     }
-    CHECK(extra[1] > extra[0]);
+    // Each projection adds one plan field and one SDK + Sirius mapping
+    // per file. Names and types are inline in this schema.
+    uint64_t delta = sizeof(paimon_plan_field);
+    for (auto const& split : plans[1]->raw_splits) {
+      auto i             = split->split_index;
+      auto const& wide   = plans[1]->descriptor(i)->Files().front().FieldMapping();
+      auto const& narrow = plans[0]->descriptor(i)->Files().front().FieldMapping();
+      REQUIRE(wide.capacity() >= narrow.capacity());
+      delta += sizeof(mapped_field) +
+               (wide.capacity() - narrow.capacity()) * sizeof(paimon::FieldReadInfo);
+    }
+    CHECK(extra[1] == extra[0] + delta);
+    // A keyed projection may remove a partition constant. A packed copy
+    // allocates only the remaining elements, even if the source has spare room.
+    auto sample       = plans[1]->raw_splits.front()->files.front();
+    auto const before = file_copy_heap_bytes(sample);
+    sample.mapping.reserve(sample.mapping.size() + 1);
+    auto const copy = sample;
+    REQUIRE(copy.mapping.capacity() < sample.mapping.capacity());
+    CHECK(file_copy_heap_bytes(sample) == before);
+    CHECK(file_copy_heap_bytes(sample) == file_copy_heap_bytes(copy));
     auto const available = host - retained[0] - retained[1];
     REQUIRE(available > 1);
     auto const first = reverse ? 1u : 0u;
