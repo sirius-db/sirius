@@ -463,7 +463,7 @@ TEST_CASE("Paimon DV reservation bounds actual peak and returns partial allocati
   auto holder = std::async(std::launch::async, gated);
   REQUIRE(pool->entered.try_acquire_for(std::chrono::seconds(5)));
   auto waiter = std::async(std::launch::async, [&] {
-    return read_sdk_deletions(plan.get(), 0, positions, 1, cancel_retry.get_token(), {}, &gate);
+    return read_sdk_deletions(plan.get(), 0, positions, 1, cancel_retry.get_token(), times, &gate);
   });
   {
     std::unique_lock retry_lock(pool->mutex);
@@ -474,6 +474,9 @@ TEST_CASE("Paimon DV reservation bounds actual peak and returns partial allocati
   pool->resume.release();
   CHECK_THROWS_AS(waiter.get(), sirius::query_interrupted);
   REQUIRE(holder.get().size() == 2);
+  CHECK(times[0].read_ns > 0);
+  CHECK(times[0].bitmap_ns ==
+        0);  // A successful reread timestamps the return before checking stop.
   CHECK(pool->refusals == 1);
   pool->refusals = 0;
   REQUIRE_FALSE(pool->timed_out);
