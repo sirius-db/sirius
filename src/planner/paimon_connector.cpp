@@ -603,25 +603,24 @@ auto plan_bound(retained_scan const& data,
 {
   // Close clears the result buffer before draining this task, without setting
   // the interrupt flag. Check on the DuckDB task, never on the SDK thread.
-  auto cancelled = [&] {
-    return context.IsInterrupted() ||
-           (data.buffered_result && !duckdb::Executor::Get(context).GetResultBuffer());
+  auto check_cancel = [&] {
+    context.BlockingInterruptCheck();
+    if (data.buffered_result && !duckdb::Executor::Get(context).GetResultBuffer())
+      throw duckdb::InterruptException();
   };
-  if (cancelled()) throw duckdb::InterruptException();
+  check_cancel();
   std::packaged_task<std::shared_ptr<paimon_append_plan const>(std::stop_token)> task(
     [&data, hooks](std::stop_token token) {
       return plan_input(data, hooks, sm::preparation_stop_token(token));
     });
   auto result = task.get_future();
   std::jthread worker(std::move(task));
-  while (result.wait_for(paimon_interrupt_poll) != std::future_status::ready) {
-    if (cancelled()) {
-      worker.request_stop();
-      throw duckdb::InterruptException();
-    }
-  }
-  if (cancelled()) throw duckdb::InterruptException();
-  return result.get();
+  // Unwinding the jthread requests stop and joins before the grants unwind.
+  while (result.wait_for(paimon_interrupt_poll) != std::future_status::ready)
+    check_cancel();
+  auto plan = result.get();  // Preserve a completed SDK failure.
+  check_cancel();
+  return plan;
 }
 std::optional<sm::preparation_request> prepare(op::sirius_physical_table_scan& scan,
                                                operator_params const& params,

@@ -2686,14 +2686,13 @@ std::optional<SiriusContext::AdmittedQuery> SiriusContext::prepare_paimon(
                                                             op.query_sql_,
                                                             conn.get());
     check_cancel();
-    // Only the DuckDB execution owner samples its buffer during open,
-    // startup and await_query_completion. Other workers never enter DuckDB's
-    // result-buffer mutex. CancelTasks clears the slot before draining us.
-    auto interrupted =
-      [&context, &executor, buffered, owner = std::this_thread::get_id()]() noexcept {
-        return context.IsInterrupted() ||
-               (buffered && std::this_thread::get_id() == owner && !executor.GetResultBuffer());
-      };
+    // Only the DuckDB task may check deadlines and the result buffer during
+    // open, startup and await. Scan workers only observe the interrupt flag.
+    auto interrupted = [&context, &executor, buffered, owner = std::this_thread::get_id()] {
+      if (std::this_thread::get_id() != owner) return context.IsInterrupted();
+      context.BlockingInterruptCheck();
+      return buffered && !executor.GetResultBuffer();
+    };
     AdmittedQuery admitted(*this, std::move(execution_slot), interrupted);
     op.validated_sirius_plan_ = std::move(validated.plan);
     return admitted;
@@ -2705,13 +2704,16 @@ std::optional<SiriusContext::AdmittedQuery> SiriusContext::prepare_paimon(
     execution_slot.reset();
     permit_owner.reset();
     auto policy = op.source_policy_;
-    check_cancel();
     if (conn->paimon_request() &&
         (dynamic_cast<sirius::planner::paimon_read_plan_declined*>(&error) ||
          (!conn->paimon_request()->preparation_started &&
           (dynamic_cast<NotImplementedException*>(&error) ||
-           dynamic_cast<sirius::not_implemented_exception*>(&error)))))
+           dynamic_cast<sirius::not_implemented_exception*>(&error))))) {
+      // Recheck before replay, without masking an earlier terminal failure
+      // when a deadline passes during cleanup.
+      check_cancel();
       permit_original_paimon(policy);
+    }
     apply_plan_decline_policy(std::current_exception(),
                               plan_decline_stage::validation,
                               policy,
