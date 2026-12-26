@@ -600,7 +600,6 @@ TEST_CASE("Bound Paimon joins keep their original rows or fail before execution"
   CHECK(context->get_transparent_execution_stats().executions == forced.executions);
 }
 
-#ifdef SIRIUS_PAIMON_NATIVE_SCAN
 namespace {
 void load_signed_paimon(sirius::test::GpuExecutionFixture& fixture)
 {
@@ -617,6 +616,87 @@ void load_signed_paimon(sirius::test::GpuExecutionFixture& fixture)
 }
 }  // namespace
 
+TEST_CASE("Paimon wide scans preserve safe bound fallback", "[.][paimon_signed_sql]")
+{
+  sirius::util::env_guard const enabled("SIRIUS_DISABLE", std::nullopt);
+  sirius::test::scoped_temp_directory temp;
+  sirius::test::GpuExecutionFixture fixture;
+  load_signed_paimon(fixture);
+  auto& con = *fixture.con;
+  auto ctx  = con.context->registered_state->Get<duckdb::SiriusContext>("sirius_state");
+  REQUIRE(ctx);
+  auto warehouse = std::filesystem::path(temp.directory) / "warehouse";
+  fixture.run_ok("SET gpu_execution=false");
+  fixture.run_ok("ATTACH " + duckdb::Value(warehouse.string()).ToSQLString() +
+                 " AS pm (TYPE paimon)");
+  fixture.run_ok("CREATE SCHEMA pm.d");
+  constexpr std::array widths{64, 65, 129};
+  for (auto width : widths) {
+    auto table = "pm.d.w" + std::to_string(width);
+    std::string columns, values;
+    for (int i = 0; i < width; ++i) {
+      columns += (i ? ",c" : "c") + std::to_string(i) + " BIGINT";
+      values += (i ? "," : "") + std::to_string(i + 1);
+    }
+    fixture.run_ok("CREATE TABLE " + table + "(" + columns + ")");
+    fixture.run_ok("INSERT INTO " + table + " VALUES (" + values + ")");
+  }
+  fixture.run_ok("DETACH pm");
+  fixture.run_ok("SET gpu_execution=true");
+  for (auto width : widths) {
+    CAPTURE(width);
+    auto path = warehouse / "d.db" / ("w" + std::to_string(width));
+    auto from =
+      " FROM paimon_scan(" + duckdb::Value(path.string()).ToSQLString() + ", snapshot_from_id=1)";
+    auto sql = "SELECT c" + std::to_string(width - 1) + from;
+    fixture.run_ok("SET enable_duckdb_fallback=true");
+    auto before = ctx->get_transparent_execution_stats();
+    auto result = con.Query(sql);
+    INFO((result->HasError() ? result->GetError() : ""));
+    REQUIRE_FALSE(result->HasError());
+    CHECK(fixture.collect_rows(*result) ==
+          std::vector<std::vector<std::string>>{{std::to_string(width)}});
+    auto after = ctx->get_transparent_execution_stats();
+#ifdef SIRIUS_PAIMON_NATIVE_SCAN
+    bool native = width == 64;
+#else
+    bool native = false;
+#endif
+    CHECK(after.executions == before.executions + native);
+    CHECK(after.fallbacks == before.fallbacks + !native);
+    CHECK(after.fallback_replans == before.fallback_replans);
+    CHECK(after.runtime_fallbacks == before.runtime_fallbacks);
+    if (width == 64) continue;
+
+    auto plan = con.ExtractPlan(sql);
+    REQUIRE(plan);
+    auto* get = find_policy_get(*plan);
+    REQUIRE(get);
+    std::unique_ptr<sirius::planner::paimon_metadata_provider const> provider;
+    sirius::planner::paimon_sql_request request;
+    request.capture(*plan, *con.context, provider);
+    REQUIRE(request.inputs.size() == 1);
+    REQUIRE(request.inputs.front().binding);
+    request.inputs.front().binding->snapshot_id = 2;
+    CHECK_THROWS_AS(request.check_optimized(*plan, *con.context, provider.get()),
+                    duckdb::InvalidInputException);
+    get->returned_types.back() = duckdb::LogicalType::INTEGER;
+    sirius::planner::paimon_sql_request damaged;
+    CHECK_THROWS_AS(damaged.capture(*plan, *con.context, provider), duckdb::InvalidInputException);
+    before = ctx->get_transparent_execution_stats();
+    CHECK(fixture.query_error("SELECT c1" + from + " AS t(c1,c0) WHERE c0=2")
+            .find("Cannot verify Paimon") != std::string::npos);
+    fixture.run_ok("SET enable_duckdb_fallback=false");
+    CHECK(fixture.query_error(sql).find("64 columns") != std::string::npos);
+    after = ctx->get_transparent_execution_stats();
+    CHECK(after.executions == before.executions);
+    CHECK(after.fallbacks == before.fallbacks);
+    CHECK(after.fallback_replans == before.fallback_replans);
+    CHECK(after.runtime_fallbacks == before.runtime_fallbacks);
+  }
+}
+
+#ifdef SIRIUS_PAIMON_NATIVE_SCAN
 TEST_CASE("Paimon HOST admission waits outside the execution slot", "[.][paimon_signed_sql]")
 {
   namespace sm = sirius::scan_manager;
