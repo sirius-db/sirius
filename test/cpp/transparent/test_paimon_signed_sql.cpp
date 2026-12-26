@@ -24,6 +24,7 @@
 #include <duckdb/optimizer/optimizer_extension.hpp>
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
@@ -751,31 +752,43 @@ TEST_CASE("Paimon planning and device waits honor query deadlines", "[.][paimon_
       fixture.run_ok("SET max_execution_time=" + std::to_string(budget.count()));
     auto before = ctx->get_transparent_execution_stats();
     std::stop_token execution_stop;
+    std::promise<void> injected;
+    std::atomic<bool> missed_poll{false};
     REQUIRE(ctx->get_scan_manager().num_active_queries() == 0);
     if (phase == stage::outer_device) con.context->base_context = outer.context;
     if (device) {
       // The scan enters the registry after the startup checks and before
       // the owner polls in await_query_completion.
       ctx->window_repository_hook_for_testing = [&](auto id) {
-        auto completion = ctx->window_completion(id);
-        execution_stop  = completion->execution_stop_token();
-        completion->interrupted =
-          [&, check = completion->interrupted, owner = std::this_thread::get_id()] {
-            if (std::this_thread::get_id() != owner) return check();
-            if (!polled && ctx->get_scan_manager().num_active_queries()) {
-              polled = true;
-              if (phase == stage::cancel) {
-                con.Interrupt();
-              } else {
-                auto& target                   = phase == stage::outer_device ? outer : con;
-                target.context->query_deadline = 1;
-              }
-              worker_clear = !std::async(std::launch::async, check).get();
+        auto completion         = ctx->window_completion(id);
+        execution_stop          = completion->execution_stop_token();
+        completion->interrupted = [&,
+                                   check = completion->interrupted,
+                                   owner = std::this_thread::get_id(),
+                                   ready = injected.get_future().share(),
+                                   end   = std::chrono::steady_clock::now() + 10s] {
+          if (std::this_thread::get_id() != owner) {
+            // The independent scan driver can otherwise finish this tiny
+            // query before the first owner poll. Bound a missed rendezvous
+            // by the same watchdog as the HOST cancellation test.
+            if (ready.wait_until(end) != std::future_status::ready) missed_poll = true;
+            return check();
+          }
+          if (!polled && ctx->get_scan_manager().num_active_queries()) {
+            polled = true;
+            if (phase == stage::cancel) {
+              con.Interrupt();
+            } else {
+              auto& target                   = phase == stage::outer_device ? outer : con;
+              target.context->query_deadline = 1;
             }
-            // Simulate expiry after the last poll. Let the real future finish
-            // successfully so only the check before publication can catch it.
-            return phase == stage::ready && polled ? false : check();
-          };
+            worker_clear = !std::async(std::launch::async, check).get();
+            injected.set_value();
+          }
+          // Simulate expiry after the last poll. Let the real future finish
+          // successfully so only the check before publication can catch it.
+          return phase == stage::ready && polled ? false : check();
+        };
       };
     }
     auto result = [&] {
@@ -804,6 +817,7 @@ TEST_CASE("Paimon planning and device waits honor query deadlines", "[.][paimon_
     CHECK(read);
     CHECK(advanced == (phase != stage::sdk));
     CHECK(polled == device);
+    CHECK_FALSE(missed_poll.load());
     CHECK(worker_clear == (device && phase != stage::cancel));
     CHECK(execution_stop.stop_requested() == (device && phase != stage::ready));
     REQUIRE(result->HasError());
