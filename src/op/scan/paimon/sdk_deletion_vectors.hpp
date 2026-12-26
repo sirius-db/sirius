@@ -48,8 +48,9 @@ inline auto read_selection(auto const& file, std::shared_mutex* gate, auto check
   }
 }
 
-// Optional per-file steady-clock timestamps. Only completed reads have an
-// end timestamp. Unmasked files leave all fields zero.
+// Optional steady-clock timestamps for each selection call, not disk I/O.
+// ALL can follow an index read. Unvisited files stay zero, and only completed
+// selections have an end timestamp.
 struct read_timing {
   int64_t begin_ns{}, read_ns{}, bitmap_ns{}, release_ns{}, end_ns{};
 };
@@ -140,13 +141,12 @@ struct read_timing {
         }
         check_stop();
         auto bits = pack_selection(mask.value(), source.rows, max_bitmap_bytes, check_stop);
-        if (!bits) {
+        if (bits) {
+          max_bitmap_bytes -= bits->size();
+          result.push_back({source, std::move(*bits)});
+        } else {
           result.push_back({source, no_deletions{}});
-          if (timing) *timing = {};
-          continue;
         }
-        max_bitmap_bytes -= bits->size();
-        result.push_back({source, std::move(*bits)});
         if (timing) timing->release_ns = now();
       } catch (paimon_pool_exhausted const&) {
         // Only translate the bounded planning pool refusal, not bad_alloc.
