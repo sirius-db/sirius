@@ -348,10 +348,12 @@ TEST_CASE("Paimon retries only before taking the scheduled MOR input",
   };
   SECTION("resident denial precedes descriptor access and failure returns backing")
   {
-    size_t calls = 0;
-    auto bind    = [&](group_hooks hooks) {
+    physical_inputs inputs{split};
+    auto const owners = split.use_count();
+    size_t calls      = 0;
+    auto bind         = [&](group_hooks hooks) {
       return make_append_source(
-        {split},
+        inputs,
         42,
         17,
         limits,
@@ -365,7 +367,11 @@ TEST_CASE("Paimon retries only before taking the scheduled MOR input",
         std::move(hooks));
     };
     group_hooks denied;
-    denied.reserve_resident = [](uint64_t) { return std::shared_ptr<void const>{}; };
+    denied.reserve_resident = [&](uint64_t) {
+      // Denial must precede even a temporary copy of the split aliases.
+      CHECK(split.use_count() == owners);
+      return std::shared_ptr<void const>{};
+    };
     REQUIRE_THROWS_AS(bind(denied), std::length_error);
     REQUIRE(calls == 0);
     REQUIRE_THROWS_WITH(bind(budget), "layout conversion");
