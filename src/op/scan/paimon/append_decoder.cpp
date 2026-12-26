@@ -592,6 +592,9 @@ std::unique_ptr<prepared_group> prepare_reserved(group_owner owner,
       ranges = column_chunk_ranges(*src.metadata, options, src.row_group_indices);
       if (!src.row_group_indices.empty() && ranges.empty())
         throw std::runtime_error("Missing Paimon column ranges");
+      // A DV selection may change after the mask read. As for uring, let
+      // begin_fetch derive ranges from the final indices in that case.
+      if (dv) ranges.clear();
     }
     hints.push_back({src.datasource, std::move(ranges)});
   }
@@ -630,6 +633,54 @@ std::unique_ptr<prepared_group> prepare_reserved(group_owner owner,
   result->positions.validate(result->selected_rows);
   return result;
 }
+
+#ifdef SIRIUS_PAIMON_DV
+// The SDK returned full-file masks. Gaps can cost more run descriptors than
+// the rows they save. Resolve this before publishing the scheduled input.
+void fit_dv_selection(prepared_group& g,
+                      uint64_t workspace,
+                      scan_manager::preparation_stop_token stop)
+{
+  auto const& charge = g.charge;
+  auto const runs    = g.positions.domain()->file_runs.size();
+  if (runs <= charge.files) return;
+  auto const budget = charge.reduction_bytes - charge.delivery_bytes;
+  if (dv_mask_bound(charge.bitmap_bytes, runs, g.selected_rows) <= budget) return;
+
+  // Only ambiguous selections need the exact hit windows. The upload and
+  // BOOL8 column are separate allocations, even when their logical sum fits.
+  auto const bytes =
+    measure_deletion_masks(g.positions, g.selected_rows, g.deletions, stop.token());
+  if (!bytes.device) return;
+  auto const upload = rounded_device_bytes(bytes.device - g.selected_rows);
+  if (upload + rounded_device_bytes(g.selected_rows) <= budget) return;
+
+  // Only optional statistics pruning applies to RAW DV. Restore the admitted
+  // files, not any shortened tail. Keep their masks, grant and residual filter.
+  auto full         = std::make_shared<lineage_domain>();
+  full->files       = g.positions.domain()->files;
+  auto const& names = g.options.get_column_names().value();
+  auto left         = workspace;
+  g.row_groups      = 0;
+  for (size_t i = 0; i < g.sources.size(); ++i) {
+    auto& src = g.sources[i];
+    for (auto const& rg : src.metadata->row_groups) {
+      check_stop(stop);
+      for (auto const& col : rg.columns) {
+        if (std::ranges::find(names, col.meta_data.path_in_schema.front()) != names.end())
+          admit_chunk(col.meta_data.total_uncompressed_size, left, false);
+      }
+    }
+    src.row_group_indices = all_groups(*src.metadata);
+    g.row_groups += src.row_group_indices.size();
+    full->file_runs.push_back({i, 0, full->files[i].rows});
+  }
+  g.projected_chunks = workspace - left;
+  g.selected_rows    = charge.rows;
+  g.positions        = row_lineage{row_position_state::identity, std::move(full)};
+  g.positions.validate(g.selected_rows);
+}
+#endif
 
 // A scheduled input never lends a datasource to speculative readahead.
 // Forward the whole prepared group once, keeping the scheduler's byte
@@ -1070,6 +1121,10 @@ static gpu_ingestible::preparation_source make_source(
         if (keyed.read) {
           try {
             group->deletions = keyed.read(*group, stop);
+            check_stop(stop);
+            if (group->deletions.size() != group->charge.files)
+              throw std::invalid_argument("Missing Paimon DV decision");
+            fit_dv_selection(*group, limits.workspace_bytes, stop);
           } catch (query_interrupted const&) {
             // The DV reader sees only a stop_token. Restore normal early
             // completion for the coordinator without hiding real read errors.
@@ -1078,8 +1133,6 @@ static gpu_ingestible::preparation_source make_source(
           }
           if (prepared) prepared(group->lease);
           check_stop(stop);
-          if (group->deletions.size() != group->charge.files)
-            throw std::invalid_argument("Missing Paimon DV decision");
         }
 #else
         (void)keyed;

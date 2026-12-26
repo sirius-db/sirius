@@ -168,6 +168,13 @@ inline void validate_input(std::span<std::shared_ptr<append_split const> const> 
 
 // Rows are bounded by the int32 decoder limit before either calculation.
 inline uint64_t rounded_device_bytes(uint64_t n) { return ((n + 255) / 256) * 256; }
+// DV upload windows share one allocation with the 16-byte run descriptors.
+// The BOOL8 column is allocated separately. Runs are bounded by input rows.
+inline uint64_t dv_mask_bound(uint64_t bitmap, uint64_t runs, uint64_t rows)
+{
+  return rounded_device_bytes(bitmap + 16 * runs) + rounded_device_bytes(rows);
+}
+
 inline uint64_t decoded_column_bytes(uint64_t rows, uint64_t width = 8)
 {
   return rounded_device_bytes(rows * width) + rounded_device_bytes((rows + 7) / 8);
@@ -275,7 +282,7 @@ inline group_size next_group(std::span<file const> files,
       // stream-compaction scratch (`dv_compaction_scratch_bytes(rows)`) uses
       // the default stream resource, reusing `limits.workspace_bytes` +
       // retired `compressed_bytes` inside the task's stream reservation.
-      auto masks = rounded_device_bytes(bitmap + 16 * (g.files + 1)) + rounded_device_bytes(rows);
+      auto masks = dv_mask_bound(bitmap, g.files + 1, rows);
       if (masks > remaining || delivery > (remaining - masks) / 2) break;
       reduction = masks + delivery;
     }
