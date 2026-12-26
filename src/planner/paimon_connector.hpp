@@ -26,7 +26,8 @@ using paimon_plan_hook =
 using paimon_limit_hook =
   std::function<void(std::size_t slot, uint64_t& handle_share, uint64_t& compressed_bytes)>;
 using paimon_make_scan_hook = std::function<void(std::size_t slot)>;
-using paimon_floor_observer = std::function<void(op::scan::paimon_split_decision, uint64_t)>;
+using paimon_floor_observer =
+  std::function<void(op::scan::paimon_split_decision, uint64_t device, uint64_t resident)>;
 using paimon_read_observer =
   std::function<void(op::scan::paimon_read_metadata const&, op::scan::paimon_append_plan const&)>;
 struct scoped_paimon_prepare_hooks {

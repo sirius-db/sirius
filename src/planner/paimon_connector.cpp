@@ -104,7 +104,7 @@ void register_sql_plan(paimon_query_budget const& budget,
                        size_t live)
 {
   if (auto hooks = current_prepare_hooks(); hooks && hooks->observe)
-    hooks->observe(route, bounds.max_g);
+    hooks->observe(route, bounds.max_g, bounds.resident_bytes);
   try {
     budget.register_plan(slot, bounds, live);
   } catch (paimon_query_floor_error const& error) {

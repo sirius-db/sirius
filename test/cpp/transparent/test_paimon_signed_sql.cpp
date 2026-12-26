@@ -917,12 +917,14 @@ TEST_CASE("Paimon statement floor decline preserves the bound join in every regi
         fs::remove(trace);
         sirius::util::env_guard const trace_env("SIRIUS_PAIMON_TRACE", trace);
         std::vector<route> seen;
+        std::vector<uint64_t> resident_bytes;
         uint64_t total       = 0;
         auto const before    = ctx->get_transparent_execution_stats();
         auto const available = hosts.front()->get_available_memory();
         sirius::planner::testing::scoped_paimon_prepare_hooks hooks(
-          {}, {}, {}, strict, [&](route actual, uint64_t device) {
+          {}, {}, {}, strict, [&](route actual, uint64_t device, uint64_t resident) {
             seen.push_back(actual);
+            resident_bytes.push_back(resident);
             total += device;
             // Publish only after all SDK plans exist. A rebind would add 3 + 107.
             if (decline && fallback && seen.size() == order.size()) {
@@ -934,6 +936,13 @@ TEST_CASE("Paimon statement floor decline preserves the bound join in every regi
         REQUIRE(result);
         INFO((result->HasError() ? result->GetError() : ""));
         REQUIRE(seen == order);
+        // The append input retains file paths, MOR retains its layout, and
+        // the pruned tail constructs neither. Check both registration orders.
+        REQUIRE(resident_bytes.size() == order.size());
+        for (size_t i = 0; i < order.size(); ++i) {
+          CAPTURE(i, resident_bytes[i]);
+          CHECK((resident_bytes[i] != 0) == (order[i] != route::empty));
+        }
         auto const after = ctx->get_transparent_execution_stats();
         CHECK(after.executions == before.executions + !decline);
         CHECK(after.fallbacks == before.fallbacks + (decline && fallback));
