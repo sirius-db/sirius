@@ -903,57 +903,72 @@ TEST_CASE("Paimon retries only before taking the scheduled DV input",
     CHECK(dv_cap.get_allocated_bytes() == 0);
     CHECK(total_cap.get_allocated_bytes() == 0);
 
-    constexpr int64_t rows_64k = 65536;
-    file const synthetic_64k{"/dv-64k", 64 << 10, rows_64k, 0};
-    auto limits_64k         = limits;
-    limits_64k.device_bytes = 64 << 20;
-    auto const charge_64k   = next_group({&synthetic_64k, 1}, 2, limits_64k, true);
-    auto const scratch_max  = dv_compaction_scratch_bytes(rows_64k);
-    std::vector<std::unique_ptr<cudf::column>> cols_64k;
-    for (auto state : {cudf::mask_state::UNALLOCATED, cudf::mask_state::ALL_VALID}) {
-      cols_64k.push_back(cudf::make_fixed_width_column(
-        cudf::data_type{cudf::type_id::INT64}, rows_64k, state, stream, upstream_ref));
-      REQUIRE(cudaMemsetAsync(cols_64k.back()->mutable_view().head(),
-                              0,
-                              rows_64k * sizeof(int64_t),
-                              stream.value()) == cudaSuccess);
-    }
-    stream.synchronize();
+    auto check_compaction = [&](cudf::size_type rows, bool deletes) {
+      CAPTURE(rows, deletes);
+      file const synthetic{"/dv", 64 << 10, rows, 0};
+      auto budget            = limits;
+      budget.device_bytes    = 64 << 20;
+      auto const grant       = next_group({&synthetic, 1}, 2, budget, true);
+      auto const scratch_max = dv_compaction_scratch_bytes(rows);
+      std::vector<int64_t> ids, expected;
+      for (int i = 0; i < rows; ++i) {
+        ids.push_back(i);
+        if (!deletes || i % 8) expected.push_back(i);
+      }
+      std::vector<std::unique_ptr<cudf::column>> cols;
+      for (auto state : {cudf::mask_state::UNALLOCATED, cudf::mask_state::ALL_VALID}) {
+        cols.push_back(cudf::make_fixed_width_column(
+          cudf::data_type{cudf::type_id::INT64}, rows, state, stream, upstream_ref));
+        REQUIRE(cudaMemcpyAsync(cols.back()->mutable_view().head(),
+                                ids.data(),
+                                rows * sizeof(int64_t),
+                                cudaMemcpyHostToDevice,
+                                stream.value()) == cudaSuccess);
+      }
+      stream.synchronize();
+      auto domain = std::make_shared<sirius::op::scan::lineage_domain>();
+      domain->files.push_back({synthetic.path, rows});
+      domain->file_runs.push_back({0, 0, rows});
+      sirius::op::scan::row_lineage lineage{sirius::op::scan::row_position_state::identity, domain};
+      std::vector<file_deletions> files{
+        {domain->files.front(), std::vector<uint8_t>((rows + 7) / 8, deletes ? 1 : 0)}};
 
-    auto domain_64k = std::make_shared<sirius::op::scan::lineage_domain>();
-    domain_64k->files.push_back({synthetic_64k.path, rows_64k});
-    domain_64k->file_runs.push_back({0, 0, rows_64k});
-    sirius::op::scan::row_lineage lineage_64k{sirius::op::scan::row_position_state::identity,
-                                              domain_64k};
-    std::vector<file_deletions> masks_64k{
-      {domain_64k->files.front(), std::vector<uint8_t>(rows_64k / 8, uint8_t{0x01})}};
-
-    rmm::mr::limiting_resource_adaptor dv_cap_64k{upstream, charge_64k.reduction_bytes};
-    rmm::mr::limiting_resource_adaptor scratch_cap_64k{upstream, scratch_max};
-    rmm::mr::statistics_resource_adaptor scratch_stats_64k{
-      cuda::mr::any_resource<cuda::mr::device_accessible>{
-        ::cuda::mr::device_resource_ref{scratch_cap_64k}}};
-    stream_sync_guard sync_64k{stream};
-    {
-      restore_device guard_64k{
-        cudf::set_current_device_resource(::cuda::mr::device_resource_ref{scratch_stats_64k})};
-      auto compacted_64k = apply_deletion_vectors(
-        sirius::op::scan::owning_table_view{std::make_unique<cudf::table>(std::move(cols_64k))},
-        lineage_64k,
-        std::move(masks_64k),
-        {charge_64k.bitmap_bytes, charge_64k.reduction_bytes - charge_64k.delivery_bytes},
-        stream,
-        ::cuda::mr::device_resource_ref{dv_cap_64k});
-      REQUIRE(compacted_64k.num_rows() == (rows_64k / 8) * 7);
-      CHECK(dv_cap_64k.get_allocated_bytes() <= charge_64k.reduction_bytes);
-      CHECK(scratch_cap_64k.get_allocated_bytes() == 0);
-      auto const peak = scratch_stats_64k.get_bytes_counter().peak;
-      CHECK(peak > 0);
-      CHECK(static_cast<uint64_t>(peak) <= scratch_max);
-    }
-    stream.synchronize();
-    CHECK(dv_cap_64k.get_allocated_bytes() == 0);
-    CHECK(scratch_cap_64k.get_allocated_bytes() == 0);
+      rmm::mr::limiting_resource_adaptor output_cap{upstream, grant.reduction_bytes};
+      rmm::mr::limiting_resource_adaptor scratch_cap{upstream, scratch_max};
+      rmm::mr::statistics_resource_adaptor scratch_stats{
+        cuda::mr::any_resource<cuda::mr::device_accessible>{
+          ::cuda::mr::device_resource_ref{scratch_cap}}};
+      stream_sync_guard sync{stream};
+      {
+        restore_device guard{
+          cudf::set_current_device_resource(::cuda::mr::device_resource_ref{scratch_stats})};
+        auto compacted = apply_deletion_vectors(
+          sirius::op::scan::owning_table_view{std::make_unique<cudf::table>(std::move(cols))},
+          lineage,
+          std::move(files),
+          {grant.bitmap_bytes, grant.reduction_bytes - grant.delivery_bytes},
+          stream,
+          ::cuda::mr::device_resource_ref{output_cap});
+        stream.synchronize();
+        REQUIRE(compacted.num_rows() == static_cast<cudf::size_type>(expected.size()));
+        CHECK(download<int64_t>(compacted.view().column(0).head(), expected.size()) == expected);
+        CHECK(output_cap.get_allocated_bytes() <= grant.reduction_bytes);
+        CHECK((output_cap.get_allocated_bytes() > 0) == deletes);
+        CHECK(scratch_cap.get_allocated_bytes() == 0);
+        auto const peak = scratch_stats.get_bytes_counter().peak;
+        CHECK((peak > 0) == deletes);
+        CHECK(static_cast<uint64_t>(peak) <= scratch_max);
+      }
+      stream.synchronize();
+      CHECK(output_cap.get_allocated_bytes() == 0);
+      CHECK(scratch_cap.get_allocated_bytes() == 0);
+    };
+    // Cross a 256 B index allocation boundary and retain the multi-tile case.
+    constexpr int index_block = 256 / sizeof(cudf::size_type);
+    check_compaction(index_block, true);
+    check_compaction(index_block + 1, true);
+    check_compaction(index_block + 1, false);
+    check_compaction(65536, true);
   }
   SECTION("fixed DV files have independent jobs and physical coordinates")
   {

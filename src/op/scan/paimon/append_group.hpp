@@ -185,16 +185,19 @@ inline uint64_t partition_column_bytes(uint64_t rows)
   return 2 * decoded_column_bytes(rows) + 2 * rounded_device_bytes(1);
 }
 
-// Conservative upper bound on cuDF/CUB transient stream-compaction scratch
-// allocated from cudf::get_current_device_resource_ref() during
-// apply_deletion_vectors() (calibrated against #3149's 1,048,576-row GPU
-// measurement of < 16 MiB, i.e. < 16 B/row). During task execution this
-// transient scratch reuses the retired Parquet decode headroom
-// (`workspace_bytes + compressed_bytes`) inside the task's stream reservation.
+// Reuse retired Parquet workspace and compressed bytes. cuDF 26.12 copy_if
+// holds an INT32 index per row alongside Thrust selection. For small batches
+// the padded CUB scan state (32 padding entries plus up to 32 tiles at 8 B)
+// takes two 256 B units. Three nested alias alignments and the selected count
+// take four more. Keep the larger per-row allowance as tile storage grows.
+// Recheck the temporary MR peak when changing cuDF, CCCL or the DV schema.
 inline uint64_t dv_compaction_scratch_bytes(uint64_t rows)
 {
+  if (!rows) return 0;
   if (rows > (UINT64_MAX - 255) / 16) throw std::overflow_error("Paimon DV scratch overflow");
-  return rounded_device_bytes(16 * rows);
+  constexpr uint64_t selection = 6 * 256;
+  return std::max(rounded_device_bytes(16 * rows),
+                  rounded_device_bytes(sizeof(int32_t) * rows) + selection);
 }
 
 // The trailer excludes both magic words and the four-byte length. Keep the
