@@ -583,12 +583,25 @@ TEST_CASE("Paimon HOST admission waits outside the execution slot", "[.][paimon_
     REQUIRE(capacity > 0);
     CAPTURE(capacity, reservations);
 
-    enum class action { available, release, exhaust, deadline, cancel, unavailable };
+    enum class action {
+      available,
+      release,
+      exhaust,
+      deadline,
+      cancel,
+      unavailable,
+      delayed_release
+    };
     auto run = [&](action mode) {
       CAPTURE(static_cast<int>(mode));
-      bool const contend = mode != action::available;
-      bool const success = !impossible && (mode == action::available || mode == action::release);
-      if (mode == action::deadline) fixture.run_ok("SET max_execution_time=1000");
+      bool const contend      = mode != action::available;
+      bool const returns_host = mode == action::release || mode == action::delayed_release;
+      bool const success      = !impossible && (!contend || returns_host);
+      bool const timed        = mode == action::deadline || mode == action::delayed_release;
+      // Hold for half a query budget after an observed refusal. The remaining
+      // half allows the warmed single-scan query to finish. No latency assertion.
+      constexpr auto budget = 1000ms;
+      if (timed) fixture.run_ok("SET max_execution_time=" + std::to_string(budget.count()));
       auto const before = ctx->get_transparent_execution_stats();
       auto const slots  = ctx->admission_counts().completed_queries;
       paimon_envelopes probe(*ctx);
@@ -619,7 +632,12 @@ TEST_CASE("Paimon HOST admission waits outside the execution slot", "[.][paimon_
         CHECK(rejected.completed_queries > slots);
         CHECK(rejected.active_queries == 0);
         CHECK(host.get_available_memory() == 0);
-        if (mode == action::release) release();
+        if (mode == action::delayed_release) {
+          CHECK(pending.wait_for(budget / 2) == std::future_status::timeout);
+          CHECK(ctx->admission_counts().completed_queries == slots + 1);
+          CHECK(ctx->admission_counts().active_queries == 0);
+        }
+        if (returns_host) release();
         if (mode == action::cancel) con.Interrupt();
         if (mode == action::unavailable) ctx->mark_runtime_unavailable();
       }
@@ -634,7 +652,7 @@ TEST_CASE("Paimon HOST admission waits outside the execution slot", "[.][paimon_
       auto const attempts = counts.completed_queries - slots;
       CAPTURE(attempts);
       // Unchanged HOST capacity must not churn execution admissions.
-      CHECK(attempts == (mode == action::release ? 2 : 1));
+      CHECK(attempts == (returns_host ? 2 : 1));
       CHECK(counts.active_queries == 0);
       CHECK(counts.queued_queries == 0);
       CHECK(probe.calls == (success ? 1 : 0));
@@ -665,7 +683,7 @@ TEST_CASE("Paimon HOST admission waits outside the execution slot", "[.][paimon_
       result.reset();
       CHECK(host.get_available_memory() == capacity);
       CHECK(host.get_active_reservation_count() == reservations);
-      if (mode == action::deadline) fixture.run_ok("RESET max_execution_time");
+      if (timed) fixture.run_ok("RESET max_execution_time");
     };
     run(action::available);
     if (impossible) continue;
@@ -674,6 +692,7 @@ TEST_CASE("Paimon HOST admission waits outside the execution slot", "[.][paimon_
     run(action::deadline);
     run(action::cancel);
     run(action::available);  // Same connection and single Paimon permit after cancellation.
+    run(action::delayed_release);
     run(action::unavailable);
   }
 }
