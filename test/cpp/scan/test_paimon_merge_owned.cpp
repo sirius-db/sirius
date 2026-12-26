@@ -178,9 +178,16 @@ TEST_CASE("Paimon merges many reverse-ordered singleton files at the admitted li
       leased_table_owner input{std::make_shared<int>(0),
                                upload(data, 4, cudf::get_current_device_resource_ref(), true)};
       std::vector<cudf::bitmask_type> cents_bits((data.size() + 31) / 32, 0);
+      std::vector<std::size_t> winners(2 * per_file, data.size());
       cudf::size_type input_nulls = 0;
       for (std::size_t idx = 0; idx < data.size(); ++idx) {
-        if ((data[idx].sequence & 1) != 0)
+        auto const& row = data[idx];
+        auto& winner    = winners.at(row.key);
+        if (winner == data.size() || row.sequence > data[winner].sequence) winner = idx;
+
+        // Vary validity by source file, four-kind cycle and output mask word
+        // (two of every four keys survive). Both visible kinds see both states.
+        if ((idx / per_file + idx / 4 + idx / 64) % 2 != 0)
           cents_bits[idx / 32] |= (cudf::bitmask_type{1} << (idx % 32));
         else
           ++input_nulls;
@@ -222,21 +229,29 @@ TEST_CASE("Paimon merges many reverse-ordered singleton files at the admitted li
       auto const mask                = copy_mask(t.column(2), sref);
       cudf::size_type expected_nulls = 0;
       int out_row                    = 0;
-      for (int k = 0; k < 2 * per_file; ++k) {
-        if (k % 4 < 2) continue;
-        int const win         = (k * 7 + 3) % count;
-        bool const want_valid = ((1000 + win) & 1) != 0;
+      bool seen[2][2]{};
+      for (auto const winner : winners) {
+        REQUIRE(winner < data.size());
+        auto const& row = data[winner];
+        if (row.kind != 0 && row.kind != 2) continue;
+        REQUIRE(out_row < t.num_rows());
+        bool const want_valid = ((cents_bits[winner / 32] >> (winner % 32)) & 1U) != 0U;
         auto const bit        = static_cast<std::size_t>(t.column(2).offset() + out_row);
         bool const got_valid  = ((mask[bit / 32] >> (bit % 32)) & 1U) != 0U;
-        REQUIRE(keys[out_row] == k);
-        REQUIRE(values[out_row] == win * 100000LL + k);
-        REQUIRE(days[out_row] == win * 10000 + k);
+        REQUIRE(keys[out_row] == row.key);
+        REQUIRE(values[out_row] == row.value);
+        REQUIRE(days[out_row] == row.day);
         REQUIRE(got_valid == want_valid);
+        seen[row.kind == 2][want_valid] = true;
         if (want_valid)
-          REQUIRE(cents[out_row] == -(win * 100000LL + k * 10 + 5));
+          REQUIRE(cents[out_row] == row.cents);
         else
           ++expected_nulls;
         ++out_row;
+      }
+      for (auto const& kind : seen) {
+        REQUIRE(kind[0]);
+        REQUIRE(kind[1]);
       }
       REQUIRE(out_row == per_file);
       REQUIRE(t.column(2).null_count() == expected_nulls);
