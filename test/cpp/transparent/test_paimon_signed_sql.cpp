@@ -773,8 +773,10 @@ TEST_CASE("Paimon signed scans distinguish schema publication from snapshot expi
     auto expired = con.Query(prefix + ", snapshot_from_id=1) WHERE amount >= 5.00 ORDER BY id");
     REQUIRE(state->next == mutation::action::idle);
     REQUIRE(expired->HasError());
-    INFO(expired->GetError());
-    CHECK(expired->GetError().find("snapshot-1") != std::string::npos);
+    {
+      INFO(expired->GetError());
+      CHECK(expired->GetError().find("snapshot-1") != std::string::npos);
+    }
     CHECK(expired->RowCount() == 0);
     auto after = ctx->get_transparent_execution_stats();
     CHECK(after.executions == before.executions);
@@ -782,6 +784,9 @@ TEST_CASE("Paimon signed scans distinguish schema publication from snapshot expi
     auto check_rows = [&](duckdb::QueryResult& result) {
       INFO((result.HasError() ? result.GetError() : ""));
       REQUIRE_FALSE(result.HasError());
+      REQUIRE(result.ColumnCount() == 1);
+      CHECK(result.GetNames().at(0).GetIdentifierName() == "id");
+      CHECK(result.GetTypes().at(0) == duckdb::LogicalType::BIGINT);
       CHECK(fixture.collect_rows(result, false) ==
             std::vector<std::vector<std::string>>{{"1"}, {"1"}, {"3"}});
     };
@@ -789,14 +794,26 @@ TEST_CASE("Paimon signed scans distinguish schema publication from snapshot expi
     check_rows(*recovered);
     CHECK(ctx->get_transparent_execution_stats().executions == before.executions + 1);
 
-    state->next = mutation::action::publish;
-    auto bound  = con.Query(latest);
+    state->next   = mutation::action::publish;
+    bool original = false;
+    auto bound    = [&] {
+      sirius::planner::testing::scoped_paimon_prepare_hooks observe(
+        {}, {}, {}, UINT64_MAX, {}, [&](auto const& read, auto const& plan) {
+          original =
+            read.schema_id == 0 && read.snapshot_id == 2 && plan.schema_id == 0 &&
+            plan.snapshot_id == 2 &&
+            plan.admission == sirius::op::scan::paimon_split_decision::missing_split_eligibility;
+        });
+      return con.Query(latest);
+    }();
+    CHECK(original);
     REQUIRE(state->next == mutation::action::idle);
     if (fallback) {
       check_rows(*bound);
     } else {
       REQUIRE(bound->HasError());
       INFO(bound->GetError());
+      CHECK(bound->GetErrorType() == duckdb::ExceptionType::NOT_IMPLEMENTED);
       CHECK(bound->GetError().find("missing_split_eligibility") != std::string::npos);
       CHECK(bound->RowCount() == 0);
     }
@@ -819,6 +836,117 @@ TEST_CASE("Paimon signed scans distinguish schema publication from snapshot expi
     CHECK(ctx->admission_counts().active_queries == 0);
     CHECK(ctx->admission_counts().queued_queries == 0);
   }
+}
+
+TEST_CASE("Paimon signed admission cancels and resumes behind occupied SQL slots",
+          "[.][paimon_signed_sql]")
+{
+  using namespace std::chrono_literals;
+  namespace fs = std::filesystem;
+  auto table   = sirius::test::integration_config_path().parent_path() /
+               "data/paimon_conformance/warehouse/reference.db/append_basic";
+  auto from   = "SELECT id FROM paimon_scan(" + duckdb::Value(table.string()).ToSQLString();
+  auto old    = from + ", snapshot_from_id=1) WHERE amount >= 5.00 ORDER BY id";
+  auto latest = from + ", snapshot_from_id=2) WHERE amount >= 5.00 ORDER BY id";
+  sirius::util::env_guard const enabled("SIRIUS_DISABLE", std::nullopt);
+  sirius::test::scoped_temp_directory temp;
+  auto yaml = fs::path(temp.directory) / "queue.yaml";
+  write_small_host_config(yaml);
+  // Fill both execution slots but leave one Paimon permit free. The next
+  // signed query must reach the observable execution queue before reserving HOST.
+  REQUIRE((std::ofstream(yaml, std::ios::app) << "  max_concurrent_queries: 2\n").good());
+  sirius::util::env_guard const small("SIRIUS_TEST_INTEGRATION_CONFIG", yaml.string());
+  sirius::test::GpuExecutionFixture fixture;
+  load_signed_paimon(fixture);
+  fixture.run_ok("SET gpu_execution=false");
+  auto file = duckdb::Value((fs::path(temp.directory) / "other.parquet").string()).ToSQLString();
+  fixture.run_ok("COPY (SELECT 42::BIGINT AS x) TO " + file + " (FORMAT PARQUET)");
+  auto other = "SELECT x FROM read_parquet(" + file + ")";
+  fixture.run_ok("SET gpu_execution=true");
+  fixture.run_ok("SET enable_duckdb_fallback=false");
+  auto& con = *fixture.con;
+  auto ctx  = sirius::test::get_registered_sirius_context(con);
+  REQUIRE(ctx);
+  REQUIRE(ctx->get_config().max_concurrent_queries() == 2);
+  duckdb::Connection first(*fixture.db), second(*fixture.db);
+  for (auto* client : {&first, &second}) {
+    for (auto sql : {"SET gpu_execution=true",
+                     "SET enable_paimon_gpu=true",
+                     "SET enable_duckdb_fallback=false"})
+      REQUIRE_FALSE(client->Query(sql)->HasError());
+  }
+  fixture.run_ok(other);
+  fixture.run_ok(latest);
+  auto hosts = ctx->get_memory_manager().get_memory_spaces_for_tier(cucascade::memory::Tier::HOST);
+  REQUIRE_FALSE(hosts.empty());
+  auto& host        = *hosts.front();
+  auto reservations = host.get_active_reservation_count();
+  auto before       = ctx->get_transparent_execution_stats();
+  // All waits are bounded by the same watchdog as the single-client HOST case.
+  constexpr auto watchdog = 10s;
+  auto await              = [&](auto ready) {
+    auto end = std::chrono::steady_clock::now() + watchdog;
+    while (!ready() && std::chrono::steady_clock::now() < end)
+      std::this_thread::yield();
+    return ready();
+  };
+  std::promise<void> release;
+  std::atomic<unsigned> opened{0};
+  struct reset_hook {
+    duckdb::SiriusContext& ctx;
+    ~reset_hook() { ctx.window_repository_hook_for_testing = {}; }
+  } reset{*ctx};
+  ctx->window_repository_hook_for_testing = [&, gate = release.get_future().share()](auto) {
+    ++opened;
+    if (gate.wait_for(watchdog) != std::future_status::ready)
+      throw std::runtime_error("SQL slot gate timed out");
+  };
+  auto a = std::async(std::launch::async, [&] { return first.Query(old); });
+  auto b = std::async(std::launch::async, [&] { return second.Query(other); });
+  REQUIRE(await([&] { return opened == 2; }));
+  REQUIRE(ctx->admission_counts().active_queries == 2);
+  auto held      = host.get_active_reservation_count();
+  auto available = host.get_available_memory();
+  auto queue     = [&] {
+    auto pending = std::async(std::launch::async, [&] { return con.Query(latest); });
+    REQUIRE(await([&] { return ctx->admission_counts().queued_queries == 1; }));
+    CHECK(ctx->admission_counts().active_queries == 2);
+    CHECK(host.get_active_reservation_count() == held);
+    CHECK(host.get_available_memory() == available);
+    return pending;
+  };
+  auto interrupted = queue();
+  con.Interrupt();
+  REQUIRE(interrupted.wait_for(watchdog) == std::future_status::ready);
+  auto cancelled = interrupted.get();
+  REQUIRE(cancelled->HasError());
+  CHECK(cancelled->GetErrorType() == duckdb::ExceptionType::INTERRUPT);
+  CHECK(cancelled->RowCount() == 0);
+  CHECK(ctx->admission_counts().queued_queries == 0);
+  CHECK(ctx->admission_counts().active_queries == 2);
+  auto retry = queue();
+  CHECK(opened.load() == 2);
+  release.set_value();
+  auto check = [&](auto& pending, std::vector<std::vector<std::string>> expected) {
+    REQUIRE(pending.wait_for(watchdog) == std::future_status::ready);
+    auto result = pending.get();
+    INFO((result->HasError() ? result->GetError() : ""));
+    REQUIRE_FALSE(result->HasError());
+    CHECK(fixture.collect_rows(*result, false) == expected);
+  };
+  check(a, {{"1"}, {"1"}});
+  check(b, {{"42"}});
+  check(retry, {{"1"}, {"1"}, {"3"}});
+  CHECK(opened.load() == 3);
+  auto after = ctx->get_transparent_execution_stats();
+  CHECK(after.executions == before.executions + 3);
+  CHECK(after.fallbacks == before.fallbacks);
+  CHECK(after.fallback_replans == before.fallback_replans);
+  CHECK(after.runtime_fallbacks == before.runtime_fallbacks);
+  CHECK(ctx->admission_counts().active_queries == 0);
+  CHECK(ctx->admission_counts().queued_queries == 0);
+  CHECK(ctx->get_scan_manager().num_active_queries() == 0);
+  CHECK(host.get_active_reservation_count() == reservations);
 }
 
 TEST_CASE("Paimon planning and device waits honor query deadlines", "[.][paimon_signed_sql]")
