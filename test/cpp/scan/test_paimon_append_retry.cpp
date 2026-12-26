@@ -875,17 +875,19 @@ TEST_CASE("Paimon retries only before taking the scheduled DV input",
       ~restore_device() { cudf::set_current_device_resource(std::move(previous)); }
     } restore{cudf::set_current_device_resource(total_ref)};
 
-    auto decoded  = decode_scheduled(*step.batch, 42, 17, stream, total_ref, {}, split.get());
-    auto const& g = decoded->source();
-    REQUIRE(g.charge.device_bytes == charge.device_bytes);
+    auto decoded = decode_scheduled(*step.batch, 42, 17, stream, total_ref, {}, split.get());
+    // A hit can retire the decoded input before apply_deletion_vectors returns.
+    auto const actual_charge = decoded->source().charge;
+    REQUIRE(actual_charge.device_bytes == charge.device_bytes);
     rmm::mr::limiting_resource_adaptor dv_cap{
-      cuda::mr::any_resource<cuda::mr::device_accessible>{total_ref}, g.charge.reduction_bytes};
+      cuda::mr::any_resource<cuda::mr::device_accessible>{total_ref},
+      actual_charge.reduction_bytes};
     stream_sync_guard sync_before_dv_cap{stream};
     auto const raw_view  = decoded->view();
     auto masks           = decoded->take_deletions();
-    auto const positions = g.positions;
-    auto const mask_cap  = deletion_mask_bytes{g.charge.bitmap_bytes,
-                                              g.charge.reduction_bytes - g.charge.delivery_bytes};
+    auto const positions = decoded->source().positions;
+    auto const mask_cap  = deletion_mask_bytes{
+      actual_charge.bitmap_bytes, actual_charge.reduction_bytes - actual_charge.delivery_bytes};
     auto visible_out =
       apply_deletion_vectors(sirius::op::scan::owning_table_view{std::move(decoded), raw_view},
                              positions,
@@ -893,7 +895,7 @@ TEST_CASE("Paimon retries only before taking the scheduled DV input",
                              mask_cap,
                              stream,
                              ::cuda::mr::device_resource_ref{dv_cap});
-    REQUIRE(dv_cap.get_allocated_bytes() <= g.charge.reduction_bytes);
+    REQUIRE(dv_cap.get_allocated_bytes() <= actual_charge.reduction_bytes);
     auto delivered = visible_out.release(stream, total_ref);
     stream.synchronize();
     REQUIRE(delivered->num_rows() == 5);
@@ -916,16 +918,19 @@ TEST_CASE("Paimon retries only before taking the scheduled DV input",
         if (!deletes || i % 8) expected.push_back(i);
       }
       std::vector<std::unique_ptr<cudf::column>> cols;
-      for (auto state : {cudf::mask_state::UNALLOCATED, cudf::mask_state::ALL_VALID}) {
-        cols.push_back(cudf::make_fixed_width_column(
-          cudf::data_type{cudf::type_id::INT64}, rows, state, stream, upstream_ref));
-        REQUIRE(cudaMemcpyAsync(cols.back()->mutable_view().head(),
-                                ids.data(),
-                                rows * sizeof(int64_t),
-                                cudaMemcpyHostToDevice,
-                                stream.value()) == cudaSuccess);
+      {
+        // Join earlier uploads before ids or cols can unwind on a later failure.
+        stream_sync_guard uploads{stream};
+        for (auto state : {cudf::mask_state::UNALLOCATED, cudf::mask_state::ALL_VALID}) {
+          cols.push_back(cudf::make_fixed_width_column(
+            cudf::data_type{cudf::type_id::INT64}, rows, state, stream, upstream_ref));
+          REQUIRE(cudaMemcpyAsync(cols.back()->mutable_view().head(),
+                                  ids.data(),
+                                  rows * sizeof(int64_t),
+                                  cudaMemcpyHostToDevice,
+                                  stream.value()) == cudaSuccess);
+        }
       }
-      stream.synchronize();
       auto domain = std::make_shared<sirius::op::scan::lineage_domain>();
       domain->files.push_back({synthetic.path, rows});
       domain->file_runs.push_back({0, 0, rows});
