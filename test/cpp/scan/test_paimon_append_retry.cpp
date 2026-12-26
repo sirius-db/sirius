@@ -501,6 +501,62 @@ auto dv_test_split(std::vector<file> files)
                  2});
 }
 
+TEST_CASE("Paimon prepares pruned DV runs across packed descriptor boundaries",
+          "[scan][paimon_append][paimon_dv_packed_runs]")
+{
+  auto dir   = fs::canonical(sirius::test::test_project_root() / "test/cpp/scan/data/paimon");
+  auto input = [&](char const* name, int64_t rows) {
+    auto path = dir / name;
+    return file{path.string(), static_cast<int64_t>(fs::file_size(path)), rows, 0};
+  };
+  auto split = dv_test_split({input("dv-1536-1.parquet", 1536),
+                              input("dv-1792-1.parquet", 1792),
+                              input("dv-1792-8.parquet", 1792)});
+  // Select three disjoint runs on either side of a fully pruned descriptor.
+  for (size_t i = 0; i < 2; ++i)
+    split->files[i].pushdown_filter = filter_node{
+      filter_node::op::less_or_equal, 1, {{filter_literal::kind::bigint, i ? -1 : 0}}, {}};
+  split->files.back().pushdown_filter = filter_node{filter_node::op::is_not_null, 1, {}, {}};
+
+  auto layout  = std::make_shared<read_layout>();
+  layout->ends = {1, 2, 3};
+  group_limits limits{3, 1 << 20, 8 << 20, 128 << 20, 1 << 20, 1 << 20};
+  limits.handle_share = 2 * split->files.size();
+  group_hooks hooks{};
+  hooks.available = [&] { return group_capacity{limits.host_bytes, limits.device_bytes, 1, 1}; };
+  keyed_read keyed{};
+  int reads  = 0;
+  keyed.read = [&](prepared_group const& g, sm::preparation_stop_token) {
+    ++reads;
+    REQUIRE(g.charge.files == 3);
+    REQUIRE(g.first_file == 0);
+    auto const& domain = *g.positions.domain();
+    using run          = sirius::op::scan::lineage_domain::file_run;
+    REQUIRE(
+      domain.file_runs ==
+      std::vector<run>{
+        {0, 0, 512}, {0, 513, 511}, {0, 1025, 511}, {2, 0, 512}, {2, 520, 504}, {2, 1032, 760}});
+    std::vector<file_deletions> result;
+    for (auto const& f : domain.files)
+      result.push_back({f, no_deletions{}});
+    return result;
+  };
+  auto source = make_packed_append_source(
+    {split},
+    42,
+    17,
+    limits,
+    [](group_size const& g) { return std::make_shared<group_size>(g); },
+    [](auto) {},
+    [ctx = sirius::test::make_test_local_ioctx()](auto) { return ctx; },
+    hooks,
+    keyed,
+    layout);
+  auto prepared = std::get<sm::preparation_job>(source.try_claim()).run({});
+  REQUIRE(prepared);
+  REQUIRE(reads == 1);
+}
+
 TEST_CASE("Paimon DV pruning fits both mask allocations before scheduled decode",
           "[scan][paimon_append][paimon_dv_pruning_budget]")
 {
