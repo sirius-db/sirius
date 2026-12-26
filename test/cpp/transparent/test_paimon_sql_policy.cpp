@@ -397,6 +397,30 @@ TEST_CASE("Paimon authentication reports an unavailable or untrusted provider",
   check("allow_extensions_metadata_mismatch", "metadata mismatch allowed");
 }
 
+TEST_CASE("Opaque Paimon fallback respects CTE definition order",
+          "[transparent][policy][paimon_sql_policy]")
+{
+  duckdb::DuckDB db(nullptr);
+  duckdb::Connection con(db);
+  REQUIRE_FALSE(con.Query("CREATE VIEW v AS SELECT 1 AS id")->HasError());
+  con.BeginTransaction();
+  auto check = [&](std::string const& sql) {
+    require_safe_paimon_predicates(*con.context, nullptr, sql, 1);
+  };
+  for (auto sql : {
+         "WITH v AS (SELECT * FROM V), unused AS (SELECT * FROM paimon_scan()) SELECT * FROM v",
+         "WITH x AS (SELECT * FROM v), v AS (SELECT * FROM paimon_scan()) SELECT * FROM x",
+         "WITH v AS (SELECT * FROM (SELECT * FROM v)), u AS (SELECT * FROM paimon_scan()) "
+         "SELECT * FROM v",
+       }) {
+    CAPTURE(sql);
+    CHECK_THROWS_WITH(check(sql), Catch::Matchers::ContainsSubstring("opaque scan"));
+  }
+  CHECK_NOTHROW(
+    check("WITH v AS (SELECT * FROM paimon_scan()), x AS (SELECT * FROM V) "
+          "SELECT * FROM x"));
+}
+
 TEST_CASE("Only safe opaque Paimon predicates can use the original CPU plan",
           "[transparent][policy][paimon_sql_policy]")
 {

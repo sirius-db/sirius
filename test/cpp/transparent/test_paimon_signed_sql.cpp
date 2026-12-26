@@ -194,6 +194,11 @@ TEST_CASE("Bound Paimon joins keep their original rows or fail before execution"
   fixture.run_ok("INSERT INTO pm.d.same_types VALUES (1,10),(2,20)");
   fixture.run_ok("INSERT INTO pm.d.same_types VALUES (8,2)");
   fixture.run_ok("DETACH pm");
+  auto source = " FROM paimon_scan(" +
+                duckdb::Value((warehouse / "d.db/same_types").string()).ToSQLString() +
+                ", snapshot_from_id=2";
+  auto same = source + ") AS t(amount,id)";
+  fixture.run_ok("CREATE VIEW swapped AS SELECT amount" + same + " WHERE id = 10");
   fixture.run_ok("SET gpu_execution=true");
   fixture.run_ok("SET enable_duckdb_fallback=true");
   auto context = con.context->registered_state->Get<duckdb::SiriusContext>("sirius_state");
@@ -269,10 +274,6 @@ TEST_CASE("Bound Paimon joins keep their original rows or fail before execution"
                ", snapshot_from_id=1) AS t(x,y) WHERE y >= 5.00",
              {{"1"}, {"1"}},
              "x");
-  auto source = " FROM paimon_scan(" +
-                duckdb::Value((warehouse / "d.db/same_types").string()).ToSQLString() +
-                ", snapshot_from_id=2";
-  auto same = source + ") AS t(amount,id)";
   route_rows("SELECT amount" + same + " WHERE id = 10", {{"1"}}, "amount");
   route_rows("SELECT id" + same + " WHERE amount = 1", {{"10"}});
   route_rows("SELECT amount" + same + " WHERE id >= 10 AND id % 20 = 0", {{"2"}}, "amount");
@@ -328,6 +329,32 @@ TEST_CASE("Bound Paimon joins keep their original rows or fail before execution"
   {
     sirius::test::disabled_optimizers_guard no_hooks{con, "extension"};
     fallback_rows(scan(1), {{"1"}, {"1"}});
+    // Only the view binds a scan. An unused definition must not vouch for it.
+    auto const direct = "SELECT id" + source + ") WHERE amount = 10";
+    auto const shadow = "WITH swapped AS (" + direct +
+                        "), x AS (SELECT * FROM swapped) "
+                        "SELECT * FROM x";
+    fallback_rows(direct, {{"1"}});
+    fallback_rows(shadow, {{"1"}});
+    for (auto const& sql : {
+           "WITH swapped AS (SELECT * FROM swapped), unused AS (" + direct +
+             ") SELECT * FROM swapped",
+           "WITH x AS (SELECT * FROM swapped), swapped AS (" + direct + ") SELECT * FROM x",
+         }) {
+      CAPTURE(sql);
+      auto const before = context->get_transparent_execution_stats();
+      CHECK(fixture.query_error(sql).find("opaque scan") != std::string::npos);
+      auto const after = context->get_transparent_execution_stats();
+      CHECK(after.executions == before.executions);
+      CHECK(after.fallbacks == before.fallbacks);
+      CHECK(after.fallback_replans == before.fallback_replans);
+      CHECK(after.runtime_fallbacks == before.runtime_fallbacks);
+    }
+    fixture.run_ok("SET enable_duckdb_fallback=false");
+    CHECK(fixture.query_error(shadow).find(
+            "Table function 'paimon_scan' is not supported in Sirius") != std::string::npos);
+    fixture.run_ok("SET enable_duckdb_fallback=true");
+    fallback_rows(shadow, {{"1"}});
     CHECK(fixture.query_error("SELECT amount" + same + " WHERE id = 10").find("column aliases") !=
           std::string::npos);
     for (auto const& sql : {
