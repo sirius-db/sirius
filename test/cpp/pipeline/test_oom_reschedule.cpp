@@ -32,11 +32,11 @@
 #include "utils/test_physical_operator.hpp"
 #include "utils/utils.hpp"
 
-#include <absl/cleanup/cleanup.h>
 #include <cudf/types.hpp>
 
 #include <rmm/cuda_stream.hpp>
 
+#include <absl/cleanup/cleanup.h>
 #include <cucascade/data/data_batch.hpp>
 #include <cucascade/memory/memory_reservation.hpp>
 #include <cucascade/memory/reservation_aware_resource_adaptor.hpp>
