@@ -54,23 +54,11 @@ def check_positions(positions):
         index += 1
 
 
-def check_execution(
-    events,
-    table,
-    snapshot,
-    latest,
-    pid,
-    device,
-    execution,
-    count,
-    collected,
-    plan=None,
-    *,
-    descriptor=False,
+def check_scan(
+    bind, work, budget, table, snapshot, pid, device, *, scans, descriptor, plan=None
 ):
-    """One raw scan. Match each scheduled file group exactly once, before consumption."""
-    require(len(events) >= 4, "incomplete execution")
-    bind, *work, end = events
+    """Match each scheduled file group exactly once, before consumption."""
+    require(len(work) >= 2, "incomplete execution")
     query = number(bind, "query_id", 1)
     scan = number(bind, "scan_id", 1)
     check(
@@ -98,6 +86,8 @@ def check_execution(
     contract = number(work[0], "contract", 1)
     for event in work:
         check(event, pid=pid, scan_id=scan, snapshot_id=snapshot, contract=contract)
+        if "query_id" in event:
+            check(event, query_id=query)
         split = number(event, "split_index")
         first = number(event, "first_file")
         size = number(event, "files", 1)
@@ -181,13 +171,12 @@ def check_execution(
     check_positions(physical)
     check_positions(origins[pos][0] for pos in physical)
     require([origins[pos][1] for pos in physical] == inventory, "wrong source files")
-    (budget,) = end["budgets"]
     check(budget, scan_id=scan, sdk_current_bytes=0)
     if descriptor:
         require(explicit, "missing descriptor source coordinates")
         check(
             bind,
-            scan_count=1,
+            scan_count=scans,
             dv_scans=0,
             partition_equals={},
             partition_pruned_empty=False,
@@ -232,10 +221,45 @@ def check_execution(
         not pending and batches,
         "incomplete snapshot or unconsumed decode",
     )
+    return contract, batches
+
+
+def check_execution(
+    events,
+    table,
+    snapshot,
+    latest,
+    pid,
+    device,
+    execution,
+    count,
+    collected,
+    plan=None,
+    *,
+    descriptor=False,
+):
+    bind, *work, end = events
+    (budget,) = end["budgets"]
+    _, batches = check_scan(
+        bind,
+        work,
+        budget,
+        table,
+        snapshot,
+        pid,
+        device,
+        scans=1,
+        descriptor=descriptor,
+        plan=plan,
+    )
     require(sorted(batches) == collected, "GPU scan and collector batch IDs differ")
     selector = "" if latest else f", snapshot_from_id={snapshot}"
     quoted = str(table).replace("'", "''")
     sql = f"SELECT id, amount FROM paimon_scan('{quoted}'{selector})"
+    check_complete(end, pid, bind["query_id"], execution, sql, count, batches)
+
+
+def check_complete(end, pid, query, execution, sql, count, batches):
     check(
         end,
         event="complete",
@@ -251,6 +275,69 @@ def check_execution(
         non_raw_batches=0,
         arrow_imports=0,
     )
+
+
+def check_append_join(trace, table, pid, device, execution, scan_batches):
+    """Check the two-snapshot LEFT JOIN trace against independent batch IDs by snapshot.
+
+    This only checks the native trace. The caller must verify the measured GPU
+    window, typed rows and settings separately. No SDK reader count is inferred.
+    """
+    first, second, *work, end = records(trace)
+    binds = (first, second)
+    require(all(b["event"] == "bind" for b in binds), "missing join input")
+    snapshots = {number(b, "snapshot_id") for b in binds}
+    require(
+        snapshots == {1, 2} == scan_batches.keys()
+        and all(type(s) is int for s in scan_batches),
+        "wrong join snapshots",
+    )
+    scans = {number(b, "scan_id", 1) for b in binds}
+    require(
+        len(scans) == 2 and all(number(e, "scan_id") in scans for e in work),
+        "foreign or duplicate scan",
+    )
+    budgets = {number(b, "scan_id"): b for b in end["budgets"]}
+    require(len(end["budgets"]) == 2 and budgets.keys() == scans, "wrong join budgets")
+    query = number(first, "query_id", 1)
+    batches = set()
+    contracts = set()
+    for bind in binds:
+        check(bind, query_id=query)
+        scan = bind["scan_id"]
+        snapshot = bind["snapshot_id"]
+        contract, owned = check_scan(
+            bind,
+            [e for e in work if e["scan_id"] == scan],
+            budgets[scan],
+            table,
+            snapshot,
+            pid,
+            device,
+            scans=len(binds),
+            descriptor=True,
+        )
+        require(
+            contract not in contracts and batches.isdisjoint(owned),
+            "shared scan contract or batch",
+        )
+        contracts.add(contract)
+        expected = scan_batches[snapshot]
+        require(
+            all(type(batch) is int for batch in expected)
+            and sorted(expected) == sorted(owned),
+            "GPU scan batches belong to a different input",
+        )
+        batches.update(owned)
+
+    quoted = str(table).replace("'", "''")
+    sql = (
+        "SELECT b.id, a.id AS old_id, a.amount AS old_amount, b.amount AS new_amount "
+        f"FROM paimon_scan('{quoted}', snapshot_from_id=2) b LEFT JOIN "
+        f"paimon_scan('{quoted}', snapshot_from_id=1) a ON a.id = b.id;"
+    )
+    # Four matches for key 1, one for key 2 and one unmatched key 3.
+    check_complete(end, pid, query, execution, sql, 6, batches)
 
 
 def check_run(trace, sdk, receipts, warehouse, pid, *, plans=None):
