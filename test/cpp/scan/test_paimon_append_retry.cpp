@@ -477,24 +477,177 @@ TEST_CASE("Paimon retries only before taking the scheduled MOR input",
 #endif
 
 #ifdef SIRIUS_PAIMON_DV
+auto dv_test_split(std::vector<file> files)
+{
+  return std::make_shared<append_split>(
+    append_split{4,
+                 0,
+                 0,
+                 {{0, "o_orderkey", 0, 0, false},
+                  {1, "o_custkey", 0, 0, true},
+                  {2147483646, "_SEQUENCE_NUMBER", 0, 0, false},
+                  {2147483645, "_VALUE_KIND", 0, 0, false, true},
+                  {1073741823, "_KEY_o_orderkey", 0, 0, false}},
+                 std::move(files),
+                 append_split::eligibility::raw_dv,
+                 append_split::mapping::field_ids,
+                 2});
+}
+
+TEST_CASE("Paimon DV pruning fits both mask allocations before scheduled decode",
+          "[scan][paimon_append][paimon_dv_pruning_budget]")
+{
+  // Same schema as dv-a. Keys are physical row numbers. Each file has five groups
+  // with boundaries 512,512+gap,1024,1024+gap. For gap=1 the custkeys are
+  // 0,2,0,1,0. For gap=8 both gaps and key 5 in the first group are NULL.
+  int64_t rows = 1792, gap = 1, threshold = 0;
+  std::vector<int64_t> deleted{0, 600, 1100};
+  std::vector<int> selected{0, 2, 4};
+  size_t logical = 2062, aligned = 2304;
+  bool restore = true;
+  SECTION("logical bytes exceed the original 2048") {}
+  SECTION("logical bytes fit but separately rounded allocations do not")
+  {
+    gap     = 8;
+    logical = 2046;
+  }
+  SECTION("two runs fit exactly")
+  {
+    threshold = 1;
+    selected  = {0, 2, 3, 4};
+    logical   = 2047;
+    aligned   = 2048;
+    restore   = false;
+  }
+  SECTION("three runs fit on a smaller file")
+  {
+    rows    = 1536;
+    logical = 1774;
+    aligned = 1792;
+    restore = false;
+  }
+  SECTION("deletions only in the gaps cost nothing")
+  {
+    deleted = {512, 1024};
+    logical = aligned = 0;
+    restore           = false;
+  }
+  SECTION("contiguous groups need one run")
+  {
+    threshold = 2;
+    selected  = {0, 1, 2, 3, 4};
+    logical   = 2032;
+    aligned   = 2048;
+    restore   = false;
+  }
+
+  auto dir   = fs::canonical(fs::path(__FILE__).parent_path() / "data/paimon");
+  auto path  = dir / ("dv-" + std::to_string(rows) + "-" + std::to_string(gap) + ".parquet");
+  auto split = dv_test_split({{path.string(), static_cast<int64_t>(fs::file_size(path)), rows, 0}});
+  split->files.front().pushdown_filter =
+    gap == 8
+      ? filter_node{filter_node::op::is_not_null, 1, {}, {}}
+      : filter_node{
+          filter_node::op::less_or_equal, 1, {{filter_literal::kind::bigint, threshold}}, {}};
+  group_limits limits{1, 1 << 20, 4 << 20, 128 << 20, 1 << 20, 1 << 20};
+  auto const grant    = next_group(split->files, 2, limits, true);
+  limits.device_bytes = grant.device_bytes;
+  auto const budget   = grant.reduction_bytes - grant.delivery_bytes;
+  REQUIRE(budget == (rows == 1792 ? 2048 : 1792));
+  auto layout  = std::make_shared<read_layout>();
+  layout->ends = {1};
+  group_hooks hooks{};
+  hooks.available = [&] { return group_capacity{limits.host_bytes, limits.device_bytes, 1, 1}; };
+  keyed_read keyed{};
+  int reads  = 0;
+  keyed.read = [&](prepared_group const& g, sm::preparation_stop_token) {
+    ++reads;
+    REQUIRE(g.sources.front().row_group_indices == selected);
+    std::vector<uint8_t> bits(grant.bitmap_bytes);
+    for (auto i : deleted)
+      bits.at(i / 8) |= 1u << (i % 8);
+    std::vector<file_deletions> masks{{g.positions.domain()->files.at(0), std::move(bits)}};
+    auto const bytes = measure_deletion_masks(g.positions, g.selected_rows, masks).device;
+    REQUIRE(bytes == logical);
+    if (bytes) {
+      REQUIRE(rounded_device_bytes(bytes - g.selected_rows) +
+                rounded_device_bytes(g.selected_rows) ==
+              aligned);
+    }
+    return masks;
+  };
+  auto source = make_packed_append_source(
+    {split},
+    42,
+    17,
+    limits,
+    [](group_size const& g) { return std::make_shared<group_size>(g); },
+    [](auto) {},
+    [ctx = sirius::test::make_test_local_ioctx()](auto) { return ctx; },
+    hooks,
+    keyed,
+    layout);
+  auto prepared = std::get<sm::preparation_job>(source.try_claim()).run({});
+  REQUIRE(reads == 1);
+  size_t cursor = 0;
+  auto step     = source.coalescer->advance(*prepared, cursor, 1);
+  REQUIRE(step.batch);
+
+  rmm::cuda_stream stream;
+  auto mr = cudf::get_current_device_resource_ref();
+  rmm::mr::limiting_resource_adaptor cap{cuda::mr::any_resource<cuda::mr::device_accessible>{mr},
+                                         grant.reduction_bytes};
+  auto decoded  = decode_scheduled(*step.batch, 42, 17, stream, mr, {}, split.get());
+  auto const& g = decoded->source();
+  REQUIRE(g.charge.device_bytes == grant.device_bytes);
+  REQUIRE(g.charge.reduction_bytes == grant.reduction_bytes);
+  if (restore) selected = {0, 1, 2, 3, 4};
+  REQUIRE(g.sources.front().row_group_indices == selected);
+  REQUIRE(g.row_groups == selected.size());
+  auto const positions = g.positions;
+  auto masks           = decoded->take_deletions();
+  auto raw             = decoded->view();
+  auto visible =
+    apply_deletion_vectors(sirius::op::scan::owning_table_view{std::move(decoded), raw},
+                           positions,
+                           std::move(masks),
+                           {grant.bitmap_bytes, budget},
+                           stream,
+                           ::cuda::mr::device_resource_ref{cap});
+  stream.synchronize();
+  auto view   = visible.view();
+  auto ids    = download<int64_t>(view.column(0).head(), view.num_rows());
+  auto values = download<int64_t>(view.column(1).head(), view.num_rows());
+  std::vector<int64_t> expected, residual, actual;
+  for (int64_t i = 0; i < rows; ++i) {
+    if (std::find(deleted.begin(), deleted.end(), i) != deleted.end()) continue;
+    auto marker = (i >= 512 && i < 512 + gap) ? 2 : (i >= 1024 && i < 1024 + gap);
+    if (restore || marker <= threshold) expected.push_back(i);
+    if (marker <= threshold && !(gap == 8 && i == 5)) residual.push_back(i);
+  }
+  REQUIRE(ids == expected);
+  if (gap == 8) {
+    REQUIRE(view.column(1).nullable());
+    auto valid = download<cudf::bitmask_type>(view.column(1).null_mask(), (ids.size() + 31) / 32);
+    for (size_t i = 0; i < ids.size(); ++i)
+      if (valid.at(i / 32) & (1u << (i % 32))) actual.push_back(ids[i]);
+  } else {
+    for (size_t i = 0; i < ids.size(); ++i)
+      if (values[i] <= threshold) actual.push_back(ids[i]);
+  }
+  CHECK(actual == residual);
+  visible = {};
+  stream.synchronize();
+  CHECK(cap.get_allocated_bytes() == 0);
+}
+
 TEST_CASE("Paimon retries only before taking the scheduled DV input",
           "[scan][paimon_append][paimon_keyed_retry]")
 {
   auto dir = fs::canonical(fs::path(__FILE__).parent_path() / "data/paimon");
   group_limits limits{8, 32 << 20, 64 << 20, 256 << 20, 2 << 20, 64 << 20};
-  auto split = std::make_shared<append_split>(append_split{
-    4,
-    0,
-    0,
-    {{0, "o_orderkey", 0, 0, false},
-     {1, "o_custkey", 0, 0, true},
-     {2147483646, "_SEQUENCE_NUMBER", 0, 0, false},
-     {2147483645, "_VALUE_KIND", 0, 0, false, true},
-     {1073741823, "_KEY_o_orderkey", 0, 0, false}},
-    {{(dir / "dv-a.parquet").string(), 1366, 4, 0}, {(dir / "dv-b.parquet").string(), 1281, 3, 0}},
-    append_split::eligibility::raw_dv,
-    append_split::mapping::field_ids,
-    2});
+  auto split = dv_test_split(
+    {{(dir / "dv-a.parquet").string(), 1366, 4, 0}, {(dir / "dv-b.parquet").string(), 1281, 3, 0}});
 
   SECTION("out-of-order raw DV tasks retain their own descriptor offsets, masks and grants")
   {
