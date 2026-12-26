@@ -437,6 +437,24 @@ TEST_CASE("Paimon DV reservation bounds actual peak and returns partial allocati
   REQUIRE_FALSE(pool->timed_out);
   CHECK(pool->CurrentUsage() == baseline);
 
+  // Model a stop arriving between the pre-lock check and exclusive acquisition.
+  // A successful reread would not increase the pool's refusal count.
+  struct retry_reader {
+    mutable int reads{};
+    int ReadRowSelection() const
+    {
+      if (++reads == 1) throw paimon_pool_exhausted{};
+      return 0;
+    }
+  } reader;
+  std::stop_source before_lock;
+  auto check_stop = [&] {
+    if (before_lock.stop_requested()) throw sirius::query_interrupted{};
+    if (reader.reads == 1) before_lock.request_stop();
+  };
+  CHECK_THROWS_AS(dv::read_selection(reader, &gate, check_stop), sirius::query_interrupted);
+  CHECK(reader.reads == 1);
+
   // Cancellation after a shared-lock pool refusal must abort before the exclusive reread.
   pool->refusals   = 0;
   pool->limit      = exact;
@@ -589,10 +607,10 @@ TEST_CASE("Paimon descriptor rejects a missing referenced index without exposing
     reads[i] = std::async(std::launch::async, [&, i] { return valid(container, 1 + i * stride); });
   for (size_t i = 0; i < reads.size(); ++i)
     CHECK(reads[i].get() == (i != 1));
+  auto bad_crc = bytes;
+  bad_crc.back() ^= 1;
+  REQUIRE_FALSE(valid(bad_crc));
   auto damaged = bytes;
-  damaged.back() ^= 1;
-  CHECK_FALSE(valid(damaged));
-  damaged = bytes;
   damaged[0] ^= 1;
   CHECK_FALSE(valid(damaged));
   CHECK_FALSE(valid(bytes.substr(0, bytes.size() - 1)));
@@ -657,12 +675,9 @@ TEST_CASE("Paimon descriptor rejects a missing referenced index without exposing
   // This pinned history index encodes a single Roaring32 run [0, 4).
   // Replace only the run container and its CRC32 in a private copy. A stale
   // checksum would exercise the CRC guard instead of the intended checks.
-  auto reject = [&](std::array<unsigned char, 12> tail) {
-    std::filesystem::copy_file(parked, index);
-    REQUIRE(std::filesystem::file_size(index) == 28);
-    std::ofstream out(index, std::ios::binary | std::ios::in | std::ios::out);
-    out.seekp(16);
-    out.write(reinterpret_cast<char const*>(tail.data()), tail.size());
+  auto reject = [&](std::string const& frame) {
+    std::ofstream out(index, std::ios::binary);
+    out.write(frame.data(), frame.size());
     out.close();
     REQUIRE(out.good());
     auto bad = file.ReadRowSelection();
@@ -677,12 +692,18 @@ TEST_CASE("Paimon descriptor rejects a missing referenced index without exposing
     }
     std::filesystem::remove(index);
   };
+  auto reject_run = [&](std::array<unsigned char, 12> tail) {
+    auto frame = bytes;
+    std::memcpy(frame.data() + 16, tail.data(), tail.size());
+    REQUIRE(valid(frame));  // A framing or CRC failure would hide the invalid run.
+    reject(frame);
+  };
   // [1, 5) contains the first position outside this four-row file.
-  reject({3, 0, 1, 0, 1, 0, 3, 0, 0x70, 0xdd, 0x69, 0xae});
+  reject_run({3, 0, 1, 0, 1, 0, 3, 0, 0x70, 0xdd, 0x69, 0xae});
   // [0, 3) is in bounds but disagrees with the declared cardinality of four.
-  reject({2, 0, 1, 0, 0, 0, 2, 0, 0x1d, 0xd0, 0x3f, 0x14});
-  // A flipped checksum byte must fail without leaking paths.
-  reject({3, 0, 1, 0, 1, 0, 3, 0, 0x70, 0xdd, 0x69, 0xaf});
+  reject_run({2, 0, 1, 0, 0, 0, 2, 0, 0x1d, 0xd0, 0x3f, 0x14});
+  // Keep the valid original run and change only its checksum.
+  reject(bad_crc);
   std::filesystem::rename(parked, index);
   auto recovered = read_sdk_deletions(d.get(), 0, positions, 1);
   REQUIRE(recovered.size() == 1);

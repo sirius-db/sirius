@@ -189,6 +189,18 @@ TEST_CASE("Paimon deletion vectors require a decision for each original file",
     std::vector<int64_t> large(4097);
     std::iota(large.begin(), large.end(), int64_t{0});
     selection_input cancellable{type::EXCLUDE, mock_bitmap{std::move(large), 4097}};
+    // Stop before visiting the first position of the next polling interval.
+    int64_t visited = 0;
+    CHECK_THROWS_AS(dv::visit_positions(
+                      *cancellable.bitmap,
+                      5000,
+                      [&] {
+                        if (visited) throw sirius::query_interrupted{};
+                      },
+                      [&](int64_t) { ++visited; }),
+                    sirius::query_interrupted);
+    CHECK(visited == 4096);
+
     int checks = 0;
     CHECK_THROWS_AS(dv::pack_selection(cancellable,
                                        5000,
