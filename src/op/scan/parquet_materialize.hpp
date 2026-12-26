@@ -38,6 +38,7 @@
 #include <chrono>
 #include <memory>
 #include <span>
+#include <stop_token>
 #include <vector>
 
 namespace sirius::op::scan {
@@ -137,7 +138,8 @@ struct parquet_read_metrics {
   std::span<std::vector<cudf::io::text::byte_range_info> const> ranges,
   ::cuda::stream_ref stream,
   ::cuda::mr::device_resource_ref mr,
-  parquet_read_metrics* metrics);
+  parquet_read_metrics* metrics,
+  std::stop_token stop = {});
 
 /// Whether @c materialize_parquet would take the bulk route for @p sources and
 /// @p options.  Exposed so a caller can decide *before* paying to build the

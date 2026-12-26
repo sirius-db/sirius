@@ -48,9 +48,10 @@ struct validator final : split_validator {
   split_validation_evidence inspect(split_validation_context const& ctx,
                                     scan_info const& info) const override
   {
+    // Rows are selected rows. RAW (including DV) may prune every row group.
     auto g = append_identity(info);
     if (!g || !ctx.contract || g->contract != ctx.contract || ctx.required.any() || !g->scan_id ||
-        !g->files || (!g->rows && (g->raw_dv || g->merge)) || g->snapshot_id <= 0)
+        !g->files || (!g->rows && g->merge) || g->snapshot_id <= 0)
       throw std::invalid_argument("Invalid scheduled Paimon group");
     return {};
   }

@@ -1448,8 +1448,13 @@ std::unique_ptr<decoded_group> decode(std::unique_ptr<prepared_group> group,
           }
         }
       }
-      result->columns = materialize_parquet_profiled(
-        mixed ? active : data.sources, local_options, ranges, stream, resource, metrics);
+      result->columns = materialize_parquet_profiled(mixed ? active : data.sources,
+                                                     local_options,
+                                                     ranges,
+                                                     stream,
+                                                     resource,
+                                                     metrics,
+                                                     stop.token());
       if (!result->columns) throw std::runtime_error("Missing Paimon decoded table");
     }
     if (data.selected_rows && !mapping.empty()) {
