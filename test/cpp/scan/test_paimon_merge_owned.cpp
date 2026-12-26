@@ -8,6 +8,7 @@
 #include "op/scan/paimon/append_source.hpp"
 #include "op/scan/paimon/sdk_merge_decode.hpp"
 #include "utils/local_ioctx.hpp"
+#include "utils/test_paths.hpp"
 #endif
 
 #include <cudf/types.hpp>
@@ -576,7 +577,7 @@ TEST_CASE("Paimon independent merge grants retire out of order", "[paimon_dedupl
   rmm::cuda_stream slow_stream, fast_stream;
   namespace sm = sirius::scan_manager;
   auto const dir =
-    std::filesystem::canonical(std::filesystem::path(__FILE__).parent_path() / "data/paimon");
+    std::filesystem::canonical(sirius::test::test_project_root() / "test/cpp/scan/data/paimon");
   auto io = sirius::test::make_test_local_ioctx();
   group_limits limits{8, 32 << 20, 64 << 20, 256 << 20, 2 << 20, 64 << 20};
   auto const planner = std::this_thread::get_id();
