@@ -94,6 +94,14 @@ struct planning_pool_handle {
 planning_pool_handle make_planning_pool(uint64_t limit, std::shared_ptr<void> claim);
 }  // namespace detail
 
+namespace paimon_parquet {
+// Heap storage for a copy of an immutable plan value on the supported ABI.
+// The caller accounts for the enclosing object or vector storage separately.
+uint64_t string_copy_heap_bytes(std::string const&);
+uint64_t field_copy_heap_bytes(field const&);
+uint64_t file_copy_heap_bytes(file const&);
+}  // namespace paimon_parquet
+
 struct paimon_plan_field {
   int32_t id;
   std::string name, type;

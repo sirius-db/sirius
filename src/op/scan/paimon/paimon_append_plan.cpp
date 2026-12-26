@@ -813,6 +813,52 @@ T checked(paimon::Result<T> result, planning_filesystem const& fs)
 }
 }  // namespace
 
+namespace {
+// Count allocation requests, excluding allocator internals and opaque SDK objects.
+struct plan_bytes {
+  uint64_t bytes = 0;
+
+  void add(uint64_t size, size_t count = 1)
+  {
+    if (count && size > (UINT64_MAX - bytes) / count)
+      throw paimon_planning_error(paimon_refusal::limit, "Paimon plan size overflow");
+    bytes += size * count;
+  }
+
+  void filter(paimon_parquet::filter_node const& node)
+  {
+    if (node.literals.capacity() > decltype(node.literals){}.capacity())
+      add(sizeof(paimon_parquet::filter_literal), node.literals.capacity());
+    add(sizeof(paimon_parquet::filter_node), node.children.capacity());
+    for (auto const& child : node.children)
+      filter(child);
+  }
+};
+}  // namespace
+
+namespace paimon_parquet {
+uint64_t string_copy_heap_bytes(std::string const& value)
+{
+  // The supported C++11 ABI keeps short strings inside the object.
+  return value.capacity() > std::string{}.capacity() ? value.capacity() + 1 : 0;
+}
+
+uint64_t field_copy_heap_bytes(field const& value) { return string_copy_heap_bytes(value.name); }
+
+uint64_t file_copy_heap_bytes(file const& value)
+{
+  plan_bytes cost;
+  cost.add(string_copy_heap_bytes(value.path));
+  cost.add(sizeof(mapped_field), value.mapping.capacity());
+  for (auto const& m : value.mapping) {
+    cost.add(field_copy_heap_bytes(m.target));
+    if (auto f = std::get_if<field>(&m.from)) cost.add(field_copy_heap_bytes(*f));
+  }
+  if (value.pushdown_filter) cost.filter(*value.pushdown_filter);
+  return cost.bytes;
+}
+}  // namespace paimon_parquet
+
 namespace detail {
 planning_pool_handle make_planning_pool(uint64_t limit, std::shared_ptr<void> claim)
 {
