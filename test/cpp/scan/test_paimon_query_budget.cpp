@@ -141,6 +141,10 @@ TEST_CASE("Paimon protects unreturned scan pools during layout construction",
       REQUIRE(b);
       budget::notify_started(a);
       budget::notify_started(b);
+      // Both groups are live. Only the layout's scratch has returned.
+      auto const spare = host - 2 * 4 - 6 - small - 2 * 8;
+      CHECK(query.available(0).host_bytes == spare);
+      CHECK(query.available(1).host_bytes == spare);
       query.cancel();
       budget::notify_finished(a);
       budget::notify_finished(b);
