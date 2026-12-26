@@ -713,6 +713,20 @@ TEST_CASE("Paimon wide scans preserve safe bound fallback", "[.][paimon_signed_s
 }
 
 #ifdef SIRIUS_PAIMON_NATIVE_SCAN
+namespace {
+void check_signed_bigints(duckdb::QueryResult& result,
+                          char const* column,
+                          std::vector<std::vector<std::string>> const& rows)
+{
+  INFO((result.HasError() ? result.GetError() : ""));
+  REQUIRE_FALSE(result.HasError());
+  REQUIRE(result.ColumnCount() == 1);
+  CHECK(result.GetNames().at(0).GetIdentifierName() == column);
+  CHECK(result.GetTypes().at(0) == duckdb::LogicalType::BIGINT);
+  CHECK(sirius::test::collect_rows(result, false) == rows);
+}
+}  // namespace
+
 TEST_CASE("Paimon signed scans distinguish schema publication from snapshot expiry",
           "[.][paimon_signed_sql]")
 {
@@ -781,14 +795,8 @@ TEST_CASE("Paimon signed scans distinguish schema publication from snapshot expi
     auto after = ctx->get_transparent_execution_stats();
     CHECK(after.executions == before.executions);
     CHECK(after.fallbacks == before.fallbacks);
-    auto check_rows = [&](duckdb::QueryResult& result) {
-      INFO((result.HasError() ? result.GetError() : ""));
-      REQUIRE_FALSE(result.HasError());
-      REQUIRE(result.ColumnCount() == 1);
-      CHECK(result.GetNames().at(0).GetIdentifierName() == "id");
-      CHECK(result.GetTypes().at(0) == duckdb::LogicalType::BIGINT);
-      CHECK(fixture.collect_rows(result, false) ==
-            std::vector<std::vector<std::string>>{{"1"}, {"1"}, {"3"}});
+    auto check_rows = [](duckdb::QueryResult& result) {
+      check_signed_bigints(result, "id", {{"1"}, {"1"}, {"3"}});
     };
     auto recovered = con.Query(latest);
     check_rows(*recovered);
@@ -877,14 +885,19 @@ TEST_CASE("Paimon signed admission cancels and resumes behind occupied SQL slots
   }
   fixture.run_ok(other);
   fixture.run_ok(latest);
+  // Bound the rendezvous as in the HOST case. Give the waiter a separate
+  // deadline for queueing and execution if a permit fails to return.
+  constexpr auto watchdog = 10s;
+  fixture.run_ok(
+    "SET max_execution_time=" +
+    std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(2 * watchdog).count()));
   auto hosts = ctx->get_memory_manager().get_memory_spaces_for_tier(cucascade::memory::Tier::HOST);
   REQUIRE_FALSE(hosts.empty());
   auto& host        = *hosts.front();
   auto reservations = host.get_active_reservation_count();
+  auto capacity     = host.get_available_memory();
   auto before       = ctx->get_transparent_execution_stats();
-  // All waits are bounded by the same watchdog as the single-client HOST case.
-  constexpr auto watchdog = 10s;
-  auto await              = [&](auto ready) {
+  auto await        = [&](auto ready) {
     auto end = std::chrono::steady_clock::now() + watchdog;
     while (!ready() && std::chrono::steady_clock::now() < end)
       std::this_thread::yield();
@@ -927,16 +940,15 @@ TEST_CASE("Paimon signed admission cancels and resumes behind occupied SQL slots
   auto retry = queue();
   CHECK(opened.load() == 2);
   release.set_value();
-  auto check = [&](auto& pending, std::vector<std::vector<std::string>> expected) {
-    REQUIRE(pending.wait_for(watchdog) == std::future_status::ready);
-    auto result = pending.get();
-    INFO((result->HasError() ? result->GetError() : ""));
-    REQUIRE_FALSE(result->HasError());
-    CHECK(fixture.collect_rows(*result, false) == expected);
-  };
-  check(a, {{"1"}, {"1"}});
-  check(b, {{"42"}});
-  check(retry, {{"1"}, {"1"}, {"3"}});
+  auto check =
+    [&](auto& pending, char const* column, std::vector<std::vector<std::string>> expected) {
+      REQUIRE(pending.wait_for(watchdog) == std::future_status::ready);
+      auto result = pending.get();
+      check_signed_bigints(*result, column, expected);
+    };
+  check(a, "id", {{"1"}, {"1"}});
+  check(b, "x", {{"42"}});
+  check(retry, "id", {{"1"}, {"1"}, {"3"}});
   CHECK(opened.load() == 3);
   auto after = ctx->get_transparent_execution_stats();
   CHECK(after.executions == before.executions + 3);
@@ -947,6 +959,7 @@ TEST_CASE("Paimon signed admission cancels and resumes behind occupied SQL slots
   CHECK(ctx->admission_counts().queued_queries == 0);
   CHECK(ctx->get_scan_manager().num_active_queries() == 0);
   CHECK(host.get_active_reservation_count() == reservations);
+  CHECK(host.get_available_memory() == capacity);
 }
 
 TEST_CASE("Paimon planning and device waits honor query deadlines", "[.][paimon_signed_sql]")
