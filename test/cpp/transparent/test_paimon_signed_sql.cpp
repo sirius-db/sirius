@@ -1,10 +1,10 @@
 // Copyright 2026, Sirius Contributors. SPDX-License-Identifier: Apache-2.0
 #include "catch.hpp"
 #if defined(SIRIUS_PAIMON_NATIVE_SCAN) && defined(SIRIUS_PAIMON_MOR)
-#include "op/scan/paimon/paimon_append_plan.hpp"
 #include "op/scan/paimon/sdk_read_plan.hpp"
 #endif
 #ifdef SIRIUS_PAIMON_NATIVE_SCAN
+#include "op/scan/paimon/paimon_append_plan.hpp"
 #include "planner/paimon_connector.hpp"
 #endif
 #include "planner/paimon_sql.hpp"
@@ -506,6 +506,39 @@ TEST_CASE("Bound Paimon joins keep their original rows or fail before execution"
   }
   fixture.run_ok("RESET threads");
   fixture.run_ok("SET enable_duckdb_fallback=true");
+  {
+    // Refuse the second RAW input before dispatch. Only the immutable
+    // layout peak exceeding the grant permits the whole bound join to run.
+    using namespace sirius::op::scan;
+    auto hosts =
+      context->get_memory_manager().get_memory_spaces_for_tier(cucascade::memory::Tier::HOST);
+    REQUIRE_FALSE(hosts.empty());
+    auto const available = hosts.front()->get_available_memory();
+    constexpr auto peak  = "Paimon layout peak exceeds host grant";
+    auto inject          = [&](paimon_refusal reason, char const* message, bool decline) {
+      CAPTURE(message, decline);
+      sirius::planner::testing::scoped_paimon_prepare_hooks hooks({}, {}, [=](size_t slot) {
+        if (slot == 1) throw paimon_planning_error(reason, message);
+      });
+      if (decline) {
+        fixture.run_ok("SET enable_duckdb_fallback=false");
+        auto denied = con.Query(join);
+        REQUIRE(denied->HasError());
+        CHECK(denied->GetErrorType() == duckdb::ExceptionType::NOT_IMPLEMENTED);
+        CHECK(denied->GetError().find(message) != std::string::npos);
+        fixture.run_ok("SET enable_duckdb_fallback=true");
+        fallback_rows(join, expected);
+      } else {
+        CHECK(fixture.query_error(join).find(message) != std::string::npos);
+      }
+      CHECK(context->admission_counts().active_queries == 0);
+      CHECK(hosts.front()->get_available_memory() == available);
+    };
+    inject(paimon_refusal::limit, peak, true);
+    inject(paimon_refusal::pressure, peak, false);
+    inject(paimon_refusal::limit, "Paimon unit exceeds scan limit", false);
+    route_rows(join, expected);
+  }
 #else
   auto denied = con.Query(join);
   REQUIRE(denied->HasError());
