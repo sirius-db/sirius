@@ -57,6 +57,8 @@ target_sources(
           scan/row_lineage.cu
           scan/positional_visibility.cpp
           scan/positional_visibility.cu
+          scan/paimon/deletion_visibility.cpp
+          scan/paimon/deletion_visibility.cu
           scan/generator/generator_batch.cu
           scan/generator/generator_strings.cu
           scan/generator/generate_function.cpp
