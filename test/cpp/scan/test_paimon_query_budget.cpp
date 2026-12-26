@@ -20,6 +20,81 @@ namespace {
 using namespace sirius::op::scan;
 using namespace sirius::op::scan::paimon_plan_test;
 
+TEST_CASE("Paimon distinguishes statement floors regardless of the last registered scan",
+          "[paimon_append_plan]")
+{
+  namespace sm = sirius::scan_manager;
+  using budget = paimon_query_budget;
+  enum class outcome { exact, host, strict, unit, window, cancelled };
+  auto scenario   = GENERATE(outcome::exact,
+                           outcome::host,
+                           outcome::strict,
+                           outcome::unit,
+                           outcome::window,
+                           outcome::cancelled);
+  bool reverse    = GENERATE(false, true);
+  bool empty_last = GENERATE(false, true);
+  CAPTURE(static_cast<int>(scenario), reverse, empty_last);
+  // Two live pools of 1, HOST floors of 4 + 6, device floors of 3 + 5.
+  // Registration refunds the unused third pool even when it registers last.
+  uint64_t const host   = 12 - (scenario == outcome::host);
+  uint64_t const strict = 8 - (scenario == outcome::strict);
+  sm::test::test_reservation_provider provider;
+  provider.grant_bytes = host;
+  {
+    budget query(host, {8, 8, 8, strict, 8}, {{1, 4, 3}, {1, 6, 5}, {1, 1, 1}});
+    sm::preparation_ledger ledger(provider);
+    std::array envelope{sm::scan_envelope{{}, {host}, true}};
+    REQUIRE(ledger.admit(envelope, sm::memory_space_id(cucascade::memory::Tier::HOST, 0)).deferred);
+    query.prepare(ledger);
+    auto a = query.reserve_pool(0, 1);
+    auto b = query.reserve_pool(1, 1);
+    std::array<budget::plan_limit, 2> limits{{{4, 3, 4, 1}, {6, 5, 6, 1}}};
+    size_t const first = reverse ? 1 : 0;
+    if (!empty_last) query.register_plan(2, {});
+    query.register_plan(first, limits[first]);
+    auto& last = limits[1 - first];
+    if (scenario == outcome::unit) ++last.max_g;
+    if (scenario == outcome::window) last.window = 0;
+    if (scenario == outcome::cancelled) query.cancel();
+    auto finish = [&] {
+      query.register_plan(1 - first, last);
+      if (empty_last) query.register_plan(2, {});
+    };
+    if (scenario == outcome::exact) {
+      finish();
+      query.require_ready();
+      CHECK(query.available(0).host_bytes == 4);
+      CHECK(query.available(1).device_bytes == 5);
+    } else {
+      if (scenario == outcome::window) {
+        REQUIRE_THROWS_AS(finish(), std::logic_error);
+      } else if (scenario == outcome::cancelled) {
+        REQUIRE_THROWS_AS(finish(), std::system_error);
+      } else {
+        try {
+          finish();
+          FAIL("Expected a limit refusal");
+        } catch (paimon_query_floor_error const& e) {
+          REQUIRE(scenario != outcome::unit);
+          CHECK(e.reason == paimon_refusal::limit);
+          auto const* diagnostic = scenario == outcome::strict
+                                     ? "Paimon floors exceed query limit"
+                                     : "Cannot protect Paimon scan progress: required_host_bytes=6 "
+                                       "available_host_bytes=5";
+          CHECK(std::string(e.what()) == diagnostic);
+        } catch (paimon_planning_error const& e) {
+          REQUIRE(scenario == outcome::unit);
+          CHECK(e.reason == paimon_refusal::limit);
+          CHECK(std::string(e.what()) == "Paimon unit exceeds scan limit");
+        }
+      }
+      REQUIRE_THROWS_AS(query.require_ready(), std::system_error);
+    }
+  }
+  CHECK(provider.outstanding() == 0);
+}
+
 TEST_CASE("Paimon protects progress and shares spare capacity across two scans",
           "[paimon_append_plan]")
 {

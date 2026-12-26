@@ -41,6 +41,16 @@ class paimon_planning_error : public std::runtime_error {
   paimon_refusal const reason;
 };
 
+// Only the final settlement of all scans can report an insufficient
+// statement floor. A single scan's invalid limits are not a fallback signal.
+class paimon_query_floor_error final : public paimon_planning_error {
+ public:
+  explicit paimon_query_floor_error(std::string const& message)
+    : paimon_planning_error(paimon_refusal::limit, message)
+  {
+  }
+};
+
 // All limits are explicit. Pool bytes cover SDK pool requests, including buffered
 // metadata. The pool does not account for parser, codec or STL allocations.
 struct paimon_planning_limits {

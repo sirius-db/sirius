@@ -221,15 +221,15 @@ class paimon_query_budget {
         // No groups can start during binding. Charge execution floors only
         // after every layout has released its construction scratch.
         if (s.bounds.max_h > state_->free_host)
-          throw paimon_planning_error(paimon_refusal::limit,
-                                      "Cannot protect Paimon scan progress: required_host_bytes=" +
-                                        std::to_string(s.bounds.max_h) + " available_host_bytes=" +
-                                        std::to_string(state_->free_host));
+          throw paimon_query_floor_error(
+            "Cannot protect Paimon scan progress: required_host_bytes=" +
+            std::to_string(s.bounds.max_h) +
+            " available_host_bytes=" + std::to_string(state_->free_host));
         state_->free_host -= s.bounds.max_h;
         soft = remaining(soft, s.bounds.max_g);
         if (d.strict != UINT64_MAX) {
           if (s.bounds.max_g > strict)
-            throw paimon_planning_error(paimon_refusal::limit, "Paimon floors exceed query limit");
+            throw paimon_query_floor_error("Paimon floors exceed query limit");
           strict -= s.bounds.max_g;
         }
       }
