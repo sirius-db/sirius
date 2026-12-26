@@ -189,7 +189,7 @@ class sirius_pipeline : public std::enable_shared_from_this<sirius_pipeline> {
   //! and port wiring have completed before execution starts (topology edges are immutable during
   //! execution, while dynamic pipeline completion predicates use atomic loads).
   [[nodiscard]] bool feeds_join() const;
-  //! Whether this pipeline or any downstream consumer has exhausted an inline LIMIT.
+  //! Whether an exhausted inline LIMIT covers this pipeline or all consumers at its first fork.
   //! Safe to call concurrently during execution under the same immutable-topology contract;
   //! inline LIMIT exhaustion is observed through atomic loads.
   [[nodiscard]] bool feeds_exhausted_limit() const;

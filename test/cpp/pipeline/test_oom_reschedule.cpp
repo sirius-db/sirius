@@ -32,6 +32,7 @@
 #include "utils/test_physical_operator.hpp"
 #include "utils/utils.hpp"
 
+#include <absl/cleanup/cleanup.h>
 #include <cudf/types.hpp>
 
 #include <rmm/cuda_stream.hpp>
@@ -43,6 +44,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstddef>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -1341,6 +1343,266 @@ TEST_CASE("Paimon scan admission returns the same task to the scheduler before e
     state->completed_count.load() ==
     (mode == scenario::full || mode == scenario::release || mode == scenario::estimate ? 1 : 0));
   REQUIRE(f.mem_space->get_total_reserved_memory() == 0);
+}
+
+namespace {
+namespace admission_test {
+using namespace std::chrono_literals;
+namespace pl = sirius::pipeline;
+using op_t   = sirius::op::test_physical_operator;
+using type   = sirius::op::SiriusPhysicalOperatorType;
+
+auto pipeline(op_t& op, sirius::query_id_t id)
+{
+  auto p = std::make_shared<pl::sirius_pipeline>(pl::pipeline_build_context{nullptr});
+  pl::sirius_pipeline_build_state{}.add_pipeline_operator(*p, op);
+  p->set_query_id(id);
+  p->is_ready();
+  return p;
+}
+
+struct output_limit final : op_t {
+  output_limit()
+    : op_t(sirius::op::SiriusPhysicalOperatorType::UNORDERED_STREAMING_LIMIT,
+           duckdb::vector<sirius::logical_type>{},
+           1)
+  {
+  }
+  std::atomic<bool> full{};
+  std::vector<uint64_t> output;
+  mutable std::atomic<int> polls{};
+  bool is_limit_exhausted() const override
+  {
+    ++polls;
+    return full.load();
+  }
+};
+
+struct scan final : oom_test_task_base {
+  using oom_test_task_base::oom_test_task_base;
+  // A last task can signal success in its destructor. The original error must win.
+  ~scan() override { get_completion_handler()->mark_completed(); }
+  pl::reservation_size_info get_estimated_reservation_size_info(
+    cucascade::memory::memory_space const*) const override
+  {
+    pl::reservation_size_info info;
+    info.reservation_size = info.paimon_scan_floor = kReservationSize;
+    return info;
+  }
+  void execute(::cuda::stream_ref) override
+  {
+    auto reservation =
+      _local_state->cast<pl::gpu_pipeline_task_local_state>().release_reservation();
+    if (!reservation || reservation->size() < kReservationSize)
+      throw std::logic_error("unreserved scan");
+    for (auto const& edge : get_pipeline()->get_sink()->get_next_ports_after_sink()) {
+      if (!edge.next_operator->is_limit_exhausted())
+        dynamic_cast<output_limit&>(*edge.next_operator).output.push_back(get_task_id());
+    }
+    ++_global_state->cast<oom_test_global_state>().completed_count;
+  }
+};
+
+auto submit(oom_test_fixture& f,
+            std::shared_ptr<pl::sirius_pipeline> p,
+            std::shared_ptr<pl::completion_handler> const& completion,
+            uint64_t task_id)
+{
+  auto state = std::make_shared<oom_test_global_state>();
+  state->set_pipeline(std::move(p));
+  state->set_completion_handler(completion);
+  f.executor->schedule(std::make_unique<scan>(
+    task_id, std::make_unique<pl::gpu_pipeline_task_local_state>(nullptr), state));
+  return state;
+}
+
+bool wait_count(oom_test_fixture& f, sirius::query_id_t id, size_t expected)
+{
+  auto const deadline = std::chrono::steady_clock::now() + 5s;
+  do {
+    for (auto const& d : f.lifecycle.diagnostics())
+      if (d.query_id == id && d.memory_waiters == expected) return true;
+    std::this_thread::sleep_for(1ms);
+  } while (std::chrono::steady_clock::now() < deadline);
+  return false;
+}
+}  // namespace admission_test
+}  // namespace
+
+TEST_CASE("Paimon admission contains LIMIT and join failures and serves the next waiter",
+          "[gpu_pipeline_executor][paimon_append_schedule][paimon_admission_failure]")
+{
+  using namespace admission_test;
+  enum class fault { first_limit, dispatch_limit, join };
+  auto const point = GENERATE(fault::first_limit, fault::dispatch_limit, fault::join);
+  CAPTURE(point);
+  struct throwing_op final : op_t {
+    using op_t::op_t;
+    mutable std::thread::id manager;
+    mutable std::atomic<int> checks{};
+    mutable std::atomic<bool> injected{};
+    bool admission_check() const
+    {
+      // The manager classifies the task before publishing it to the admission thread.
+      if (manager == std::thread::id{}) manager = std::this_thread::get_id();
+      return manager != std::this_thread::get_id() && !injected.load();
+    }
+    std::function<void()> release;
+    bool is_limit_exhausted() const override
+    {
+      if (type != sirius::op::SiriusPhysicalOperatorType::UNORDERED_STREAMING_LIMIT) return false;
+      // The manager checks once before parking. Release only during the first
+      // admission poll so that the next check is the post-probe dispatch gate.
+      if (!admission_check()) return false;
+      if (++checks == 1 && release) {
+        release();
+        return false;
+      }
+      injected = true;
+      throw std::runtime_error("admission LIMIT failure");
+    }
+    std::string_view input_port_for(sirius::op::sirius_physical_operator const&) const override
+    {
+      if (admission_check()) {
+        ++checks;
+        injected = true;
+        throw std::runtime_error("admission join failure");
+      }
+      return "default";
+    }
+    sirius::op::MemoryBarrierType input_barrier_for(
+      sirius::op::sirius_physical_operator const&) const override
+    {
+      return sirius::op::MemoryBarrierType::PARTIAL;
+    }
+  };
+  auto const bad  = sirius::make_query_id(0);
+  auto const good = sirius::make_query_id(1);
+  throwing_op check{point == fault::join ? type::HASH_JOIN : type::UNORDERED_STREAMING_LIMIT,
+                    duckdb::vector<sirius::logical_type>{},
+                    0};
+  auto producer =
+    duckdb::make_uniq<op_t>(type::PARTITION, duckdb::vector<sirius::logical_type>{}, 0);
+  auto upstream = pipeline(*producer, bad);
+  check.children.push_back(std::move(producer));
+  auto consumer = pipeline(check, bad);
+  consumer->add_dependency(upstream);
+  op_t sibling{type::PARTITION, duckdb::vector<sirius::logical_type>{}, 0};
+  auto peer       = pipeline(sibling, good);
+  auto completion = std::make_shared<pl::completion_handler>();
+  auto next       = completion->get_awaitable();
+  oom_test_fixture f;
+  REQUIRE(f.setup(1, "admission-fault"));
+  f.lifecycle.open_query(good);
+  auto block = [&] {
+    return f.mem_space->make_reservation_or_null(f.mem_space->get_max_memory() -
+                                                 kReservationSize / 2);
+  };
+  auto hold = block();
+  REQUIRE(hold);
+  absl::Cleanup stop = [&] { f.executor->stop(); };
+  if (point == fault::dispatch_limit) check.release = [&] { hold.reset(); };
+  auto failed = f.completion->get_awaitable();
+  f.executor->start();
+  std::shared_ptr<oom_test_global_state> live;
+  if (point == fault::join) {
+    // Only a younger waiter behind an aged owner needs to refresh its join edge.
+    live = submit(f, peer, completion, 80);
+    REQUIRE(wait_count(f, good, 1));
+  }
+  auto rejected = submit(f, upstream, f.completion, 81);
+  REQUIRE(failed.wait_for(5s) == std::future_status::ready);
+  auto const cause = point == fault::join ? "admission join failure" : "admission LIMIT failure";
+  REQUIRE_THROWS_WITH(failed.get(), cause);
+  CHECK(check.injected.load());
+  CHECK(check.checks.load() == (point == fault::dispatch_limit ? 2 : 1));
+  CHECK(rejected->completed_count.load() == 0);
+  CHECK_FALSE(f.lifecycle.runtime_failed());
+  REQUIRE(wait_count(f, bad, 0));
+  sirius::test::retire_scheduler_query(f.lifecycle, *f.executor, bad);
+  if (!live) {
+    if (!hold) hold = block();
+    REQUIRE(hold);
+    live = submit(f, peer, completion, 82);
+    REQUIRE(wait_count(f, good, 1));
+  }
+  hold.reset();
+  REQUIRE(next.wait_for(5s) == std::future_status::ready);
+  REQUIRE_NOTHROW(next.get());
+  sirius::test::retire_scheduler_query(f.lifecycle, *f.executor, good);
+  std::move(stop).Invoke();
+  CHECK(live->completed_count.load() == 1);
+  for (auto const& d : f.lifecycle.diagnostics()) {
+    CHECK(d.memory_waiters == 0);
+    CHECK(d.work == 0);
+    if (d.query_id == bad)
+      CHECK(d.error.find(cause) != std::string::npos);
+    else
+      CHECK(d.error.empty());
+  }
+  CHECK(f.mem_space->get_total_reserved_memory() == 0);
+}
+
+TEST_CASE("Paimon parked scan retires only when every wired consumer is done",
+          "[gpu_pipeline_executor][paimon_append_schedule][paimon_limit_fanout]")
+{
+  using namespace admission_test;
+  enum class consumers { single, one_full, both_full };
+  auto const mode = GENERATE(consumers::single, consumers::one_full, consumers::both_full);
+  CAPTURE(mode);
+  auto const id = sirius::make_query_id(0);
+  op_t source{type::CTE, duckdb::vector<sirius::logical_type>{}, 0};
+  auto upstream = pipeline(source, id);
+  auto wire     = [&](output_limit& sink) {
+    auto dst            = pipeline(sink, id);
+    auto port           = std::make_unique<op_t::port>();
+    port->type          = sirius::op::MemoryBarrierType::PARTIAL;
+    port->repo          = nullptr;
+    port->src_pipeline  = upstream;
+    port->dest_pipeline = dst;
+    sink.add_port("default", std::move(port));
+    source.add_next_port_after_sink({&sink, "default"});
+    dst->add_dependency(upstream);
+  };
+  output_limit first, second;
+  wire(first);
+  if (mode != consumers::single) wire(second);
+  REQUIRE_FALSE(upstream->feeds_exhausted_limit());
+  first.polls = 0;
+  oom_test_fixture f;
+  REQUIRE(f.setup(1, "admission-limit"));
+  auto done = f.completion->get_awaitable();
+  auto hold =
+    f.mem_space->make_reservation_or_null(f.mem_space->get_max_memory() - kReservationSize / 2);
+  REQUIRE(hold);
+  f.executor->start();
+  auto state = submit(f, upstream, f.completion, 91);
+  REQUIRE(wait_count(f, id, 1));
+  // begin_memory_wait precedes parking. Observe both the manager and the
+  // admission poll before changing the downstream state.
+  auto const deadline = std::chrono::steady_clock::now() + 5s;
+  while (first.polls.load() < 2 && std::chrono::steady_clock::now() < deadline)
+    std::this_thread::sleep_for(1ms);
+  REQUIRE(first.polls.load() >= 2);
+  first.full = true;
+  if (mode == consumers::both_full) second.full = true;
+  bool const needs_output = mode == consumers::one_full;
+  CHECK(upstream->feeds_exhausted_limit() == !needs_output);
+  // With all consumers done the parked task must retire even without capacity.
+  if (needs_output) hold.reset();
+  REQUIRE(done.wait_for(5s) == std::future_status::ready);
+  REQUIRE_NOTHROW(done.get());
+  REQUIRE(wait_count(f, id, 0));
+  hold.reset();
+  sirius::test::retire_scheduler_query(f.lifecycle, *f.executor, id, true);
+  f.executor->stop();
+  CHECK(upstream->get_tasks_created() == 1);
+  CHECK(upstream->get_tasks_completed() == 1);
+  CHECK(first.output.empty());
+  CHECK(second.output == (needs_output ? std::vector<uint64_t>{91} : std::vector<uint64_t>{}));
+  CHECK(state->completed_count.load() == (needs_output ? 1 : 0));
+  CHECK(f.lifecycle.activity(id).work == 0);
+  CHECK(f.mem_space->get_total_reserved_memory() == 0);
 }
 
 TEST_CASE("Paimon join admission distinguishes blocking build inputs from streaming probes",

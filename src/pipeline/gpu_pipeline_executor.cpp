@@ -183,16 +183,24 @@ bool gpu_pipeline_executor::yield_non_paimon_scan_to_handoff(gpu_pipeline_task& 
   // Never yield downstream memory-draining pipelines or blocking join-build producers:
   // only fresh independent GPU_SCAN source tasks can safely defer behind an already-queued
   // equal-or-higher-priority aged Paimon scan without creating a hold-and-wait cycle or queue spin.
-  if (!pipe || pipe->feeds_join()) return false;
+  if (!pipe) return false;
   auto const source_op = pipe->get_source();
   if (!source_op || source_op->type != op::SiriusPhysicalOperatorType::GPU_SCAN) return false;
+  // Ordinary tasks must not walk the graph when no Paimon handoff is active.
+  uint64_t handoff;
+  {
+    std::lock_guard lock(_release_mutex);
+    if (!_admitted_handoff) return false;
+    handoff = _admitted_handoff->handoff_id;
+  }
+  if (pipe->feeds_exhausted_limit() || pipe->feeds_join()) return false;
   auto const max_reservable = _memory_space->get_max_memory();
   auto const reserved       = _memory_space->get_total_reserved_memory();
   auto const unreserved     = max_reservable > reserved ? max_reservable - reserved : size_t{0};
   auto const available      = std::min(_memory_space->get_available_memory(), unreserved);
   auto const now            = std::chrono::steady_clock::now();
   std::lock_guard lock(_release_mutex);
-  if (!_admitted_handoff) return false;
+  if (!_admitted_handoff || _admitted_handoff->handoff_id != handoff) return false;
   if (now >= _admitted_handoff->expires || _admitted_handoff->remaining_yields == 0) {
     _admitted_handoff.reset();
     return false;
@@ -335,20 +343,25 @@ void gpu_pipeline_executor::admission_loop(std::stop_token shutdown)
     while (it != _pending.end() && remaining-- && !shutdown.stop_requested()) {
       auto& entry = **it;
       lock.unlock();
-      auto const* gpu_task  = cast_to_gpu_pipeline_task(entry.task.get());
-      auto const* pipe      = gpu_task ? gpu_task->get_pipeline() : nullptr;
-      auto const task_prio  = gpu_task ? gpu_task->get_priority() : exec::queue_priority{};
-      bool const limit_done = pipe && pipe->feeds_exhausted_limit();
-      bool drop =
-        entry.stop.stop_requested() || !_query_lifecycle.accepts_work(entry.query) || limit_done;
-      if (!drop && !entry.join_input && priority && !dispatched && owner != entry.order && pipe &&
-          pipe->feeds_join()) {
-        entry.join_input = true;
-      }
-      auto const eligible = !dispatched && (!priority || owner == entry.order || entry.join_input);
-      bool ready          = false;
-      if (!drop) {
-        try {
+      bool drop                   = false;
+      bool ready                  = false;
+      sirius_pipeline const* pipe = nullptr;
+      exec::queue_priority task_prio{};
+      try {
+        auto const* gpu_task = cast_to_gpu_pipeline_task(entry.task.get());
+        if (gpu_task) {
+          pipe      = gpu_task->get_pipeline();
+          task_prio = gpu_task->get_priority();
+        }
+        drop = entry.stop.stop_requested() || !_query_lifecycle.accepts_work(entry.query) ||
+               (pipe && pipe->feeds_exhausted_limit());
+        if (!drop) {
+          if (!entry.join_input && priority && !dispatched && owner != entry.order && pipe &&
+              pipe->feeds_join()) {
+            entry.join_input = true;
+          }
+          auto const eligible =
+            !dispatched && (!priority || owner == entry.order || entry.join_input);
           // Do not transfer a task with an outstanding request. Poll all
           // waiters so a late error still reaches the originating query.
           auto const now     = std::chrono::steady_clock::now();
@@ -363,11 +376,11 @@ void gpu_pipeline_executor::admission_loop(std::stop_token shutdown)
               entry.spill.request_if_due(
                 *_downgrade_executor, *_memory_space, entry.bytes, entry.stop, now);
           }
-        } catch (...) {
-          drop = true;
-          _query_lifecycle.report_failure(std::current_exception(), entry.query);
-          if (entry.completion) entry.completion->report_error(std::current_exception());
         }
+      } catch (...) {
+        drop = true;
+        _query_lifecycle.report_failure(std::current_exception(), entry.query);
+        if (entry.completion) entry.completion->report_error(std::current_exception());
       }
       lock.lock();
       if (!drop && !ready) {
@@ -377,29 +390,32 @@ void gpu_pipeline_executor::admission_loop(std::stop_token shutdown)
       auto selected              = std::move(*it);
       it                         = _pending.erase(it);
       _waiting_for_release       = !_pending.empty();
-      bool const limit_exhausted = limit_done || (pipe && pipe->feeds_exhausted_limit());
-      bool const can_dispatch    = !drop && !limit_exhausted && !shutdown.stop_requested() &&
-                                _running.load() && !selected->stop.stop_requested() &&
-                                _query_lifecycle.accepts_work(selected->query);
       uint64_t armed_handoff     = 0;
       auto const selected_ticket = selected->order;
       auto const selected_bytes  = selected->bytes;
-      if (can_dispatch && (priority || selected->reparks > 0)) {
+      if (!drop && (priority || selected->reparks > 0)) {
         armed_handoff                   = ++_next_handoff_id;
         selected_ticket->active_handoff = armed_handoff;
       }
       lock.unlock();
-      if (can_dispatch) {
+      // Graph traversal may allocate or call operators. Recheck outside the queue
+      // lock: reporting the error requests stop and re-enters wake_admission().
+      if (!drop) {
         try {
-          _task_creator->reschedule(std::move(selected->task));
-          dispatched = true;
+          if (!pipe || !pipe->feeds_exhausted_limit()) {
+            if (shutdown.stop_requested() || !_running.load() || selected->stop.stop_requested() ||
+                !_query_lifecycle.accepts_work(selected->query)) {
+              fail_unsubmitted(*selected);
+            } else {
+              _task_creator->reschedule(std::move(selected->task));
+              dispatched = true;
+            }
+          }
         } catch (...) {
-          if (armed_handoff) retire_admitted_handoff(*selected_ticket);
           _query_lifecycle.report_failure(std::current_exception(), selected->query);
           if (selected->completion) selected->completion->report_error(std::current_exception());
         }
-      } else if (!drop && !limit_exhausted) {
-        fail_unsubmitted(*selected);
+        if (armed_handoff && !dispatched) retire_admitted_handoff(*selected_ticket);
       }
       selected->activity.reset();
       selected.reset();
@@ -529,8 +545,7 @@ void gpu_pipeline_executor::process_task(
       auto const stop =
         iteration_completion ? iteration_completion->execution_stop_token() : std::stop_token{};
       if (!_query_lifecycle.accepts_work(query_id)) { return; }
-      if (!stop.stop_requested() && !(pipe && pipe->feeds_exhausted_limit()) &&
-          yield_non_paimon_scan_to_handoff(*gpu_task, bytes_needs)) {
+      if (!stop.stop_requested() && yield_non_paimon_scan_to_handoff(*gpu_task, bytes_needs)) {
         slot = exec::bounded_thread_pool::slot{};
         gpu_task->telemetry_fsm().routing({
           .preferred_device_id = _memory_space->get_device_id(),

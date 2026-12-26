@@ -335,16 +335,22 @@ bool sirius_pipeline::feeds_join() const
 bool sirius_pipeline::feeds_exhausted_limit() const
 {
   if (is_limit_exhausted()) return true;
-  auto work = parents;
-  std::unordered_set<sirius_pipeline const*> seen{this};
-  while (!work.empty()) {
-    auto p = work.back().lock();
-    work.pop_back();
-    if (!p || !seen.insert(p.get()).second) continue;
-    if (p->is_limit_exhausted()) return true;
-    work.insert(work.end(), p->parents.begin(), p->parents.end());
+  // A shared producer can stop only when every consumer is covered. Follow
+  // unique chains, but do not infer exhaustion through an ambiguous fan-out.
+  auto const* current = this;
+  std::shared_ptr<sirius_pipeline> owner;
+  std::unordered_set<sirius_pipeline const*> seen;
+  while (current->parents.size() == 1) {
+    if (!seen.insert(current).second) return false;
+    owner = current->parents.front().lock();
+    if (!owner) return false;
+    if (owner->is_limit_exhausted()) return true;
+    current = owner.get();
   }
-  return false;
+  return !current->parents.empty() && std::ranges::all_of(current->parents, [](auto const& weak) {
+    auto consumer = weak.lock();
+    return consumer && consumer->is_limit_exhausted();
+  });
 }
 
 void sirius_pipeline::clear_source() { batch_indexes.clear(); }
