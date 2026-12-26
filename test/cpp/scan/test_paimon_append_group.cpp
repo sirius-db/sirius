@@ -651,6 +651,39 @@ TEST_CASE("Paimon rejects an oversized later file before the first grant",
   });
 }
 
+TEST_CASE("Paimon packs once without spare file or layout capacity",
+          "[scan][paimon_append][paimon_append_host][paimon_pack_resident]")
+{
+  auto const count                = GENERATE(1u, 2u, 9u);
+  auto owner                      = std::make_shared<std::vector<append_split>>(count, example());
+  std::weak_ptr<void const> alive = owner;
+  physical_inputs inputs;
+  for (size_t i = 0; i < count; ++i) {
+    auto& s       = owner->at(i);
+    s.split_index = i;
+    s.partition   = {{3, static_cast<int64_t>(i)}};
+    auto& f       = s.files.front();
+    f.path        = "/" + std::string(96, 'p') + std::to_string(i);
+    f.mapping.resize(37, {s.fields.front(), s.fields.front()});
+    inputs.emplace_back(owner, &s);
+  }
+  read_layout layout;
+  auto packed = pack_append_reads(inputs, layout);
+  REQUIRE(packed.size() == 1);
+  auto const& split = *packed.front();
+  REQUIRE(split.files.size() == count * 3);
+  CHECK(split.files.capacity() == split.files.size());
+  CHECK(layout.ends.capacity() == count);
+  CHECK(layout.partition_breaks.capacity() == count - 1);
+  CHECK((&split == inputs.front().get()) == (count == 1));
+  inputs.clear();
+  owner.reset();
+  REQUIRE_FALSE(alive.expired());
+  CHECK(split.files.at((count - 1) * 3).mapping.size() == 37);
+  packed.clear();
+  REQUIRE(alive.expired());
+}
+
 TEST_CASE("Paimon packs independent splits and resumes exactly once at a chunk boundary",
           "[scan][paimon_append][paimon_append_host]")
 {

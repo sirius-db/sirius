@@ -675,6 +675,56 @@ void check_native_append_snapshot(fs::path const& root, bool require_multiple_gr
   REQUIRE(plan->descriptor(0));
   REQUIRE(plan->raw_splits.front()->files.size() == 2);
 
+  // Fixed scheduling copies the paths and one shared pointer per input, not
+  // the underlying files or their mappings. Test admission without GPU work.
+  uint64_t paths = 0;
+  for (auto const& f : plan->raw_splits.front()->files) {
+    std::string copy(f.path);
+    paths += sizeof(copy) + string_copy_heap_bytes(copy);
+  }
+  auto const fixed = paths + sizeof(plan->raw_splits.front());
+  std::weak_ptr<void const> storage;
+  uint64_t peak = 0, live_bytes = 0;
+  auto bind_fixed = [&](uint64_t available) {
+    return make_append_scan(
+      plan,
+      42,
+      {2, 1 << 20, 4 << 20, 128 << 20, 1 << 20, 64 << 20},
+      [](group_size const&) -> std::shared_ptr<void const> {
+        throw std::logic_error("unexpected group");
+      },
+      17,
+      [](auto) {},
+      2,
+      [&](uint64_t, uint64_t, uint64_t, uint64_t bytes) {
+        REQUIRE_FALSE(storage.expired());
+        REQUIRE(live_bytes == 0);
+        live_bytes = bytes;
+      },
+      [](auto const&) {},
+      [](auto const&) {},
+      [&](uint64_t bytes) -> std::shared_ptr<void const> {
+        REQUIRE(peak == 0);
+        peak = bytes;
+        if (bytes > available) return {};
+        auto lease = std::make_shared<uint64_t>(bytes);
+        storage    = lease;
+        return lease;
+      });
+  };
+  {
+    auto reader = bind_fixed(UINT64_MAX);
+    REQUIRE(peak >= fixed);
+    REQUIRE(live_bytes == fixed);
+    REQUIRE_FALSE(storage.expired());
+  }
+  REQUIRE(storage.expired());
+  auto const required = peak;
+  peak = live_bytes = 0;
+  REQUIRE_THROWS_AS(bind_fixed(required - 1), std::length_error);
+  REQUIRE(peak == required);
+  REQUIRE(live_bytes == 0);
+
   if (require_multiple_groups) {
     duckdb::DuckDB db{nullptr};
     db.LoadStaticExtension<duckdb::CoreFunctionsExtension>();
@@ -741,7 +791,7 @@ void check_native_append_snapshot(fs::path const& root, bool require_multiple_gr
           REQUIRE(h > 0);
           REQUIRE(g > 0);
           REQUIRE(window == 2 * h);
-          REQUIRE(resident == 0);
+          REQUIRE(resident == fixed);
           registered = true;
         },
         [&](auto const& lease) {
@@ -751,7 +801,7 @@ void check_native_append_snapshot(fs::path const& root, bool require_multiple_gr
         [&](auto const& lease) {
           if (lease == live.lock()) ++ends;
         },
-        {});
+        [](uint64_t bytes) { return std::make_shared<uint64_t>(bytes); });
       auto source = reader->make_preparation_source([ctx](std::string_view) { return ctx; });
       auto claim  = source.try_claim();
       auto input  = std::get<sm::preparation_job>(claim).run({});
@@ -850,7 +900,8 @@ void check_native_partition(std::string const& name,
   REQUIRE(plan->admission == route);
   REQUIRE(plan->snapshot_id == snapshot);
   size_t grants = 0, registrations = 0, opens = 0;
-  auto bind = [&](uint64_t capacity) {
+  uint64_t peak = 0;
+  auto bind     = [&](uint64_t capacity) {
     return make_append_scan(
       plan,
       42,
@@ -862,10 +913,18 @@ void check_native_partition(std::string const& name,
       17,
       [](auto) {},
       2,
-      [&](auto...) { ++registrations; },
+      [&](uint64_t, uint64_t, uint64_t, uint64_t resident) {
+        REQUIRE(resident > 0);
+        REQUIRE(resident <= peak);
+        ++registrations;
+      },
       [](auto const&) {},
       [](auto const&) {},
-      [](uint64_t bytes) { return std::make_shared<uint64_t>(bytes); },
+      [&](uint64_t bytes) {
+        REQUIRE(peak == 0);
+        peak = bytes;
+        return std::make_shared<uint64_t>(bytes);
+      },
       [capacity] { return group_capacity{4 << 20, 128 << 20, 1, 1, capacity}; },
       {},
       capacity);
@@ -880,6 +939,7 @@ void check_native_partition(std::string const& name,
     REQUIRE(registrations == 0);
     REQUIRE(grants == 0);
   }
+  peak        = 0;
   auto reader = bind(plan->dv_capacity_bytes());
   REQUIRE(reader->materialized_column_order() == std::vector<size_t>(ids.begin(), ids.end()));
   auto ctx    = sirius::test::make_test_local_ioctx();
@@ -888,6 +948,7 @@ void check_native_partition(std::string const& name,
     return ctx;
   });
   if (route == partition_route::empty) {
+    REQUIRE(peak == 0);
     REQUIRE(plan->partition_pruned_empty);
     REQUIRE(std::holds_alternative<sm::preparation_exhausted>(source.try_claim()));
     REQUIRE(registrations == 0);
