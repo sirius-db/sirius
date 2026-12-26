@@ -681,6 +681,19 @@ TEST_CASE("Paimon wide scans preserve safe bound fallback", "[.][paimon_signed_s
     request.inputs.front().binding->snapshot_id = 2;
     CHECK_THROWS_AS(request.check_optimized(*plan, *con.context, provider.get()),
                     duckdb::InvalidInputException);
+    // Unsupported width must not hide invalid optimized ordinals.
+    sirius::planner::paimon_sql_request bad_projection;
+    bad_projection.capture(*plan, *con.context, provider);
+    get->projection_ids.emplace_back(get->GetColumnIds().size());
+    CHECK_THROWS_AS(bad_projection.check_optimized(*plan, *con.context, provider.get()),
+                    duckdb::InvalidInputException);
+    get->projection_ids.pop_back();
+    sirius::planner::paimon_sql_request bad_column;
+    bad_column.capture(*plan, *con.context, provider);
+    get->AddColumnId(get->names.size());
+    CHECK_THROWS_AS(bad_column.check_optimized(*plan, *con.context, provider.get()),
+                    duckdb::InvalidInputException);
+    get->GetMutableColumnIds().pop_back();
     get->returned_types.back() = duckdb::LogicalType::INTEGER;
     sirius::planner::paimon_sql_request damaged;
     CHECK_THROWS_AS(damaged.capture(*plan, *con.context, provider), duckdb::InvalidInputException);

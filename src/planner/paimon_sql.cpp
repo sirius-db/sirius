@@ -131,20 +131,26 @@ std::vector<int32_t> project(duckdb::LogicalGet const& scan, std::vector<field> 
     if (f.type == field::kind::unsupported) supported = false;
     check_type(f.type, scan.returned_types[i]);
   }
-  if (!supported || scan.GetColumnIds().empty() || scan.GetColumnIds().size() > all.size())
-    unsupported();
+  auto const& columns = scan.GetColumnIds();
+  for (auto index : scan.projection_ids)
+    if (!index.IsValid() || index.GetIndex() >= columns.size()) mismatch();
+  for (auto const& column : columns) {
+    if (!column.HasPrimaryIndex() || column.IsVirtualColumn()) {
+      supported = false;
+      continue;
+    }
+    if (column.GetPrimaryIndex() >= all.size()) mismatch();
+    if (column.HasChildren()) supported = false;
+  }
+  if (!supported || columns.empty() || columns.size() > all.size()) unsupported();
   std::vector<int32_t> result;
-  for (auto const& column : scan.GetColumnIds()) {
-    if (!column.HasPrimaryIndex() || column.HasChildren() || column.GetPrimaryIndex() >= all.size())
-      unsupported();
+  for (auto const& column : columns) {
     auto& field = all[column.GetPrimaryIndex()];
     if (std::any_of(
           result.begin(), result.end(), [&](auto const& item) { return item == field.id; }))
       unsupported();
     result.push_back(field.id);
   }
-  for (auto index : scan.projection_ids)
-    if (index.GetIndex() >= result.size()) mismatch();
   return result;
 }
 // duckdb-paimon#158: negating a partially converted AND can prune

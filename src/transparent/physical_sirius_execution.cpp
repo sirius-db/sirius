@@ -702,6 +702,11 @@ duckdb::SourceResultType PhysicalSiriusExecution::GetDataInternal(
       result = run_cpu_fallback_plan(context.client, *cpu_plan, state.cpu_executor);
     }
 
+#ifdef SIRIUS_PAIMON_NATIVE_SCAN
+    // A successful future may become ready after the last pending poll.
+    // The window is retired and no rows or success trace have been published.
+    if (admitted && !gpu_failed) context.client.BlockingInterruptCheck();
+#endif
     SIRIUS_LOG_INFO("Transparent GPU execution: query completed");
     state.result.emplace(std::move(result));
 #if defined(SIRIUS_PAIMON_NATIVE_SCAN)
