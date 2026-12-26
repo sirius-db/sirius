@@ -104,6 +104,15 @@ row_lineage original(std::vector<lineage_domain::file> files,
   return row_lineage{row_position_state::identity, std::move(d)};
 }
 
+void check_completed_selection(dv::read_timing const& t)
+{
+  CHECK(t.begin_ns > 0);
+  CHECK(t.begin_ns <= t.read_ns);
+  CHECK(t.read_ns <= t.bitmap_ns);
+  CHECK(t.bitmap_ns <= t.release_ns);
+  CHECK(t.release_ns <= t.end_ns);
+}
+
 TEST_CASE("Paimon descriptor distinguishes missing decisions from a file with no deletions",
           "[.][dv3073sdk][dv3073sdk_host]")
 {
@@ -136,9 +145,8 @@ TEST_CASE("Paimon descriptor distinguishes missing decisions from a file with no
                   sirius::query_interrupted);
   auto last = original({{c, 1}}, {{0, 0, 1}});
   std::array<dv::read_timing, 1> timing{};
-  timing.front().read_ns = 1;
-  auto none              = read_sdk_deletions(plan.get(), 2, last, 0, {}, timing);
-  CHECK(timing.front().read_ns == 0);
+  auto none = read_sdk_deletions(plan.get(), 2, last, 0, {}, timing);
+  check_completed_selection(timing.front());
   REQUIRE(none.size() == 1);
   CHECK(std::holds_alternative<no_deletions>(none[0].mask));
   CHECK(measure_deletion_masks(last, 1, none).host == 0);
@@ -277,6 +285,7 @@ TEST_CASE("Paimon packed DV checks all descriptors before reading and restarts f
   // Cancel inside the first SDK read. No second read or partial pack may escape.
   std::stop_source stop;
   std::array<dv::read_timing, 4> times{};
+  times[2].read_ns    = 1;  // Reused storage must be cleared even for unvisited files.
   auto const baseline = pool->CurrentUsage();
   pool->pause_free    = true;
   auto pending        = std::async(std::launch::async, [&] {
@@ -360,10 +369,7 @@ TEST_CASE("Paimon shared DV reads overlap allocation and release without mixing 
     }
     REQUIRE_FALSE(pool->timed_out);
     CHECK(slow[0].read_ns <= fast[0].begin_ns);
-    CHECK(fast[0].begin_ns <= fast[0].read_ns);
-    CHECK(fast[0].read_ns <= fast[0].bitmap_ns);
-    CHECK(fast[0].bitmap_ns <= fast[0].release_ns);
-    CHECK(fast[0].release_ns <= fast[0].end_ns);
+    check_completed_selection(fast[0]);
     CHECK(fast[0].end_ns <= slow[0].bitmap_ns);
     REQUIRE(same.size() == 1);
     CHECK(std::get<std::vector<uint8_t>>(same.front().mask) == std::vector<uint8_t>{15});
@@ -392,7 +398,6 @@ TEST_CASE("Paimon DV reservation bounds actual peak and returns partial allocati
     original({{file.FileMeta().file_path, 4}, {plan->Files()[1].FileMeta().file_path, 3}},
              {{0, 0, 4}, {1, 0, 3}});
   std::array<dv::read_timing, 2> times{};
-  times[1].read_ns    = 1;
   auto const baseline = pool->CurrentUsage();
   pool->peak          = baseline;
   CHECK_THROWS_AS(read_sdk_deletions(plan.get(), 0, positions, 1, {}, std::span{times}.first(1)),
@@ -400,8 +405,8 @@ TEST_CASE("Paimon DV reservation bounds actual peak and returns partial allocati
   CHECK(pool->peak == baseline);
   auto load = [&] { return read_sdk_deletions(plan.get(), 0, positions, 1, {}, times); };
   REQUIRE(load().size() == 2);
-  CHECK(times[0].end_ns > 0);
-  CHECK(times[1].read_ns == 0);
+  check_completed_selection(times[0]);
+  check_completed_selection(times[1]);
   REQUIRE(pool->peak > baseline);
   CHECK(pool->CurrentUsage() == baseline);
   auto const exact = pool->peak;
