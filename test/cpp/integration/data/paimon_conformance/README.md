@@ -290,10 +290,8 @@ provides the committed `history` and `mor` fixtures automatically when
 `SIRIUS_PAIMON_KEYED_DB` is unset; set `SIRIUS_PAIMON_KEYED_DB` to an absolute
 database directory to override it, or pass `SIRIUS_PAIMON_KEYED_DB=""` when
 invoking `run_paimon_sdk_tests.py` directly to skip the separate signed
-capability case (`NOT RUN`). (`test/scripts/paimon_sdk.sh`, the CI native gate,
-treats both unset and empty `SIRIUS_PAIMON_KEYED_DB` as the committed
-`paimon_keyed/tpch.db` directory so an empty CI variable cannot silently skip
-capability qualification.)
+capability group (`NOT RUN`). The native CI wrapper `test/scripts/paimon_sdk.sh`
+always passes the committed database it verified, ignoring inherited overrides.
 Omit `--descriptor-revisions` only for an instrumented SDK that writes the
 adjacent `.sdk` reader counters at normal exit.
 
@@ -301,8 +299,14 @@ Enable `SIRIUS_PAIMON_NATIVE_SCAN`, `SIRIUS_PAIMON_DV`, and `SIRIUS_PAIMON_MOR`
 for this command. It requires physical planning, file mapping and merge
 tests and runs both hidden groups. It fails on missing trace data.
 Use `--planner-read-plan` in place of `--read-plan` for planner-only builds.
-These builds skip the native groups and direct execution. For a separate run with pinned installation receipts, follow
-the steps below.
+For standalone components, add `--component append`, `--component dv` or
+`--component mor` for each linked suite. These run without native SQL.
+The CI wrapper selects them from the checkout. The full `--read-plan` profile
+requires all three and their native cases. The separate hidden `[dv3073sdk]`
+suite needs `SIRIUS_TEST_DV_ROOT` with both `history` and `groups` and is
+not covered by the committed keyed database.
+
+For a separate run with pinned installation receipts, follow the steps below.
 
 Use an SDK-enabled Linux `sirius_unittest` with the ordinary Paimon GPU path available,
 a matching Paimon extension and SDK modules, and one reserved GPU. Set the

@@ -21,6 +21,8 @@ on:
       - "src/planner/paimon_*"
       - "src/transparent/plan_source_policy.*"
       - "test/cpp/transparent/test_plan_source_policy.cpp"
+      - "test/cpp/transparent/*paimon*"
+      - "test/cpp/pipeline/test_oom_reschedule.cpp"
       - "test/cpp/unittest.cpp"
       - "test/cpp/scan/memory.yaml"
       - "test/cpp/integration/integration*.yaml"

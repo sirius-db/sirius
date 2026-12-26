@@ -23,6 +23,11 @@ from run_e2e import (
 
 
 PLAN_CASES = {
+    "Paimon budget coordinator parks and resumes pressured scans",
+    "Paimon distinguishes statement floors regardless of the last registered scan",
+    "Paimon credits only unused pool allowance to the host balance",
+    "Paimon layout construction and execution floors fit in either binding order",
+    "Paimon validates corrupt file metadata before zero-row declines",
     "Paimon checks empty bindings and rejects unsupported inputs before admission",
     "Paimon protects progress and shares spare capacity across two scans",
     "Paimon retires the filesystem before modules on every planning exit",
@@ -33,6 +38,89 @@ PLAN_CASES = {
     "Paimon enforces cumulative manifest limits before decoding admitted bytes",
     "Paimon retains the reservation through the last consumer and releases on stop",
     "Paimon preserves corrupt input failures through later refusals and reopens",
+}
+
+DESCRIPTOR_CASES = {
+    "Paimon authorizes only snapshot-bound and historical append snapshots",
+    "Paimon RAW keeps the grant and checks all writer fields for narrow projections",
+    "Paimon SDK predicate pushdown validates filters and binds per-file descriptors",
+    "Paimon charges retained file predicates to disjoint statement pool grants",
+    "Paimon keeps inline file predicates without borrowing deletion vector capacity",
+    "Paimon discards over-budget file predicates atomically and checks cancellation",
+    "Paimon reads fragmented deletion frames and rejects incomplete input",
+    "Paimon validates positions even when the entire file is visible",
+    "Paimon declines lookup merge before requesting a reader schema",
+}
+
+# Require critical cases per translation unit. Execute all peers with the same tag.
+COMPONENT_CASES = {
+    "append": {
+        "paimon_append": {
+            "Paimon append prunes Parquet row groups and applies reader pushdown filters safely",
+            "Paimon mapped append decodes writer names and synthesizes only explicit constants",
+            "Adaptive Paimon claims respect skew, envelope, grant pressure and observed work",
+            "Paimon contention rechecks a smaller prefix then atomically tries the minimum",
+            "Paimon retries only typed open exhaustion and cuts only at an accepted prefix",
+            "Paimon adaptive source retries a smaller group before the minimum or waiting",
+            "Paimon append retires a stopped job and late device failure before reopening",
+        },
+        "paimon_mor": {
+            "Paimon MERGE reads metadata and payload before resolving versions"
+        },
+        "paimon_admission_failure": {
+            "Paimon admission contains LIMIT and join failures and serves the next waiter"
+        },
+        "paimon_limit_fanout": {
+            "Paimon parked scan retires only when every wired consumer is done"
+        },
+    },
+    "dv": {
+        "paimon_dv": {
+            "Paimon charges only selected deletion bytes across disjoint batches",
+            "Paimon deletion vectors use file positions across skipped groups and mixed files",
+            "Paimon deletion vectors hide the old file across reinsertion and reread",
+        },
+    },
+    "mor": {
+        "paimon_merge_group": {
+            "Paimon charges both runs even when very few keys overlap",
+            "Paimon budgets reinsert runs and compacted output separately",
+        },
+        "paimon_deduplicate": {
+            "Paimon applies a stale-value filter after version resolution",
+            "Paimon validates decoded runs before concatenating physical sections",
+        },
+    },
+}
+
+NATIVE_CASES = {
+    "paimon_mor": {
+        "Paimon MERGE never schedules a prefix or borrows the delivery grant"
+    },
+    "paimon_append": {
+        "Native Append delivers the bound SDK snapshot after cancellation",
+        "Paimon admission follows producer wiring to a join source",
+        "Paimon retries only before the scheduled append take",
+        "Paimon retries only before taking the scheduled MOR input",
+        "Paimon retries only before taking the scheduled DV input",
+        "Paimon DV pruning fits both mask allocations before scheduled decode",
+        "Paimon binds DV scratch per original file before registration",
+    },
+    "paimon_merge_group": {
+        "Paimon bounds retained layout storage before descriptor conversion"
+    },
+    "paimon_deduplicate": {"Paimon independent merge grants retire out of order"},
+}
+
+CAPABILITY_CASES = {
+    "Paimon native SQL requires the selected keyed reader before admission",
+    "Paimon statement floor decline preserves the bound join in every registration order",
+    "Paimon MOR value pushdown preserves snapshot visibility",
+}
+
+MOR_POLICY_CASES = {
+    "Paimon MERGE admits whole splits by file demand and validates their runs",
+    "Paimon MERGE handle shares cover running and retiring groups",
 }
 
 READ_PLAN_CASES = {
@@ -58,6 +146,17 @@ POLICY_CASES = {
 SESSION_CASE = "Paimon GPU planning is a session request"
 SESSION_REQUIRED = {
     SESSION_CASE,
+    "Paimon conservative predicate translator extracts safe pushdown trees",
+    "Paimon partition equality uses the optimized scan binding and keeps the residual",
+    "Paimon copy diagnostics retain input refusals without guessing split eligibility",
+    "Paimon shares effective space limits once and keeps physical group capacity",
+    "Paimon dynamic HOST share credits existing spill headroom before dividing queries",
+    "Paimon dynamic HOST admission leaves space for concurrent consumers",
+    "Paimon dynamic admission rechecks overlapping plans and protects DISK writers",
+    "Paimon dynamic FD shares retain spare opens beside DV indexes and merge groups",
+    "Paimon dynamic SDK shares protect input progress across preparation windows",
+    "Paimon dynamic planning slot follows the last HOST reservation owner",
+    "Paimon dynamic Q10 rounds once and rejects a one-byte short grant",
     "A Paimon planning decline returns the snapshot bound before publication",
     "Paimon authentication reports an unavailable or untrusted provider",
     "Only safe opaque Paimon predicates can use the original CPU plan",
@@ -227,6 +326,13 @@ def main():
         type=Path,
         help="Optional CI build-revisions.txt record for checkout verification",
     )
+    parser.add_argument(
+        "--component",
+        choices=COMPONENT_CASES,
+        action="append",
+        default=[],
+        help="Require a standalone component (repeatable, all implied by --read-plan)",
+    )
     args = parser.parse_args()
     revisions = None
     ci_revisions = None
@@ -253,12 +359,7 @@ def main():
         plan = PLAN_CASES - {
             "Paimon plans bound and historical append snapshots without authorizing direct reads"
         }
-        plan.update(
-            {
-                "Paimon authorizes only snapshot-bound and historical append snapshots",
-                "Paimon RAW keeps the grant and checks all writer fields for narrow projections",
-            }
-        )
+        plan.update(DESCRIPTOR_CASES)
         groups["plan"] = ("[paimon_append_plan]", len(plan), plan)
     if args.read_plan:
         groups["read-plan"] = (
@@ -275,10 +376,17 @@ def main():
         )
     else:
         print("Native read plan and merge: NOT RUN", flush=True)
+    components = COMPONENT_CASES if args.read_plan else args.component
+    for component in components:
+        for tag, cases in COMPONENT_CASES[component].items():
+            required = cases | NATIVE_CASES.get(tag, set()) if args.read_plan else cases
+            groups[tag] = (f"[{tag}]", len(required), required)
     if args.sql_policy:
         policy = POLICY_CASES.copy()
         if args.sql_policy == "session":
             policy.update(SESSION_REQUIRED)
+            if args.read_plan:
+                policy.update(MOR_POLICY_CASES)
         groups["policy"] = ("[paimon_sql_policy]", len(policy), policy)
         groups["signed-sql"] = (SIGNED_SQL, len(SIGNED_CASES), SIGNED_CASES)
     keyed_env = {}
@@ -292,10 +400,8 @@ def main():
             keyed_env["SIRIUS_PAIMON_KEYED_DB"] = str(keyed_path)
             groups["capabilities"] = (
                 "[paimon_signed_capabilities]",
-                1,
-                {
-                    "Paimon native SQL requires the selected keyed reader before admission"
-                },
+                len(CAPABILITY_CASES),
+                CAPABILITY_CASES,
             )
         else:
             print(

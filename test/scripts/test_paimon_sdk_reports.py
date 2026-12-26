@@ -13,6 +13,11 @@ import xml.etree.ElementTree as ET
 
 from run_paimon_sdk_tests import (
     SHARED_NATIVE_MODULES,
+    CAPABILITY_CASES,
+    COMPONENT_CASES,
+    DESCRIPTOR_CASES,
+    MOR_POLICY_CASES,
+    NATIVE_CASES,
     GROUPS,
     CASES,
     HISTORY_CASES,
@@ -210,7 +215,7 @@ class PaimonSdkReportsTest(unittest.TestCase):
 
 
 class DriverTests(unittest.TestCase):
-    def run_driver(self, mode):
+    def run_driver(self, mode, *, omit=None, component=None):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             binary = root / "catch"
@@ -222,6 +227,8 @@ from pathlib import Path
 import xml.etree.ElementTree as ET
 
 tag = sys.argv[1]
+if tag == "[paimon_signed_capabilities]":
+    assert Path(os.environ["SIRIUS_PAIMON_KEYED_DB"]) == Path(os.environ["EXPECTED_KEYED"])
 names = json.loads(os.environ["CASE_NAMES"])[tag]
 mode = os.environ["MODE"]
 listing = "--list-tests" in sys.argv
@@ -360,30 +367,37 @@ if (mode == "exit" and not listing) or (mode=="discovery-exit" and listing) or (
                 plan.remove(
                     "Paimon plans bound and historical append snapshots without authorizing direct reads"
                 )
-                plan.extend(
-                    [
-                        "Paimon authorizes only snapshot-bound and historical append snapshots",
-                        "Paimon RAW keeps the grant and checks all writer fields for narrow projections",
-                    ]
-                )
+                plan.extend(sorted(DESCRIPTOR_CASES))
                 names["[paimon_read_plan]"] = sorted(READ_PLAN_CASES)
                 names["[paimon_sdk_merge]"] = [
                     "Paimon MERGE binds the physical plan to the scheduled files and partition"
                 ]
                 if mode == "physical-omit":
                     names["[paimon_read_plan]"][0] = "unrelated replacement"
+            if mode == "stock":
+                options.append("--stock-controls")
+                if component:
+                    options.extend(["--component", component])
+                del names["[paimon_append_plan]"]
+            for key, cases in COMPONENT_CASES.items():
+                if key == component or "--read-plan" in options:
+                    for tag, required in cases.items():
+                        names[f"[{tag}]"] = sorted(required)
+            if "--read-plan" in options:
+                for tag, required in NATIVE_CASES.items():
+                    names[f"[{tag}]"].extend(sorted(required))
             extra_env = {}
             expected_ci_revs = None
             if mode in (
                 "physical-session",
+                "physical-opt-out",
                 "physical-ci-revisions-pass",
                 "physical-ci-revisions-mismatch",
                 "physical-leaf-symlink",
             ):
                 policy = "session"
-                names["[paimon_signed_capabilities]"] = [
-                    "Paimon native SQL requires the selected keyed reader before admission"
-                ]
+                names["[paimon_signed_capabilities]"] = sorted(CAPABILITY_CASES)
+                names["[paimon_sql_policy]"].extend(sorted(MOR_POLICY_CASES))
                 revs_obj = dict.fromkeys(
                     ("base", "head", "duckdb", "sirius", "paimon_sdk"), "a" * 40
                 )
@@ -403,7 +417,9 @@ if (mode == "exit" and not listing) or (mode=="discovery-exit" and listing) or (
                     SIRIUS_TEST_PAIMON_SDK_LIB_DIR=str(alias),
                     SIRIUS_PAIMON_TEST_EXTENSION=str(alias / "provider"),
                 )
-                if mode != "physical-session":
+                if mode == "physical-opt-out":
+                    extra_env["SIRIUS_PAIMON_KEYED_DB"] = ""
+                elif mode != "physical-session":
                     extra_env["SIRIUS_PAIMON_KEYED_DB"] = str(alias)
                 if mode in (
                     "physical-ci-revisions-pass",
@@ -540,6 +556,32 @@ if (mode == "exit" and not listing) or (mode=="discovery-exit" and listing) or (
             names["[paimon_e2e]"] = sorted(CASES)
             names["[paimon_e2e_history]"] = sorted(HISTORY_CASES)
             names[SIGNED_SQL] = sorted(SIGNED_CASES)
+            if omit:
+                tag, fragment = omit
+                selected = names[f"[{tag}]"]
+                if fragment == "resources":
+                    # Remove the resources translation unit, leave the other
+                    # policy sources registered under the same selector.
+                    selected[:] = [
+                        name
+                        for name in selected
+                        if not name.startswith(
+                            (
+                                "Paimon dynamic ",
+                                "Paimon shares effective ",
+                                "Paimon MERGE ",
+                            )
+                        )
+                    ]
+                elif fragment:
+                    # Keep the total unchanged, even for single-case groups.
+                    (idx,) = [i for i, case in enumerate(selected) if fragment in case]
+                    missing = selected[idx]
+                    selected[idx] = "unrelated replacement"
+                else:
+                    selected.clear()
+            env = os.environ.copy()
+            env.pop("SIRIUS_PAIMON_KEYED_DB", None)
             result = subprocess.run(
                 [
                     sys.executable,
@@ -547,19 +589,48 @@ if (mode == "exit" and not listing) or (mode=="discovery-exit" and listing) or (
                     str(binary),
                     str(reports),
                     *options,
-                    "--sql-policy",
-                    policy,
+                    *([] if mode == "stock" else ["--sql-policy", policy]),
                 ],
                 env={
-                    **os.environ,
+                    **env,
                     **extra_env,
                     "MODE": mode,
+                    "EXPECTED_KEYED": str(
+                        (
+                            Path(__file__).resolve().parents[1]
+                            / "cpp/integration/data/paimon_keyed/tpch.db"
+                        )
+                        if mode == "physical-session"
+                        else root.resolve()
+                    ),
                     "CASE_NAMES": json.dumps(names),
                     "GITHUB_STEP_SUMMARY": str(root / "summary"),
                 },
                 capture_output=True,
                 text=True,
             )
+            if omit:
+                self.assertNotEqual(result.returncode, 0)
+                if fragment == "resources":
+                    self.assertIn("cases, expected at least", result.stderr)
+                elif fragment:
+                    self.assertIn(
+                        "required Catch2 cases were not discovered", result.stderr
+                    )
+                    self.assertIn(missing, result.stderr)
+                else:
+                    self.assertIn(
+                        "missing or duplicate Catch2 case names", result.stderr
+                    )
+                self.assertFalse((root / "summary").exists())
+                return
+            if mode == "stock":
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertFalse((reports / "policy").exists())
+                self.assertFalse((reports / "plan").exists())
+                for tag in COMPONENT_CASES.get(component, {}):
+                    self.assertTrue((reports / tag / "run.xml").is_file())
+                return
             self.assertTrue((reports / "plan/discover.xml").exists(), result.stderr)
             if mode in ("empty", "omit", "replace-java", "discovery-exit"):
                 self.assertFalse((reports / "plan/run.xml").exists())
@@ -574,6 +645,11 @@ if (mode == "exit" and not listing) or (mode=="discovery-exit" and listing) or (
                 self.assertTrue((reports / group / "discover.xml").exists())
                 self.assertFalse((reports / group / "run.xml").exists())
                 self.assertFalse((root / "summary").exists())
+            elif mode == "physical-opt-out":
+                self.assertIn("Signed keyed capabilities NOT RUN", result.stdout)
+                self.assertFalse((reports / "capabilities").exists())
+                self.assertTrue((reports / "pair").exists())
+                self.assertNotEqual(result.returncode, 0)  # no direct evidence
             elif mode == "physical-session":
                 self.assertNotEqual(result.returncode, 0)
                 self.assertTrue(
@@ -645,7 +721,7 @@ if (mode == "exit" and not listing) or (mode=="discovery-exit" and listing) or (
                 self.assertFalse((root / "summary").exists())
             elif mode in ("ok", "bound"):
                 self.assertEqual(result.returncode, 0, result.stderr)
-                count = 3 if policy == "bound" else 7
+                count = len(names["[paimon_sql_policy]"])
                 self.assertIn(f"policy: {count} cases passed", result.stdout)
                 self.assertIn("signed-sql: 1 cases passed", result.stdout)
                 for group, (_, minimum, _) in GROUPS.items():
@@ -661,11 +737,35 @@ if (mode == "exit" and not listing) or (mode=="discovery-exit" and listing) or (
                 self.assertFalse((root / "summary").exists())
                 self.assertNotIn("arrow: 44 cases passed", result.stdout)
 
+    def test_component_builds(self):
+        for component in (None, *COMPONENT_CASES):
+            with self.subTest(component=component):
+                self.run_driver("stock", component=component)
+
+    def test_required_native_cases(self):
+        for tag, fragment in (
+            ("paimon_append_plan", "budget coordinator"),
+            ("paimon_append_plan", "validates corrupt file metadata"),
+            ("paimon_append_plan", "SDK predicate pushdown"),
+            ("paimon_sql_policy", "predicate translator"),
+            ("paimon_sql_policy", "resources"),
+            ("paimon_signed_capabilities", "statement floor"),
+            ("paimon_signed_capabilities", "MOR value pushdown"),
+            ("paimon_append", "DV pruning fits"),
+            ("paimon_admission_failure", None),
+            ("paimon_limit_fanout", None),
+            ("paimon_dv", None),
+            ("paimon_deduplicate", "validates decoded runs"),
+        ):
+            with self.subTest(tag=tag, fragment=fragment):
+                self.run_driver("physical-session", omit=(tag, fragment))
+
     def test_entry(self):
         for mode in (
             "ok",
             "physical-full",
             "physical-session",
+            "physical-opt-out",
             "physical-ci-revisions-pass",
             "physical-ci-revisions-mismatch",
             "physical-leaf-symlink",

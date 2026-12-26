@@ -3,7 +3,9 @@
 
 import hashlib
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+import re
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -106,6 +108,31 @@ int main() {
 
 
 class FixtureTests(unittest.TestCase):
+    def test_integration_paths(self):
+        workflow = (
+            Path(__file__).resolve().parents[2] / ".github/workflows/integration.yml"
+        )
+        paths = (
+            workflow.read_text()
+            .split("  pull_request:", 1)[1]
+            .split("  schedule:", 1)[0]
+        )
+        patterns = re.findall(r'^      - "([^"]+)"$', paths, re.MULTILINE)
+        for name in (
+            "test_paimon_resources.cpp",
+            "test_paimon_signed_sql.cpp",
+            "test_paimon_sql_policy.cpp",
+            "paimon_policy_test_helpers.hpp",
+            "test_plan_source_policy.cpp",
+            "test_other.cpp",
+        ):
+            path = PurePosixPath("test/cpp/transparent", name)
+            with self.subTest(path=path):
+                self.assertEqual(
+                    any(path.match(pattern) for pattern in patterns),
+                    name != "test_other.cpp",
+                )
+
     def test_sdk_checkout(self):
         # Exercise the two-runner boundary without building CUDA or downloading an SDK.
         script = Path(__file__).resolve().with_name("paimon_sdk.sh")
@@ -154,7 +181,10 @@ class FixtureTests(unittest.TestCase):
             # Stand in for the loader and record the selected arguments at the CLI boundary.
             write(
                 "test/scripts/run_paimon_sdk_tests.py",
-                "import sys; print(sys.argv[3:])",
+                "import os, sys; from pathlib import Path\n"
+                "if '--read-plan' in sys.argv:\n"
+                "    print(Path(os.environ['SIRIUS_PAIMON_KEYED_DB']).resolve())\n"
+                "else: print(sys.argv[3:])",
             )
             loader = root / "ldd"
             loader.write_text(
@@ -201,6 +231,7 @@ class FixtureTests(unittest.TestCase):
                                 "CONDA_PREFIX": str(ci_root),
                                 "PAIMON_REVISION": "sdk",
                                 "PAIMON_NATIVE": str(int(native)),
+                                "SIRIUS_PAIMON_KEYED_DB": str(root / "shadow"),
                                 "RUNTIME_SHA": run("sha256sum", bundle)
                                 .decode()
                                 .split()[0],
@@ -274,6 +305,52 @@ class FixtureTests(unittest.TestCase):
                 check()  # A committed omission also passes a checksum-only test.
                 fixtures.append(path)
                 write(path)
+
+            # The standalone components are linked even with native scan off.
+            for name in ("append_decoder", "deletion_visibility", "deduplicate"):
+                write(f"src/op/scan/paimon/{name}.cpp")
+            commit()
+            inventory.write_bytes(manifest())
+            check(["--component", "append", "--component", "dv", "--component", "mor"])
+
+            # Give the child two byte-identical databases. A result-only check
+            # cannot distinguish the unverified override from the CI checkout.
+            keyed = Path(data) / "paimon_keyed"
+            shutil.copytree(
+                Path(__file__).resolve().parents[1]
+                / "cpp/integration/data/paimon_keyed",
+                source / keyed,
+            )
+            database = source / keyed / "tpch.db"
+            shutil.copytree(database, root / "shadow")
+            fixtures.extend(
+                str(f.relative_to(source))
+                for f in (source / keyed).rglob("*")
+                if f.is_file()
+            )
+            for ext in ("cpp", "hpp"):
+                write("src/planner/paimon_sql." + ext)
+            commit()
+            inventory.write_bytes(manifest())
+            marker.touch()
+            # Replace only the remote Community installation and its pinned hash.
+            installer = root / "timeout"
+            installer.write_text(
+                '#!/bin/sh\nbase="$HOME/.duckdb/extensions/test/test"\n'
+                'mkdir -p "$base" && touch "$base/paimon.duckdb_extension" "$base/paimon.duckdb_extension.info"\n'
+            )
+            installer.chmod(0o700)
+            fixture_script = root / script.name
+            fixture_script.write_text(
+                re.sub(
+                    r"^provider_sha=.*$",
+                    "provider_sha=" + hashlib.sha256(b"").hexdigest(),
+                    script.read_text(),
+                    flags=re.MULTILINE,
+                )
+            )
+            script = fixture_script
+            check(database.resolve(), native=True)
 
     def test_committed_keyed_fixtures(self):
         keyed_root = (

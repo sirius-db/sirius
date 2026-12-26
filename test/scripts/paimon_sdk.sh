@@ -344,16 +344,25 @@ elif [[ "$phase" == test ]]; then
   if [[ ${PAIMON_NATIVE:-0} == 1 ]]; then
     test -n "$session"
     test -f "$runtime/physical-read-plan"
-    # Force the committed keyed fixtures when SIRIUS_PAIMON_KEYED_DB is unset or empty so
-    # CI cannot silently skip [paimon_signed_capabilities]; pass "" directly to
-    # run_paimon_sdk_tests.py only for manual local opt-out.
-    export SIRIUS_PAIMON_KEYED_DB="${SIRIUS_PAIMON_KEYED_DB:-$(realpath "$keyed")}"
+    # Bind the child to the same inventory checked above, even on a reused runner.
+    SIRIUS_PAIMON_KEYED_DB=$(realpath "$keyed")
+    export SIRIUS_PAIMON_KEYED_DB
     args+=(--read-plan --descriptor-revisions "$runtime/descriptor-revisions.json")
     if [[ -f "$runtime/build-revisions.txt" ]]; then
       args+=(--ci-build-revisions "$runtime/build-revisions.txt")
     fi
   elif [[ -f "$runtime/physical-read-plan" ]]; then
     args+=(--planner-read-plan)
+  fi
+  # These component tests also build before native SQL is available.
+  # Select from production sources, never from the test binary or test files.
+  if [[ ${PAIMON_NATIVE:-0} != 1 ]]; then
+    for component in append:append_decoder dv:deletion_visibility mor:deduplicate; do
+      linked_source=$(git ls-tree HEAD -- "src/op/scan/paimon/${component#*:}.cpp")
+      if [[ -n "$linked_source" ]]; then
+        args+=(--component "${component%:*}")
+      fi
+    done
   fi
   python test/scripts/run_paimon_sdk_tests.py "${args[@]}" \
     2>&1 | tee "$REPORT_DIR/tests.log"
