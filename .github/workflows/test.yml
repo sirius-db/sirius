@@ -116,6 +116,16 @@ jobs:
           set -o pipefail
           make -j$(nproc) 2>&1 | tee /tmp/build.log
 
+      - name: Check Paimon reader pins and signed CPU test registration
+        if: matrix.cuda.pixi-environment == 'default' && runner.arch == 'X64'
+        run: |
+          set -eo pipefail
+          corpus=test/cpp/integration/data/paimon_conformance
+          python3 "$corpus/build_extension.py" --check-only --duckdb sirius-duckdb/build/release/duckdb
+          xml=build/release/paimon-signed-discovery.xml
+          build/release/test/cpp/sirius_extension_host '[paimon_signed_cpu]' --list-tests --reporter xml --out "$xml"
+          python3 "$corpus/run_e2e.py" --check-signed-discovery "$xml"
+
       - name: Test NVRTC device runtime compilation without a GPU
         run: |
           pixi run -e ${{ matrix.cuda.pixi-environment }} \

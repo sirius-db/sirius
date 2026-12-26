@@ -1,0 +1,24 @@
+{
+  "version" : 3,
+  "id" : 0,
+  "fields" : [ {
+    "id" : 0,
+    "name" : "o_orderkey",
+    "type" : "BIGINT NOT NULL"
+  }, {
+    "id" : 1,
+    "name" : "o_custkey",
+    "type" : "BIGINT"
+  } ],
+  "highestFieldId" : 1,
+  "partitionKeys" : [ ],
+  "primaryKeys" : [ "o_orderkey" ],
+  "options" : {
+    "bucket" : "16",
+    "manifest.format" : "avro",
+    "file.format" : "parquet",
+    "merge-engine" : "deduplicate",
+    "deletion-vectors.enabled" : "true"
+  },
+  "timeMillis" : 1797504700813
+}

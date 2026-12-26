@@ -179,9 +179,14 @@ def normalize(value, type_name):
     if value is None:
         return None
     if type_name.startswith("DECIMAL("):
-        if isinstance(value, (float, bool)):
-            raise ValueError("Float/bool is not an exact decimal reference")
+        # Decimal also accepts digit tuples, whitespace and embedded underscores.
+        # DuckDB JSON returns exact numbers or a plain fixed-point string.
+        if type(value) not in (int, Decimal, str):
+            raise ValueError("Expected an exact decimal result")
+        # Preserve InvalidOperation for malformed numbers in case reports.
         result = Decimal(value)
+        if isinstance(value, str) and not re.fullmatch(r"-?[0-9]+(?:\.[0-9]+)?", value):
+            raise ValueError("Expected an exact decimal result")
         if not result.is_finite():
             raise ValueError("Non-finite decimal reference")
         return result

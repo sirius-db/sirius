@@ -19,6 +19,32 @@ set_target_properties(
 
 add_executable(sirius_unittest ${TEST_SOURCES} src/sirius_extension_entry.cpp
                                test/cpp/utils/sirius_extension_loader.cpp)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND SIRIUS_ENABLE_PAIMON_SDK)
+  target_sources(
+    sirius_unittest PRIVATE test/cpp/integration/test_paimon_e2e.cpp
+                            test/cpp/scan/test_paimon_sdk_oracle.cpp)
+  if(SIRIUS_PAIMON_SPLIT_DESCRIPTOR
+     AND SIRIUS_PAIMON_NATIVE_SCAN
+     AND SIRIUS_PAIMON_DV
+     AND SIRIUS_PAIMON_MOR)
+    target_sources(sirius_unittest
+                   PRIVATE test/cpp/scan/test_paimon_read_plan.cpp)
+  endif()
+endif()
+# Stock SDK tests can run independently of the native planner.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux"
+   AND SIRIUS_ENABLE_PAIMON_SDK
+   AND NOT TARGET Paimon::paimon_shared)
+  find_package(Paimon CONFIG REQUIRED)
+  target_link_libraries(sirius_unittest Paimon::paimon_shared)
+  target_compile_definitions(
+    sirius_unittest
+    PRIVATE
+      SIRIUS_PAIMON_LOCAL_MODULE="$<TARGET_FILE:Paimon::paimon_local_file_system_shared>"
+      SIRIUS_PAIMON_AVRO_MODULE="$<TARGET_FILE:Paimon::paimon_avro_file_format_shared>"
+      SIRIUS_PAIMON_PARQUET_MODULE="$<TARGET_FILE:Paimon::paimon_parquet_file_format_shared>"
+  )
+endif()
 # Export DuckDB's host API for third-party extensions such as Iceberg.
 set_target_properties(sirius_unittest PROPERTIES ENABLE_EXPORTS ON)
 # Load Sirius in a DuckDB-only host to avoid a second embedded engine copy.
@@ -26,6 +52,10 @@ add_executable(sirius_extension_host test/cpp/utils/duckdb_extension_host.cpp)
 target_link_libraries(sirius_extension_host PRIVATE Catch2::Catch2WithMain
                                                     sirius::duckdb_dependency)
 sirius_link_duckdb_extensions(sirius_extension_host PRIVATE)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  target_sources(sirius_extension_host
+                 PRIVATE test/cpp/integration/test_paimon_signed_cpu.cpp)
+endif()
 target_include_directories(sirius_extension_host
                            PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/test/cpp")
 target_compile_definitions(
