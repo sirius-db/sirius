@@ -121,6 +121,23 @@ struct paimon_syntax {
     auto visit = [&](unique_ptr<ParsedExpression>& expr) {
       inspect_expression(inspect_expression, expr, expr.get() == where);
     };
+    // DuckDB visits the WITH bodies with the same callback as the main query.
+    // A body can see earlier CTEs, but its own name or a later one may bind a
+    // view instead. An unused scan can then make the syntax count look right.
+    if (context) {
+      auto const& ctes = root->cte_map.map;
+      for (auto it = ctes.begin(); it != ctes.end(); ++it) {
+        if (!it->second->query_node) continue;
+        ParsedExpressionIterator::EnumerateQueryNodeChildren(
+          *it->second->query_node,
+          [](unique_ptr<ParsedExpression>&) {},
+          [&](TableRef& ref) {
+            if (ref.type != TableReferenceType::BASE_TABLE) return;
+            auto target = ctes.find(ref.Cast<BaseTableRef>().Table());
+            if (target != ctes.end() && target >= it) unknown = true;
+          });
+      }
+    }
     ParsedExpressionIterator::EnumerateQueryNodeChildren(*root, visit, [&](TableRef& ref) {
       if (ref.type == TableReferenceType::BASE_TABLE) {
         auto& table      = ref.Cast<BaseTableRef>();
