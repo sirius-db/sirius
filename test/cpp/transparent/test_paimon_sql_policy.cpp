@@ -417,6 +417,10 @@ TEST_CASE("Opaque Paimon fallback respects CTE definition order",
     CHECK_THROWS_WITH(check(sql), Catch::Matchers::ContainsSubstring("opaque scan"));
   }
   CHECK_NOTHROW(
+    check("WITH x AS (WITH x AS (SELECT id FROM paimon_scan()) SELECT * FROM x) "
+          "SELECT * FROM x"));
+  CHECK_NOTHROW(check("WITH x AS (SELECT * FROM x) SELECT id FROM paimon_scan()"));
+  CHECK_NOTHROW(
     check("WITH v AS (SELECT * FROM paimon_scan()), x AS (SELECT * FROM V) "
           "SELECT * FROM x"));
 }
