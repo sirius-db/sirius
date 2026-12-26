@@ -98,9 +98,14 @@ def fixture(root, pid, history=False, mutate=None):
             trace += encode(events)
         receipts[name] = (
             f"trace_range={start},{len(trace)}\n"
-            f"query_ordinal=6 gpu_execution={int(gpu)} fallback=false window_tasks_started_before=0 gpu_task_starts={int(gpu)}\n"
+            f"query_ordinal=6 planning_generation=6 gpu_execution={int(gpu)} fallback=false window_tasks_started_before=0 window_tasks_started_after={int(gpu)} gpu_task_starts={int(gpu)}\n"
             "observed_row=1,10.00\nobserved_row=1,10.00\nobserved_row=2,NULL\n"
             + ("observed_row=3,5.00\n" if name != "history" else "")
+            + (
+                "snapshot_1_oracle=typed_result_mismatch\n"
+                if name == "history-latest-control"
+                else ""
+            )
             + f"recovery=42 type=BIGINT\nprocess_id={pid}\n"
             + (
                 "collector_input=0\ngpu_device=0 execution_id=2\n"
@@ -390,11 +395,13 @@ class DecodeTests(unittest.TestCase):
             end["raw_batches"] = 2
 
         trace, sdk, receipts = fixture(root, 1, mutate=two_groups)
-        receipts["gpu"] += "collector_input=1\n"
+        receipts["gpu"] = receipts["gpu"].replace(
+            "gpu_device=", "collector_input=1\ngpu_device="
+        )
         with self.assertRaisesRegex(ValueError, "one collected batch"):
             check_run(trace, sdk, receipts, root, 1)
         receipts["gpu"] = receipts["gpu"].replace(
-            "gpu_task_starts=1", "gpu_task_starts=2"
+            "after=1 gpu_task_starts=1", "after=2 gpu_task_starts=2"
         )
         check_run(trace, sdk, receipts, root, 1)
 
@@ -410,6 +417,32 @@ class DecodeTests(unittest.TestCase):
         ):
             with self.assertRaises(ValueError):
                 check_run(corrupted, sdk, receipts, root, 1)
+
+    def test_conflicting_route_receipts(self):
+        root = Path("/warehouse")
+        trace, _, receipts = fixture(root, 1, mutate=descriptor_events)
+        for name, extra in (
+            ("gpu", receipts["forced-cpu"].splitlines()[-1]),
+            ("forced-cpu", "cpu_binding=failed"),
+            ("forced-cpu", "execution_id=2"),
+            ("gpu", "trace_range=bad"),
+            ("forced-cpu", "gpu_execution=1 fallback=true"),
+            ("gpu", "recovery=0 type=BIGINT"),
+            ("forced-cpu", "gpu_task_starts=1"),
+        ):
+            with self.subTest(extra=extra), self.assertRaises(ValueError):
+                check_route(
+                    trace,
+                    {**receipts, name: receipts[name] + extra + "\n"},
+                    root,
+                    1,
+                    descriptor=True,
+                )
+        cpu = receipts["forced-cpu"].replace("after=0", "after=1")
+        with self.assertRaises(ValueError):
+            check_route(
+                trace, {**receipts, "forced-cpu": cpu}, root, 1, descriptor=True
+            )
 
     def test_process_and_receipt_integrity(self):
         root = Path("/warehouse")
