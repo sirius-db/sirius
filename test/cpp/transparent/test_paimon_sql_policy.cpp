@@ -412,6 +412,8 @@ TEST_CASE("Opaque Paimon fallback respects CTE definition order",
          "WITH x AS (SELECT * FROM v), v AS (SELECT * FROM paimon_scan()) SELECT * FROM x",
          "WITH v AS (SELECT * FROM (SELECT * FROM v)), u AS (SELECT * FROM paimon_scan()) "
          "SELECT * FROM v",
+         "WITH RECURSIVE v(i) AS (SELECT id FROM v UNION ALL SELECT i+1 FROM v WHERE i<2), "
+         "u AS (SELECT * FROM paimon_scan()) SELECT * FROM v",
        }) {
     CAPTURE(sql);
     CHECK_THROWS_WITH(check(sql), Catch::Matchers::ContainsSubstring("opaque scan"));
@@ -424,6 +426,13 @@ TEST_CASE("Opaque Paimon fallback respects CTE definition order",
     check("WITH v AS (WITH v AS (SELECT id FROM paimon_scan()) SELECT * FROM v) "
           "SELECT * FROM v"));
   CHECK_NOTHROW(check("WITH v AS (SELECT * FROM v) SELECT id FROM paimon_scan()"));
+  CHECK_NOTHROW(
+    check("WITH v AS MATERIALIZED (SELECT id FROM paimon_scan()), "
+          "x AS (SELECT * FROM v), y AS (SELECT * FROM v) SELECT * FROM x CROSS JOIN y"));
+  CHECK_NOTHROW(check("WITH v AS NOT MATERIALIZED (SELECT id FROM paimon_scan()) SELECT * FROM v"));
+  CHECK_NOTHROW(
+    check("WITH RECURSIVE v(i) AS (SELECT id FROM paimon_scan() UNION ALL "
+          "SELECT i+1 FROM v WHERE i<2) SELECT * FROM v"));
   CHECK_NOTHROW(
     check("WITH v AS (SELECT * FROM paimon_scan()), x AS (SELECT * FROM V) "
           "SELECT * FROM x"));
