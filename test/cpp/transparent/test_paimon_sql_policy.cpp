@@ -421,6 +421,10 @@ TEST_CASE("Opaque Paimon fallback respects CTE definition order",
           "SELECT * FROM x"));
   CHECK_NOTHROW(check("WITH x AS (SELECT * FROM x) SELECT id FROM paimon_scan()"));
   CHECK_NOTHROW(
+    check("WITH v AS (WITH v AS (SELECT id FROM paimon_scan()) SELECT * FROM v) "
+          "SELECT * FROM v"));
+  CHECK_NOTHROW(check("WITH v AS (SELECT * FROM v) SELECT id FROM paimon_scan()"));
+  CHECK_NOTHROW(
     check("WITH v AS (SELECT * FROM paimon_scan()), x AS (SELECT * FROM V) "
           "SELECT * FROM x"));
 }
