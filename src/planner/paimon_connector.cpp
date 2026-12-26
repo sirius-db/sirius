@@ -78,11 +78,12 @@ std::shared_ptr<prepare_test_hooks const> current_prepare_hooks()
   return hook_stack.empty() ? nullptr : hook_stack.back();
 }
 
-bool is_merge_capacity_decline(paimon_planning_error const& error) noexcept
+bool is_capacity_decline(paimon_planning_error const& error, bool merge) noexcept
 {
   if (error.reason != paimon_refusal::limit) return false;
   std::string_view const msg(error.what());
-  return msg == "Paimon layout peak exceeds host grant" || msg == "Paimon unit exceeds scan limit";
+  return msg == "Paimon layout peak exceeds host grant" ||
+         (merge && msg == "Paimon unit exceeds scan limit");
 }
 
 bool is_merge_capacity_decline(std::length_error const& error) noexcept
@@ -735,8 +736,7 @@ std::optional<sm::preparation_request> prepare(op::sirius_physical_table_scan& s
             auto const is_merge = route == paimon_split_decision::merge;
             // RAW and DV may retain packed inputs. The budget checks every
             // charge against the peak reserved for this slot.
-            if (is_merge && !resident)
-              throw std::logic_error("Missing Paimon merge layout charge");
+            if (is_merge && !resident) throw std::logic_error("Missing Paimon merge layout charge");
             register_sql_plan(budget,
                               slot,
                               route,
@@ -757,8 +757,7 @@ std::optional<sm::preparation_request> prepare(op::sirius_physical_table_scan& s
           paimon_query_budget::notify_prepared,
           capacity);
       } catch (paimon_planning_error const& error) {
-        if (merge && is_merge_capacity_decline(error))
-          throw paimon_read_plan_declined(error.what());
+        if (is_capacity_decline(error, merge)) throw paimon_read_plan_declined(error.what());
         throw;
       } catch (std::length_error const& error) {
         if (merge && is_merge_capacity_decline(error))
