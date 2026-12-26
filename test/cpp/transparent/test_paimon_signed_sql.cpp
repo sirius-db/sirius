@@ -697,6 +697,112 @@ TEST_CASE("Paimon wide scans preserve safe bound fallback", "[.][paimon_signed_s
 }
 
 #ifdef SIRIUS_PAIMON_NATIVE_SCAN
+TEST_CASE("Paimon planning and device waits honor query deadlines", "[.][paimon_signed_sql]")
+{
+  using namespace std::chrono_literals;
+  sirius::util::env_guard const enabled("SIRIUS_DISABLE", std::nullopt);
+  sirius::test::GpuExecutionFixture fixture;
+  load_signed_paimon(fixture);
+  fixture.run_ok("SET enable_duckdb_fallback=false");
+  auto& con = *fixture.con;
+  auto ctx  = sirius::test::get_registered_sirius_context(con);
+  REQUIRE(ctx);
+  auto table = sirius::test::integration_config_path().parent_path() /
+               "data/paimon_conformance/warehouse/reference.db/append_basic";
+  auto sql = "SELECT id FROM paimon_scan(" + duckdb::Value(table.string()).ToSQLString() +
+             ", snapshot_from_id=2) WHERE amount >= 5.00 ORDER BY id";
+  fixture.run_ok(sql);
+  auto hosts = ctx->get_memory_manager().get_memory_spaces_for_tier(cucascade::memory::Tier::HOST);
+  REQUIRE_FALSE(hosts.empty());
+  auto& host        = *hosts.front();
+  auto capacity     = host.get_available_memory();
+  auto reservations = host.get_active_reservation_count();
+  duckdb::Connection outer(*fixture.db);
+  REQUIRE_FALSE(con.context->base_context);
+  enum class stage { sdk, first_error, device, outer_device };
+  for (auto phase : {stage::sdk, stage::first_error, stage::device, stage::outer_device}) {
+    CAPTURE(static_cast<int>(phase));
+    bool read = false, advanced = false, polled = false, worker_clear = false;
+    auto device = phase == stage::device || phase == stage::outer_device;
+    // Match the warmed HOST test budget. The SDK observer spans the entire
+    // budget so the caller must notice expiry before accepting a ready plan.
+    constexpr auto budget = 1000ms;
+    if (phase == stage::sdk)
+      fixture.run_ok("SET max_execution_time=" + std::to_string(budget.count()));
+    auto before = ctx->get_transparent_execution_stats();
+    if (phase == stage::outer_device) con.context->base_context = outer.context;
+    if (device) {
+      // Exercise the admitted callback with a pending future on the real
+      // owner. Resolve it on a missed check so the negative case cannot hang.
+      ctx->window_repository_hook_for_testing = [&](auto id) {
+        auto check                     = ctx->window_completion(id)->interrupted;
+        auto& target                   = phase == stage::outer_device ? outer : con;
+        target.context->query_deadline = 1;
+        worker_clear                   = !std::async(std::launch::async, check).get();
+        std::promise<void> done;
+        auto pending = done.get_future();
+        ctx->get_scan_manager().await_query_completion(id, pending, [&] {
+          polled      = true;
+          auto cancel = check();
+          done.set_value();
+          return cancel;
+        });
+        throw std::runtime_error("missed device deadline");
+      };
+    }
+    auto result = [&] {
+      sirius::planner::testing::scoped_paimon_prepare_hooks hooks(
+        {},
+        [&](size_t, uint64_t&, uint64_t&) {
+          advanced = true;
+          if (phase == stage::first_error) {
+            con.context->query_deadline = 1;
+            throw std::runtime_error("first planning failure");
+          }
+        },
+        {},
+        UINT64_MAX,
+        {},
+        [&](auto const&, auto const&) {
+          read = true;
+          if (phase == stage::sdk) std::this_thread::sleep_for(budget);
+        });
+      return con.Query(sql);
+    }();
+    ctx->window_repository_hook_for_testing = {};
+    con.context->base_context.reset();
+    outer.context->query_deadline.SetInvalid();
+    if (phase == stage::sdk) fixture.run_ok("RESET max_execution_time");
+    CHECK(read);
+    CHECK(advanced == (phase != stage::sdk));
+    CHECK(polled == device);
+    CHECK(worker_clear == device);
+    REQUIRE(result->HasError());
+    INFO(result->GetError());
+    CHECK(result->RowCount() == 0);
+    if (phase == stage::first_error) {
+      CHECK(result->GetErrorType() != duckdb::ExceptionType::INTERRUPT);
+      CHECK(result->GetError().find("first planning failure") != std::string::npos);
+    } else {
+      CHECK(result->GetErrorType() == duckdb::ExceptionType::INTERRUPT);
+      CHECK(result->GetError().find("Query exceeded maximum execution time") != std::string::npos);
+    }
+    result.reset();
+    auto after = ctx->get_transparent_execution_stats();
+    CHECK(after.fallbacks == before.fallbacks);
+    CHECK(after.fallback_replans == before.fallback_replans);
+    CHECK(after.runtime_fallbacks == before.runtime_fallbacks);
+    CHECK(ctx->admission_counts().active_queries == 0);
+    CHECK(ctx->admission_counts().queued_queries == 0);
+    CHECK(host.get_available_memory() == capacity);
+    CHECK(host.get_active_reservation_count() == reservations);
+    auto next = con.Query(sql);
+    REQUIRE_FALSE(next->HasError());
+    CHECK(fixture.collect_rows(*next, false) ==
+          std::vector<std::vector<std::string>>{{"1"}, {"1"}, {"3"}});
+  }
+}
+
 TEST_CASE("Paimon HOST admission waits outside the execution slot", "[.][paimon_signed_sql]")
 {
   namespace sm = sirius::scan_manager;
