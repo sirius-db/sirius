@@ -386,7 +386,7 @@ TEST_CASE("Paimon append reads the name-bound fixed decimal fixture only with ex
   REQUIRE(prefers_bulk_materialize(group->sources, group->options) == decode_bulk);
   auto batch = decode(std::move(group), stream, cudf::get_current_device_resource_ref(), {});
   auto view  = batch->view();
-  REQUIRE(download<int64_t>(view.column(0).head(), 4) == std::vector<int64_t>({1, 1, 2, 3}));
+  REQUIRE(download_required_int64(view.column(0)) == std::vector<int64_t>({1, 1, 2, 3}));
   auto amount = download<int64_t>(view.column(1).head(), 4);
   REQUIRE(amount[0] == 1000);
   REQUIRE(amount[1] == 1000);

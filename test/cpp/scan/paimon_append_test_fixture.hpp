@@ -110,9 +110,8 @@ std::vector<T> download(void const* ptr, std::size_t count)
   return values;
 }
 
-// These fixtures expect a key in every row. NULL payload bytes alone can
-// still match the expected key (in particular zero).
-inline auto download_keys(cudf::column_view const& keys)
+// NULL payload bytes alone can still match an expected value, especially zero.
+inline auto download_required_int64(cudf::column_view const& keys)
 {
   REQUIRE(keys.type().id() == cudf::type_id::INT64);
   REQUIRE(keys.null_count() == 0);
@@ -120,32 +119,46 @@ inline auto download_keys(cudf::column_view const& keys)
     auto const end = size_t(keys.offset()) + keys.size();
     auto mask      = download<cudf::bitmask_type>(keys.null_mask(), (end + 31) / 32);
     for (size_t i = keys.offset(); i < end; ++i)
-      if (!((mask[i / 32] >> (i % 32)) & 1)) FAIL("NULL key at row " << i - keys.offset());
+      if (!((mask[i / 32] >> (i % 32)) & 1)) FAIL("Unexpected NULL at row " << i - keys.offset());
   }
   return download<int64_t>(keys.data<int64_t>(), keys.size());
+}
+
+inline void check_fixture_rows(cudf::table_view view,
+                               append_split const& split,
+                               std::size_t first,
+                               std::size_t files)
+{
+  REQUIRE(view.column(0).type() == cudf::data_type(cudf::type_id::DECIMAL64, -2));
+  auto v = download<int64_t>(view.column(0).head(), view.num_rows());
+  auto k = download_required_int64(view.column(1));
+  REQUIRE(view.column(0).nullable());
+  auto mask = download<cudf::bitmask_type>(view.column(0).null_mask(), (view.num_rows() + 31) / 32);
+  int64_t pos = 0;
+  for (std::size_t j = 0; j < files; ++j) {
+    auto const& file = split.files.at(first + j);
+    for (int64_t i = 0; i < file.row_count; ++i, ++pos) {
+      bool valid = (mask.at(pos / 32) >> (pos % 32)) & 1;
+      if (k.at(pos) != i % 13 || valid != (i % 5 != 0) ||
+          (valid && v.at(pos) != (i % 17 - 7 + static_cast<int64_t>(first + j)) * 100))
+        FAIL("Incorrect Paimon value at file " << first + j << " row " << i);
+    }
+  }
+  REQUIRE(pos == view.num_rows());
 }
 
 inline void check_output(decoded_group const& batch, append_split const& split, std::size_t first)
 {
   auto const& input = batch.source();
-  auto view         = batch.view();
-  auto v            = download<int64_t>(view.column(0).head(), view.num_rows());
-  auto k            = download_keys(view.column(1));
-  REQUIRE(view.column(0).nullable());
-  auto mask = download<cudf::bitmask_type>(view.column(0).null_mask(), (view.num_rows() + 31) / 32);
+  check_fixture_rows(batch.view(), split, first, input.charge.files);
   int64_t pos = 0;
   for (std::size_t j = 0; j < input.charge.files; ++j) {
     auto const& file = split.files.at(first + j);
     REQUIRE(input.positions.domain()->files.at(j).identity == file.path);
-    for (int64_t i = 0; i < file.row_count; ++i, ++pos) {
-      bool valid = (mask.at(pos / 32) >> (pos % 32)) & 1;
-      if (input.positions.resolve(pos) != std::pair{j, i} || k.at(pos) != i % 13 ||
-          valid != (i % 5 != 0) ||
-          (valid && v.at(pos) != (i % 17 - 7 + static_cast<int64_t>(first + j)) * 100))
-        FAIL("Incorrect Paimon value or position at file " << first + j << " row " << i);
-    }
+    for (int64_t i = 0; i < file.row_count; ++i, ++pos)
+      if (input.positions.resolve(pos) != std::pair{j, i})
+        FAIL("Incorrect Paimon position at file " << first + j << " row " << i);
   }
-  REQUIRE(pos == view.num_rows());
 }
 
 struct cancel_on_allocation {

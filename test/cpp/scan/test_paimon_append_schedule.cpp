@@ -576,7 +576,7 @@ TEST_CASE("Paimon append prepares the next footer during device materialization"
   REQUIRE(second.has_value());
   auto b = decode_scheduled(metadata(**second), 42, 17, stream, mr.upstream, {});
   if (!barrier) {
-    auto ns = [](auto t) {
+    auto ns = [](auto t) -> int64_t {
       return std::chrono::duration_cast<std::chrono::nanoseconds>(t.time_since_epoch()).count();
     };
     auto const& decode = a->source().metrics;
@@ -705,10 +705,8 @@ TEST_CASE("Paimon scheduled decode holds its exact grant through final delivery"
   sirius::op::scan::owning_table_view consumer{std::move(batch), view};
   auto copy = consumer.release(stream, mr);
   REQUIRE(run.live.load() == 0);
-  REQUIRE(copy->num_rows() == f.split->files.front().row_count);
-  auto keys = download_keys(copy->view().column(1));
-  for (size_t i = 0; i < keys.size(); ++i)
-    if (keys[i] != static_cast<int64_t>(i % 13)) FAIL("Incorrect delivered key at row " << i);
+  REQUIRE(copy->num_columns() == 2);
+  check_fixture_rows(copy->view(), *f.split, 0, 1);
 }
 
 TEST_CASE("Paimon append retires a stopped job and late device failure before reopening",
@@ -866,8 +864,9 @@ void check_native_append_snapshot(fs::path const& root, bool require_multiple_gr
     duckdb::Connection con{db};
     for (auto const& file : plan->raw_splits.front()->files) {
       CAPTURE(file.path);
-      auto info = con.Query("SELECT count(DISTINCT row_group_id) FROM parquet_metadata(" +
-                            duckdb::Value(file.path).ToSQLString() + ")");
+      auto info =
+        con.Query("SELECT count(DISTINCT row_group_id) FROM parquet_metadata(" +
+                  duckdb::Value(file.path).ToSQLString() + ") WHERE row_group_num_rows > 0");
       REQUIRE(info != nullptr);
       REQUIRE_FALSE(info->HasError());
       auto chunk = info->Fetch();
@@ -1000,7 +999,7 @@ void check_native_append_snapshot(fs::path const& root, bool require_multiple_gr
         auto view = table->view();
         REQUIRE(view.num_rows() == 4);
         REQUIRE(view.num_columns() == 2);
-        auto keys  = download_keys(view.column(0));
+        auto keys  = download_required_int64(view.column(0));
         auto cents = download<int64_t>(view.column(1).head(), 4);
         REQUIRE(view.column(1).nullable());
         auto valid = download<cudf::bitmask_type>(view.column(1).null_mask(), 1)[0];
@@ -1207,8 +1206,7 @@ void check_native_partition(std::string const& name,
       auto column = view.column(i);
       REQUIRE(column.type().id() == cudf::type_id::INT64);
       if (column.null_count() == column.size()) continue;
-      REQUIRE(column.null_count() == 0);
-      auto values = download<int64_t>(column.head(), column.size());
+      auto values = download_required_int64(column);
       for (size_t j = 0; j < values.size(); ++j)
         rows[base + j][i] = values[j];
     }
