@@ -867,6 +867,72 @@ TEST_CASE("Paimon signed scans distinguish schema publication from snapshot expi
     CHECK(after.runtime_fallbacks == before.runtime_fallbacks);
     CHECK(ctx->admission_counts().active_queries == 0);
     CHECK(ctx->admission_counts().queued_queries == 0);
+
+    // Publish only on y after binding. In one direction x has already
+    // qualified when y declines. In the other, x must not be read at all.
+    using route = sirius::op::scan::paimon_split_decision;
+    sirius::test::disabled_optimizers_guard fixed_order{con, "join_order,build_side_probe_side"};
+    fixture.run_ok(fallback ? "SET enable_duckdb_fallback=true"
+                            : "SET enable_duckdb_fallback=false");
+    auto hosts =
+      ctx->get_memory_manager().get_memory_spaces_for_tier(cucascade::memory::Tier::HOST);
+    REQUIRE_FALSE(hosts.empty());
+    auto x = "(SELECT id FROM paimon_scan(" + duckdb::Value(source.string()).ToSQLString() +
+             ", snapshot_from_id=1) WHERE amount >= 5.00) x";
+    auto y     = "(" + prefix + ") WHERE amount >= 5.00) y";
+    auto trace = (fs::path(temp.directory) / "mixed.trace").string();
+    for (bool first : {false, true}) {
+      CAPTURE(first);
+      fs::rename(table / "schema/schema-1", table / "pending");
+      auto sql = "SELECT x.id * 10 + y.id AS id FROM " +
+                 (first ? y + " CROSS JOIN " + x : x + " CROSS JOIN " + y) + " ORDER BY id";
+      auto check_join = [](duckdb::QueryResult& result) {
+        check_signed_bigints(result, "id", {{"11"}, {"11"}, {"11"}, {"11"}, {"13"}, {"13"}});
+      };
+      sirius::util::env_guard const trace_env("SIRIUS_PAIMON_TRACE", trace);
+      before = ctx->get_transparent_execution_stats();
+      check_join(*con.Query(sql));
+      after = ctx->get_transparent_execution_stats();
+      REQUIRE(after.executions == before.executions + 1);
+      REQUIRE(after.fallbacks == before.fallbacks);
+      REQUIRE(fs::remove(trace));
+      auto const available    = hosts.front()->get_available_memory();
+      auto const reservations = hosts.front()->get_active_reservation_count();
+      state->next             = mutation::action::publish;
+      std::vector<route> planned;
+      auto mixed = [&] {
+        sirius::planner::testing::scoped_paimon_prepare_hooks observe(
+          {}, {}, {}, UINT64_MAX, {}, [&](auto const&, auto const& plan) {
+            planned.push_back(plan.admission);
+          });
+        return con.Query(sql);
+      }();
+      REQUIRE(state->next == mutation::action::idle);
+      auto const missing = route::missing_split_eligibility;
+      CHECK(planned == (first ? std::vector{missing} : std::vector{route::raw, missing}));
+      if (fallback) {
+        check_join(*mixed);
+      } else {
+        REQUIRE(mixed->HasError());
+        INFO(mixed->GetError());
+        CHECK(mixed->GetErrorType() == duckdb::ExceptionType::NOT_IMPLEMENTED);
+        CHECK(mixed->GetError().find(
+                first ? "[input 0: Paimon missing_split_eligibility] [input 1: not admitted]"
+                      : "[input 0: not admitted] [input 1: Paimon missing_split_eligibility]") !=
+              std::string::npos);
+        CHECK(mixed->RowCount() == 0);
+      }
+      mixed.reset();
+      auto const declined = ctx->get_transparent_execution_stats();
+      CHECK(declined.executions == after.executions);
+      CHECK(declined.fallbacks == after.fallbacks + fallback);
+      CHECK(declined.runtime_fallbacks == before.runtime_fallbacks);
+      CHECK(declined.fallback_replans == before.fallback_replans);
+      CHECK_FALSE(fs::exists(trace));
+      CHECK(ctx->get_scan_manager().num_active_queries() == 0);
+      CHECK(hosts.front()->get_available_memory() == available);
+      CHECK(hosts.front()->get_active_reservation_count() == reservations);
+    }
   }
 }
 
