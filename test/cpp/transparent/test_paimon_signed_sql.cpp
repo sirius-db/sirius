@@ -522,6 +522,30 @@ TEST_CASE("Bound Paimon joins keep their original rows or fail before execution"
   fixture.run_ok("RESET threads");
   fixture.run_ok("SET enable_duckdb_fallback=true");
   {
+    // A non-interrupt after takeover must reach the native source veto even
+    // with a valid CPU plan. The injection fires before the first GPU task.
+    fixture.run_ok("SET sirius_test_inject_transparent_gpu_error='paimon takeover'");
+    auto const before = context->get_transparent_execution_stats();
+    auto failed       = con.Query(scan(2));
+    fixture.run_ok("RESET sirius_test_inject_transparent_gpu_error");
+    REQUIRE(failed->HasError());
+    INFO(failed->GetError());
+    CHECK(failed->GetError().find("paimon_scan: connector policy forbids CPU replay") !=
+          std::string::npos);
+    CHECK(failed->GetError().find("injected transparent GPU failure: paimon takeover") !=
+          std::string::npos);
+    CHECK(failed->RowCount() == 0);
+    CHECK_THROWS(failed->Fetch());
+    auto const failed_stats = context->get_transparent_execution_stats();
+    CHECK(failed_stats.executions == before.executions + 1);
+    CHECK(failed_stats.fallbacks == before.fallbacks);
+    CHECK(failed_stats.runtime_fallbacks == before.runtime_fallbacks);
+    CHECK(failed_stats.fallback_replans == before.fallback_replans);
+    CHECK(context->admission_counts().active_queries == 0);
+    CHECK(context->admission_counts().queued_queries == 0);
+    route_rows(scan(2), {{"1"}, {"1"}, {"3"}});
+  }
+  {
     // Refuse the second RAW input before dispatch. Only the immutable
     // layout peak exceeding the grant permits the whole bound join to run.
     using namespace sirius::op::scan;
