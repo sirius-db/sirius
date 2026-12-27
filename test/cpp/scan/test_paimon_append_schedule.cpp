@@ -999,6 +999,7 @@ void check_native_append_snapshot(fs::path const& root, bool require_multiple_gr
         auto view = table->view();
         REQUIRE(view.num_rows() == 4);
         REQUIRE(view.num_columns() == 2);
+        REQUIRE(view.column(1).type() == cudf::data_type(cudf::type_id::DECIMAL64, -2));
         auto keys  = download_required_int64(view.column(0));
         auto cents = download<int64_t>(view.column(1).head(), 4);
         REQUIRE(view.column(1).nullable());
