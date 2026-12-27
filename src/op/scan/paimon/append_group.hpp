@@ -52,6 +52,30 @@ struct group_size {
   }
 };
 
+// Validate the whole hint before statistics can discard rows. A SQL residual
+// cannot recover a match lost by pruning with a malformed branch of an OR.
+inline bool valid_filter(filter_node const& node, std::span<field const> fields)
+{
+  using op   = filter_node::op;
+  using kind = filter_literal::kind;
+  if (node.operation == op::and_op || node.operation == op::or_op) {
+    return node.literals.empty() && !node.children.empty() &&
+           std::ranges::all_of(node.children,
+                               [&](auto const& child) { return valid_filter(child, fields); });
+  }
+  auto const col = std::ranges::find(fields, node.field_id, &field::id);
+  if (col == fields.end() || !node.children.empty()) return false;
+  if (node.operation == op::is_null || node.operation == op::is_not_null)
+    return node.literals.empty();
+  bool const list = node.operation == op::in_list || node.operation == op::not_in_list;
+  if (node.literals.empty() || (!list && node.literals.size() != 1)) return false;
+  return std::ranges::all_of(node.literals, [&](auto const& lit) {
+    if (lit.type == kind::bigint) return !col->precision && !col->signed_byte;
+    return col->scale == 2 && ((lit.type == kind::decimal12 && col->precision == 12) ||
+                               (lit.type == kind::decimal15 && col->precision == 15));
+  });
+}
+
 inline void validate(append_split const& split,
                      std::unordered_set<std::string_view>& paths,
                      std::span<size_t const> partition_breaks = {})
@@ -110,6 +134,8 @@ inline void validate(append_split const& split,
       partition_breaks = partition_breaks.subspan(1);
     }
     auto const& f = split.files[file_index];
+    if (f.pushdown_filter && !valid_filter(*f.pushdown_filter, split.fields))
+      throw std::invalid_argument("Invalid Paimon pushdown filter");
     if (f.mapping.empty() != split.files.front().mapping.empty() ||
         (!f.mapping.empty() && f.mapping.size() != projection.size()))
       throw std::invalid_argument("Inconsistent Paimon mapped projection");
@@ -126,10 +152,12 @@ inline void validate(append_split const& split,
                     (run == 0 ? *part != *key : m.from != split.files[run].mapping[i].from))) ||
           (std::holds_alternative<null_value>(m.from) &&
            (!target.nullable || f.schema_id == split.schema_id)) ||
-          (writer && (writer->id != target.id || writer->precision != target.precision ||
-                      writer->scale != target.scale || writer->nullable != target.nullable ||
-                      writer->signed_byte != target.signed_byte || writer->name.empty() ||
-                      writer->name.find('.') != writer->name.npos)))
+          (writer &&
+           (writer->id != target.id ||
+            (f.schema_id == split.schema_id && writer->name != target.name) ||
+            writer->precision != target.precision || writer->scale != target.scale ||
+            writer->nullable != target.nullable || writer->signed_byte != target.signed_byte ||
+            writer->name.empty() || writer->name.find('.') != writer->name.npos)))
         throw std::invalid_argument("Inconsistent Paimon mapped field");
     }
     if (f.schema_id < 0 || f.schema_id > split.schema_id ||
