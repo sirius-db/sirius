@@ -523,26 +523,42 @@ TEST_CASE("Bound Paimon joins keep their original rows or fail before execution"
   fixture.run_ok("SET enable_duckdb_fallback=true");
   {
     // A non-interrupt after takeover must reach the native source veto even
-    // with a valid CPU plan. The injection fires before the first GPU task.
+    // with a valid CPU plan. Check both sides of the first scan delivery.
+    auto no_replay = [&](std::string const& sql, char const* cause) {
+      CAPTURE(sql);
+      auto const before = context->get_transparent_execution_stats();
+      auto failed       = con.Query(sql);
+      REQUIRE(failed->HasError());
+      INFO(failed->GetError());
+      CHECK(failed->GetError().find("paimon_scan: connector policy forbids CPU replay") !=
+            std::string::npos);
+      CHECK(failed->GetError().find(cause) != std::string::npos);
+      CHECK(failed->RowCount() == 0);
+      CHECK_THROWS(failed->Fetch());
+      auto const failed_stats = context->get_transparent_execution_stats();
+      CHECK(failed_stats.executions == before.executions + 1);
+      CHECK(failed_stats.fallbacks == before.fallbacks);
+      CHECK(failed_stats.runtime_fallbacks == before.runtime_fallbacks);
+      CHECK(failed_stats.fallback_replans == before.fallback_replans);
+      CHECK(context->admission_counts().active_queries == 0);
+      CHECK(context->admission_counts().queued_queries == 0);
+    };
     fixture.run_ok("SET sirius_test_inject_transparent_gpu_error='paimon takeover'");
-    auto const before = context->get_transparent_execution_stats();
-    auto failed       = con.Query(scan(2));
+    no_replay(scan(2), "injected transparent GPU failure: paimon takeover");
     fixture.run_ok("RESET sirius_test_inject_transparent_gpu_error");
-    REQUIRE(failed->HasError());
-    INFO(failed->GetError());
-    CHECK(failed->GetError().find("paimon_scan: connector policy forbids CPU replay") !=
-          std::string::npos);
-    CHECK(failed->GetError().find("injected transparent GPU failure: paimon takeover") !=
-          std::string::npos);
-    CHECK(failed->RowCount() == 0);
-    CHECK_THROWS(failed->Fetch());
-    auto const failed_stats = context->get_transparent_execution_stats();
-    CHECK(failed_stats.executions == before.executions + 1);
-    CHECK(failed_stats.fallbacks == before.fallbacks);
-    CHECK(failed_stats.runtime_fallbacks == before.runtime_fallbacks);
-    CHECK(failed_stats.fallback_replans == before.fallback_replans);
-    CHECK(context->admission_counts().active_queries == 0);
-    CHECK(context->admission_counts().queued_queries == 0);
+    route_rows(scan(2), {{"1"}, {"1"}, {"3"}});
+
+    // The GPU projection needs real input. Only snapshot 2 has id=3,
+    // which takes the sum one past the signed TINYINT maximum.
+    {
+      auto trace = (std::filesystem::path(temp.directory) / "late.trace").string();
+      sirius::util::env_guard const trace_env("SIRIUS_PAIMON_TRACE", trace);
+      no_replay("SELECT CAST(id + 125 AS TINYINT)" + from, "Value out of range for a cast to");
+      std::ifstream input(trace);
+      std::string events{std::istreambuf_iterator<char>(input), {}};
+      CHECK(events.find(R"("event":"consume")") != std::string::npos);
+      CHECK(events.find(R"("event":"complete")") == std::string::npos);
+    }
     route_rows(scan(2), {{"1"}, {"1"}, {"3"}});
   }
   {
