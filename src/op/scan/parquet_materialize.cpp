@@ -387,7 +387,8 @@ std::unique_ptr<cudf::table> materialize_general(std::span<parquet_source const>
                                                  cudf::io::parquet_reader_options const& options,
                                                  ::cuda::stream_ref stream,
                                                  ::cuda::mr::device_resource_ref mr,
-                                                 parquet_read_metrics* metrics)
+                                                 parquet_read_metrics* metrics,
+                                                 std::stop_token const& stop)
 {
   std::vector<std::unique_ptr<cudf::io::datasource>> cudf_sources;
   std::vector<cudf::io::parquet::FileMetaData> metadatas;
@@ -410,6 +411,7 @@ std::unique_ptr<cudf::table> materialize_general(std::span<parquet_source const>
     opts.set_row_groups(std::move(rg_per_src));
   }
 
+  check_read_stop(stop);
   if (metrics) metrics->decode_begin = parquet_read_metrics::clock::now();
   auto [table, _] =
     cudf::io::read_parquet(std::move(cudf_sources), std::move(metadatas), opts, stream, mr);
@@ -467,7 +469,7 @@ std::unique_ptr<cudf::table> materialize_parquet_profiled(
   if (prefers_bulk_materialize(sources, options)) {
     return materialize_bulk(sources, options, ranges, stream, mr, metrics, stop);
   }
-  return materialize_general(sources, options, stream, mr, metrics);
+  return materialize_general(sources, options, stream, mr, metrics, stop);
 }
 
 }  // namespace sirius::op::scan
