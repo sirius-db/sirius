@@ -592,10 +592,38 @@ TEST_CASE("Paimon validates corrupt file metadata before zero-row declines", "[p
   write(std::string(original).replace(suffix, 8, ".unknown"));
   invalid();
 
+  // This Java append record ends with a nullable _DELETE_ROW_COUNT (long 0)
+  // and six more fields, followed by the 16-byte Avro sync marker.
+  auto const deletes = original.size() - 16 - 9;
+  REQUIRE(original.substr(deletes, 9) == "\x02\x00\x00\x02\x00\x00\x00\x00\x00"s);
+  auto absent = original;
+  absent.replace(deletes, 2, 1, '\0');
+  absent[block + 1] = '\x82';  // The null union arm shortens the block by one byte.
+  write(absent);
+  {
+    auto plan = p.run({0});
+    REQUIRE(plan->admission == option_route);
+    REQUIRE(plan->splits.size() == 1);
+    REQUIRE(plan->splits.front().files.size() == 1);
+    CHECK(plan->splits.front().files.front().row_count == 1);
+  }
+  REQUIRE(p.retained.expired());
+
   for (bool empty : {false, true}) {
     CAPTURE(empty);
     auto bytes = original;
     if (empty) bytes[size + 2] = '\0';
+    // Changing just the count from 0 to 1 must not authorize a raw append
+    // read or hide the invalid statistic behind a zero-row decline.
+    write(std::string(bytes).replace(deletes + 1, 1, 1, '\x02'));
+    try {
+      auto plan = p.run({0});
+      FAIL_CHECK("append with deletes returned admission " << static_cast<int>(plan->admission));
+    } catch (paimon_planning_error const& e) {
+      CHECK(e.reason == paimon_refusal::unsupported);
+    }
+    REQUIRE(p.retained.expired());
+
     // Keep the Avro block valid when replacing 330 (two bytes) with 12 or 13.
     auto small = bytes;
     small.replace(size, 2, 1, '\x18');

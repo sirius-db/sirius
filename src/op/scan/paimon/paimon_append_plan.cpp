@@ -1463,28 +1463,30 @@ std::shared_ptr<paimon_append_plan const> plan_paimon_append(paimon_read_metadat
     raw.snapshot_id = *out->snapshot_id;
     raw.schema_id   = out->schema_id;
     raw.split_index = index;
-    auto append     = [&](std::string const& name, int64_t size, int64_t rows, int64_t schema) {
+    auto append     = [&](auto const& meta) {
       check_paimon_stop(stop);
+      // Keyed tables resolve deletes through the SDK's visibility or merge plan.
+      if (!profile.keyed())
+        require(meta.delete_row_count.value_or(0) == 0, "Unsupported Paimon deletes");
+      auto const& name = meta.file_path;
       path file(name);
       require(file.is_absolute() && file.extension() == ".parquet" &&
                 name.find('\0') == name.npos && file.lexically_normal().native() == name &&
-                size > 12 && rows >= 0 && schema == m.schema_id,
+                meta.file_size > 12 && meta.row_count >= 0 && meta.schema_id == m.schema_id,
               "Unsupported Paimon data file");
-      if (rows == 0) declined = true;
+      if (meta.row_count == 0) declined = true;
       if (file.parent_path() != dir) {
         // A different bucket inside the bound table is inconsistent metadata.
         if (!file.lexically_relative(m.path).string().starts_with("../"))
           throw std::runtime_error("Paimon file outside its expected bucket");
         declined = true;
       }
-      raw.files.push_back({name, size, rows, schema});
+      raw.files.push_back({name, meta.file_size, meta.row_count, meta.schema_id});
     };
 #ifdef SIRIUS_PAIMON_SPLIT_DESCRIPTOR
     raw.files.reserve(descriptor.Files().size());
-    for (auto const& file : descriptor.Files()) {
-      auto const& f = file.FileMeta();
-      append(f.file_path, f.file_size, f.row_count, f.schema_id);
-    }
+    for (auto const& file : descriptor.Files())
+      append(file.FileMeta());
 #else
     {
       auto const files = data->GetFileList();
@@ -1493,10 +1495,8 @@ std::shared_ptr<paimon_append_plan const> plan_paimon_append(paimon_read_metadat
         retained.add(pq::string_copy_heap_bytes(f.file_path));
       pool->limit_sdk(limit, retained.bytes, scratch.bytes);
       raw.files.reserve(files.size());
-      for (auto const& f : files) {
-        require(f.delete_row_count.value_or(0) == 0, "Unsupported Paimon deletes");
-        append(f.file_path, f.file_size, f.row_count, f.schema_id);
-      }
+      for (auto const& f : files)
+        append(f);
     }
 #endif
     require(!raw.files.empty(), "Empty Paimon data split");
