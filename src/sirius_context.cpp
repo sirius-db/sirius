@@ -2473,19 +2473,6 @@ void apply_plan_decline_policy(std::exception_ptr error,
     } else if (!message.starts_with("read-view mismatch:")) {
       SIRIUS_LOG_INFO("Transparent execution fallback (unsupported): {}", message);
     }
-  } catch (sirius::not_implemented_exception& e) {
-    auto const message = sirius::sanitized_message(e);
-    sirius::transparent::require_s3_cpu_replay(source_policy, sql, message);
-    if (!duckdb_fallback_enabled(context)) {
-      throw NotImplementedException("GPU plan generation failed: " + message);
-    }
-    sirius::transparent::require_non_s3_cpu_replay(source_policy, message);
-    sirius_context.record_transparent_fallback();
-    if (stage == plan_decline_stage::replan) {
-      SIRIUS_LOG_INFO("Transparent execution fallback (replan unsupported): {}", message);
-    } else if (!message.starts_with("read-view mismatch:")) {
-      SIRIUS_LOG_INFO("Transparent execution fallback (unsupported): {}", message);
-    }
   } catch (std::exception& e) {
     auto const message = sirius::sanitized_message(e);
     sirius::transparent::require_s3_cpu_replay(source_policy, sql, message);
@@ -2703,23 +2690,24 @@ std::optional<SiriusContext::AdmittedQuery> SiriusContext::prepare_paimon(
     logical.reset();
     execution_slot.reset();
     permit_owner.reset();
-    auto policy = op.source_policy_;
+    auto policy             = op.source_policy_;
+    auto const* unsupported = dynamic_cast<sirius::not_implemented_exception const*>(&error);
     if (conn->paimon_request() &&
         (dynamic_cast<sirius::planner::paimon_read_plan_declined*>(&error) ||
          (!conn->paimon_request()->preparation_started &&
-          (dynamic_cast<NotImplementedException*>(&error) ||
-           dynamic_cast<sirius::not_implemented_exception*>(&error))))) {
+          (dynamic_cast<NotImplementedException*>(&error) || unsupported)))) {
       // Recheck before replay, without masking an earlier terminal failure
       // when a deadline passes during cleanup.
       check_cancel();
       permit_original_paimon(policy);
     }
-    apply_plan_decline_policy(std::current_exception(),
-                              plan_decline_stage::validation,
-                              policy,
-                              op.query_sql_,
-                              context,
-                              *this);
+    // Translate only at the Paimon boundary, after checking the original refusal for replay.
+    auto failure =
+      unsupported
+        ? std::make_exception_ptr(NotImplementedException(sirius::sanitized_message(error)))
+        : std::current_exception();
+    apply_plan_decline_policy(
+      failure, plan_decline_stage::validation, policy, op.query_sql_, context, *this);
     return std::nullopt;
   }
 }
