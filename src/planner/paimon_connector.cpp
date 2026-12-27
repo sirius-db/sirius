@@ -53,14 +53,8 @@
 #include <vector>
 
 namespace sirius::planner {
-namespace {
-using namespace op::scan;
-constexpr char profile[] = "paimon.get_bind_info.v1";
-namespace sm             = scan_manager;
-namespace pq             = op::scan::paimon_parquet;
-constexpr uint64_t mib   = 1ULL << 20;
-
-struct prepare_test_hooks {
+struct testing::prepare_test_hooks {
+  duckdb::ClientContext const* client;
   testing::paimon_plan_hook plan;
   testing::paimon_limit_hook limits;
   testing::paimon_make_scan_hook make_scan;
@@ -68,15 +62,26 @@ struct prepare_test_hooks {
   testing::paimon_floor_observer observe;
   testing::paimon_read_observer read;
 };
+namespace {
+using testing::prepare_test_hooks;
+using namespace op::scan;
+constexpr char profile[] = "paimon.get_bind_info.v1";
+namespace sm             = scan_manager;
+namespace pq             = op::scan::paimon_parquet;
+constexpr uint64_t mib   = 1ULL << 20;
+
 std::atomic<bool> has_prepare_hooks{false};
 std::mutex hook_mutex;
 std::vector<std::shared_ptr<prepare_test_hooks const>> hook_stack;
 
-std::shared_ptr<prepare_test_hooks const> current_prepare_hooks()
+std::shared_ptr<prepare_test_hooks const> current_prepare_hooks(
+  duckdb::ClientContext const& context)
 {
   if (!has_prepare_hooks.load(std::memory_order_acquire)) return {};
   std::lock_guard lock(hook_mutex);
-  return hook_stack.empty() ? nullptr : hook_stack.back();
+  for (auto it = hook_stack.rbegin(); it != hook_stack.rend(); ++it)
+    if ((*it)->client == &context) return *it;
+  return {};
 }
 
 bool is_capacity_decline(paimon_planning_error const& error, bool merge) noexcept
@@ -103,10 +108,10 @@ void register_sql_plan(paimon_query_budget const& budget,
                        size_t slot,
                        paimon_split_decision route,
                        paimon_query_budget::plan_limit bounds,
-                       size_t live)
+                       size_t live,
+                       prepare_test_hooks const* hooks)
 {
-  if (auto hooks = current_prepare_hooks(); hooks && hooks->observe)
-    hooks->observe(route, bounds.max_g, bounds.resident_bytes);
+  if (hooks && hooks->observe) hooks->observe(route, bounds.max_g, bounds.resident_bytes);
   try {
     budget.register_plan(slot, bounds, live);
   } catch (paimon_query_floor_error const& error) {
@@ -596,7 +601,7 @@ std::shared_ptr<paimon_append_plan const> plan_input(retained_scan const& scan,
       throw duckdb::InvalidInputException("Inconsistent Paimon partition pruning result");
     // No group or resident layout is needed. The exhausted reader cannot
     // register bounds, so this is the only registration for this scan.
-    register_sql_plan(*scan.budget, scan.slot, decision::empty, {}, scan.max_live_groups);
+    register_sql_plan(*scan.budget, scan.slot, decision::empty, {}, scan.max_live_groups, hooks);
     return result;
   }
   if (result->admission == decision::empty)
@@ -665,7 +670,7 @@ std::optional<sm::preparation_request> prepare(op::sirius_physical_table_scan& s
     },
     [&data, contract, &context, views = scan.read_views, types = scan.duckdb_types](
       std::shared_ptr<sm::preparation_admission> admission) {
-      auto const hooks = current_prepare_hooks();
+      auto const hooks = current_prepare_hooks(context);
       auto plan =
         hooks && hooks->plan ? hooks->plan(data.slot) : plan_bound(data, context, hooks.get());
       auto& limits = data.group_limits;
@@ -741,6 +746,7 @@ std::optional<sm::preparation_request> prepare(op::sirius_physical_table_scan& s
            window,
            capacity,
            trace,
+           hooks,
            live = data.max_live_groups](
             uint64_t host, uint64_t device, uint64_t waiting, uint64_t resident) {
             auto const is_merge = route == paimon_split_decision::merge;
@@ -751,7 +757,8 @@ std::optional<sm::preparation_request> prepare(op::sirius_physical_table_scan& s
                               slot,
                               route,
                               {host, device, waiting, window, resident, capacity, !is_merge, trace},
-                              live);
+                              live,
+                              hooks.get());
           },
           paimon_query_budget::notify_started,
           paimon_query_budget::notify_finished,
@@ -840,27 +847,29 @@ duckdb::unique_ptr<op::sirius_physical_operator> lower(op::sirius_physical_table
 }  // namespace
 
 namespace testing {
-scoped_paimon_prepare_hooks::scoped_paimon_prepare_hooks(paimon_plan_hook plan,
+scoped_paimon_prepare_hooks::scoped_paimon_prepare_hooks(duckdb::ClientContext& context,
+                                                         paimon_plan_hook plan,
                                                          paimon_limit_hook limits,
                                                          paimon_make_scan_hook make_scan,
                                                          uint64_t strict_device_bytes,
                                                          paimon_floor_observer observe,
                                                          paimon_read_observer read)
 {
-  auto frame = std::make_shared<prepare_test_hooks const>(prepare_test_hooks{std::move(plan),
-                                                                             std::move(limits),
-                                                                             std::move(make_scan),
-                                                                             strict_device_bytes,
-                                                                             std::move(observe),
-                                                                             std::move(read)});
+  frame_ = std::make_shared<prepare_test_hooks const>(prepare_test_hooks{&context,
+                                                                         std::move(plan),
+                                                                         std::move(limits),
+                                                                         std::move(make_scan),
+                                                                         strict_device_bytes,
+                                                                         std::move(observe),
+                                                                         std::move(read)});
   std::lock_guard lock(hook_mutex);
-  hook_stack.push_back(std::move(frame));
+  hook_stack.push_back(frame_);
   has_prepare_hooks.store(true, std::memory_order_release);
 }
 scoped_paimon_prepare_hooks::~scoped_paimon_prepare_hooks()
 {
   std::lock_guard lock(hook_mutex);
-  hook_stack.pop_back();
+  std::erase(hook_stack, frame_);
   has_prepare_hooks.store(!hook_stack.empty(), std::memory_order_release);
 }
 }  // namespace testing
@@ -1062,7 +1071,7 @@ void admit_paimon_query(duckdb::LogicalOperator& root,
     slots[scan->slot] = {
       scan->pool_bytes, limits.host_bytes, resources.hard, scan->max_live_groups};
   }
-  auto const hooks = current_prepare_hooks();
+  auto const hooks = current_prepare_hooks(context);
   paimon_query_budget budget(requested,
                              {resources.hard,
                               resources.stop,

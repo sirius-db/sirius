@@ -501,8 +501,9 @@ TEST_CASE("Bound Paimon joins keep their original rows or fail before execution"
     using namespace sirius::planner::testing;
     size_t main_calls = 0, pending_calls = 0;
     std::optional<scoped_paimon_prepare_hooks> first;
-    first.emplace(paimon_plan_hook{}, paimon_limit_hook{}, [&](size_t) { ++main_calls; });
-    scoped_paimon_prepare_hooks second({}, {}, [&](size_t) { ++pending_calls; });
+    first.emplace(
+      *con.context, paimon_plan_hook{}, paimon_limit_hook{}, [&](size_t) { ++main_calls; });
+    scoped_paimon_prepare_hooks second(*a.context, {}, {}, [&](size_t) { ++pending_calls; });
     auto held = a.Submit(scan(1));
     REQUIRE_FALSE(held->HasError());
     REQUIRE(probe.calls == 0);
@@ -600,9 +601,10 @@ TEST_CASE("Bound Paimon joins keep their original rows or fail before execution"
     constexpr auto peak  = "Paimon layout peak exceeds host grant";
     auto inject          = [&](paimon_refusal reason, char const* message, bool decline) {
       CAPTURE(message, decline);
-      sirius::planner::testing::scoped_paimon_prepare_hooks hooks({}, {}, [=](size_t slot) {
-        if (slot == 1) throw paimon_planning_error(reason, message);
-      });
+      sirius::planner::testing::scoped_paimon_prepare_hooks hooks(
+        *con.context, {}, {}, [=](size_t slot) {
+          if (slot == 1) throw paimon_planning_error(reason, message);
+        });
       if (decline) {
         fixture.run_ok("SET enable_duckdb_fallback=false");
         auto denied = con.Query(join);
@@ -874,7 +876,7 @@ TEST_CASE("Paimon signed scans distinguish schema publication from snapshot expi
     bool original = false;
     auto bound    = [&] {
       sirius::planner::testing::scoped_paimon_prepare_hooks observe(
-        {}, {}, {}, UINT64_MAX, {}, [&](auto const& read, auto const& plan) {
+        *con.context, {}, {}, {}, UINT64_MAX, {}, [&](auto const& read, auto const& plan) {
           original =
             read.schema_id == 0 && read.snapshot_id == 2 && plan.schema_id == 0 &&
             plan.snapshot_id == 2 &&
@@ -946,7 +948,7 @@ TEST_CASE("Paimon signed scans distinguish schema publication from snapshot expi
       std::vector<route> planned;
       auto mixed = [&] {
         sirius::planner::testing::scoped_paimon_prepare_hooks observe(
-          {}, {}, {}, UINT64_MAX, {}, [&](auto const&, auto const& plan) {
+          *con.context, {}, {}, {}, UINT64_MAX, {}, [&](auto const&, auto const& plan) {
             planned.push_back(plan.admission);
           });
         return con.Query(sql);
@@ -1177,6 +1179,7 @@ TEST_CASE("Paimon planning and device waits honor query deadlines", "[.][paimon_
     }
     auto result = [&] {
       sirius::planner::testing::scoped_paimon_prepare_hooks hooks(
+        *con.context,
         {},
         [&](size_t, uint64_t&, uint64_t&) {
           advanced = true;
@@ -1461,6 +1464,7 @@ TEST_CASE("Paimon MOR value pushdown preserves snapshot visibility",
     bool bound = false, sdk_value = false, early_filter = false;
     std::string predicate;
     sirius::planner::testing::scoped_paimon_prepare_hooks hooks(
+      *fixture.con->context,
       {},
       {},
       {},
@@ -1591,7 +1595,7 @@ TEST_CASE("Paimon statement floor decline preserves the bound join in every regi
         auto const available    = hosts.front()->get_available_memory();
         auto const reservations = hosts.front()->get_active_reservation_count();
         sirius::planner::testing::scoped_paimon_prepare_hooks hooks(
-          {}, {}, {}, strict, [&](route actual, uint64_t device, uint64_t resident) {
+          *con.context, {}, {}, {}, strict, [&](route actual, uint64_t device, uint64_t resident) {
             seen.push_back(actual);
             resident_bytes.push_back(resident);
             total += device;
@@ -1788,7 +1792,7 @@ TEST_CASE("Paimon native SQL requires the selected keyed reader before admission
     auto decline       = [&](bool decline_by_handles) {
       CAPTURE(decline_by_handles);
       sirius::planner::testing::scoped_paimon_prepare_hooks narrow(
-        {}, [decline_by_handles](size_t, uint64_t& handles, uint64_t& compressed) {
+        *con.context, {}, [decline_by_handles](size_t, uint64_t& handles, uint64_t& compressed) {
           if (decline_by_handles)
             handles = 1;
           else

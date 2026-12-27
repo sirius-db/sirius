@@ -480,7 +480,10 @@ TEST_CASE("Paimon MERGE admits whole splits by file demand and validates their r
       admit_paimon_query(
         *candidate, 1, *con.context, true, std::make_shared<int>(1), std::make_shared<int>(1));
       testing::scoped_paimon_prepare_hooks hooks(
-        [planned](size_t) { return planned; }, std::move(limit_hook), std::move(scan_hook));
+        *con.context,
+        [planned](size_t) { return planned; },
+        std::move(limit_hook),
+        std::move(scan_hook));
       sirius_physical_plan_generator generator(
         *con.context, scan_contract_provenance{std::nullopt, state->planning_generation()});
       (void)generator.create_plan(std::move(candidate));
