@@ -7,6 +7,7 @@ from pathlib import Path, PurePosixPath
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -40,13 +41,38 @@ class RelocationTest(unittest.TestCase):
                     text=True,
                     check=True,
                 )
-            exe = work / "resolve"
+            # A separate linked core lets dladdr identify the installation
+            # without a real SDK. Move the executable and libraries together.
+            header = work / "paimon/memory/memory_pool.h"
+            header.parent.mkdir(parents=True)
+            header.write_text("namespace paimon { void* GetMemoryPool(); }\n")
+            mac = sys.platform == "darwin"
+            core = "libfixture.dylib" if mac else "libfixture.so"
+            subprocess.run(
+                [
+                    compiler,
+                    "-x",
+                    "c++",
+                    "-",
+                    "-shared",
+                    "-fPIC",
+                    *([f"-Wl,-install_name,@rpath/{core}"] if mac else []),
+                    "-o",
+                    original / core,
+                ],
+                input="namespace paimon { void* GetMemoryPool() { return nullptr; } }",
+                text=True,
+                check=True,
+            )
+            exe = original / "resolve"
             subprocess.run(
                 [
                     compiler,
                     "-std=c++20",
                     "-I",
                     source,
+                    "-I",
+                    work,
                     "-x",
                     "c++",
                     "-",
@@ -55,6 +81,10 @@ class RelocationTest(unittest.TestCase):
                         f'-DSIRIUS_PAIMON_{key}_MODULE="{original/name}"'
                         for key, name in modules.items()
                     ),
+                    "-L",
+                    original,
+                    "-lfixture",
+                    "-Wl,-rpath,@loader_path" if mac else "-Wl,-rpath,$ORIGIN",
                     "-ldl",
                     "-o",
                     exe,
@@ -91,14 +121,30 @@ int main() {
                     self.assertEqual(result.stdout, str((expected / fixture).resolve()))
                 else:
                     self.assertEqual(result.returncode, 1, result.stderr)
+                return result.stderr
 
             probe(original)
+            alias = work / "aliases"
+            alias.mkdir()
+            for name in modules.values():
+                (alias / name).symlink_to(original / name)
+            probe(original, **{library: alias})
+            for name in modules.values():
+                with self.subTest(foreign=name):
+                    link = alias / name
+                    link.unlink()
+                    shutil.copyfile(original / name, link)
+                    error = probe(None, **{library: alias})
+                    self.assertIn("Paimon module differs from the linked SDK", error)
+                    link.unlink()
+                    link.symlink_to(original / name)
             # A bad override must fail even when all compiled paths still exist.
             for bad in ("", "relative", str(work / "missing"), str(work)):
                 probe(None, **{project: bad, library: original})
                 probe(None, **{project: original, library: bad})
             probe(None, **{project: original})
             original.rename(relocated)
+            exe = relocated / exe.name
             probe(relocated, **{project: relocated, library: relocated})
             for name in modules.values():
                 path = relocated / name
