@@ -446,10 +446,15 @@ class E2ERunnerTests(unittest.TestCase):
                     discovery=found,
                     expected=expected,
                 )
+                process = result.get("discovery", {}).get("process", {})
                 self.assertEqual(
-                    (self.attempt / "discovery/tests.xml").read_text(), found
+                    (process.get("termination"), process.get("exit_status")),
+                    ("exited", 0),
+                    result,
                 )
-                self.assertEqual(result["discovery"]["process"]["exit_status"], 0)
+                self.assertEqual(
+                    (self.attempt / "discovery/tests.xml").read_text(), found, result
+                )
                 if phase:
                     self.assertIn(phase, result["error"])
                 else:
