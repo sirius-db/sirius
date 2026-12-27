@@ -568,7 +568,7 @@ if (mode == "exit" and not listing) or (mode=="discovery-exit" and listing) or (
                         "Paimon planning and device waits honor query deadlines",
                     ]
                 )
-            if mode in ("ok", "physical-full"):
+            if mode in ("ok", "physical-ci-revisions-pass"):
                 names[SIGNED_SQL].append("additional signed SQL case")
             if omit:
                 tag, fragment = omit
@@ -767,10 +767,10 @@ if (mode == "exit" and not listing) or (mode=="discovery-exit" and listing) or (
     def test_required_signed_sql(self):
         for mode, fragment in (
             ("bound", "wide scans"),
-            ("physical-session", "wide scans"),
-            ("physical-session", "schema publication"),
-            ("physical-session", "signed admission cancels"),
-            ("physical-session", "honor query deadlines"),
+            ("physical-full", "wide scans"),
+            ("physical-full", "schema publication"),
+            ("physical-full", "signed admission cancels"),
+            ("physical-full", "honor query deadlines"),
         ):
             for drop in (True, False):
                 with self.subTest(mode=mode, fragment=fragment, drop=drop):
