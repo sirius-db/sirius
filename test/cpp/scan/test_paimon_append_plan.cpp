@@ -19,6 +19,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <initializer_list>
 #include <iterator>
 #include <map>
 #include <stop_token>
@@ -289,22 +290,33 @@ TEST_CASE("Paimon declines lookup merge before requesting a reader schema", "[pa
     auto const& Partition() const { return parts; }
     auto GetReadSchema() const { return schema(); }
   };
-  auto admit_deferred = [&](int64_t row_count) {
-    std::vector<deferred_split> splits{
-      {{{deferred_file{
-         {row_count, 0}, {{paimon::FieldReadInfo::Source::FILE, 0}}, make_key_schema}}},
-       {},
-       make_key_schema}};
+  auto admit_deferred = [&](std::initializer_list<int64_t> counts) {
+    std::vector<deferred_split> splits;
+    for (auto rows : counts) {
+      deferred_file file{{rows, 0}, {{paimon::FieldReadInfo::Source::FILE, 0}}, make_key_schema};
+      splits.push_back({{file}, {}, make_key_schema});
+    }
     return physical_read::admit(
-      splits, 1, {{0, "k", "BIGINT", false}}, {}, mock_caps{}, false, true, [] {});
+      splits, splits.size(), {{0, "k", "BIGINT", false}}, {}, mock_caps{}, false, true, [] {});
   };
 #ifdef SIRIUS_PAIMON_DV
-  CHECK(admit_deferred(4).has_value());
+  CHECK(admit_deferred({4}).has_value());
+  auto both = admit_deferred({4, 4});
+  REQUIRE(both.has_value());
+  REQUIRE(both->size() == 2);
+  for (auto const& files : *both)
+    CHECK(files.size() == 1);
 #else
-  CHECK_FALSE(admit_deferred(4).has_value());
+  CHECK_FALSE(admit_deferred({4}).has_value());
+  CHECK_FALSE(admit_deferred({4, 4}).has_value());
 #endif
-  CHECK_FALSE(admit_deferred(0).has_value());
-  CHECK_THROWS_WITH(admit_deferred(-1),
+  CHECK_FALSE(admit_deferred({0}).has_value());
+  CHECK_THROWS_WITH(admit_deferred({-1}),
+                    Catch::Matchers::ContainsSubstring("Invalid Paimon file row count"));
+  // Eligibility is scan-wide. A decline must not mask corruption in a later split.
+  CHECK_FALSE(admit_deferred({4, 0}).has_value());
+  CHECK_FALSE(admit_deferred({0, 4}).has_value());
+  CHECK_THROWS_WITH(admit_deferred({0, -1}),
                     Catch::Matchers::ContainsSubstring("Invalid Paimon file row count"));
 }
 
