@@ -223,7 +223,18 @@ inline void validate_merge_groups(merge_layout const& plan, std::size_t max_runs
 enum class merge_storage { decoded_table, independent_batches };
 
 namespace merge_detail {
-template <std::invocable<std::size_t> BatchCount>
+// A positive fractional count would truncate before deciding whether to pack a run.
+template <typename T>
+concept batch_count_value =
+  std::integral<std::remove_cvref_t<T>> && !std::same_as<std::remove_cvref_t<T>, bool> &&
+  sizeof(T) <= sizeof(uint64_t);
+
+template <typename F>
+concept batch_counter = requires(F& count, std::size_t i) {
+  { count(i) } -> batch_count_value;
+};
+
+template <batch_counter BatchCount>
 inline uint64_t validated_workspace_bytes(merge_layout const& plan,
                                           bool independent,
                                           BatchCount&& batch_count)
@@ -303,7 +314,7 @@ inline uint64_t validated_workspace_bytes(merge_layout const& plan,
   return peak;
 }
 
-template <std::invocable<std::size_t> BatchCount>
+template <batch_counter BatchCount>
 inline uint64_t workspace_bytes(merge_layout const& plan,
                                 std::size_t max_runs,
                                 bool independent,
@@ -317,7 +328,7 @@ inline uint64_t workspace_bytes(merge_layout const& plan,
 // The reduction grant includes the retained winners. The decoder and the
 // final delivery copy have separate grants. Library scratch routed through
 // the supplied resource must fit the same cap as the explicit allocations.
-template <std::invocable<std::size_t> BatchCount>
+template <merge_detail::batch_counter BatchCount>
 inline uint64_t deduplicate_workspace(merge_layout const& plan,
                                       std::size_t max_runs,
                                       BatchCount&& batch_count)
