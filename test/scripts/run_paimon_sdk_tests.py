@@ -164,9 +164,15 @@ SESSION_REQUIRED = {
     "Only safe opaque Paimon predicates can use the original CPU plan",
 }
 SIGNED_SQL = "[paimon_signed_sql]"
-SIGNED_CASES = {"Bound Paimon joins keep their original rows or fail before execution"}
+SIGNED_CASES = {
+    "Bound Paimon joins keep their original rows or fail before execution",
+    "Paimon wide scans preserve safe bound fallback",
+}
 NATIVE_SIGNED_CASES = SIGNED_CASES | {
-    "Paimon HOST admission waits outside the execution slot"
+    "Paimon signed scans distinguish schema publication from snapshot expiry",
+    "Paimon signed admission cancels and resumes behind occupied SQL slots",
+    "Paimon planning and device waits honor query deadlines",
+    "Paimon HOST admission waits outside the execution slot",
 }
 
 ORACLE_CASES = {
