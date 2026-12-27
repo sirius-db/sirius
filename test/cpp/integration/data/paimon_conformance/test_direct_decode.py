@@ -550,7 +550,7 @@ class DecodeTests(unittest.TestCase):
     def test_conflicting_route_receipts(self):
         root = Path("/warehouse")
         trace, _, receipts = fixture(root, 1, mutate=descriptor_events)
-        for ending in ("", "\vgarbage\n"):
+        for ending in ("", "\vgarbage\n", "\nfallback\n"):
             with self.subTest(ending=ending), self.assertRaisesRegex(
                 ValueError, "receipt"
             ):

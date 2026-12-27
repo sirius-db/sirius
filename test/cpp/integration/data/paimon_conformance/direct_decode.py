@@ -390,11 +390,11 @@ def check_route(trace, receipts, warehouse, pid, *, descriptor, plans=None):
             f"observed_row={i},{amount if amount is not None else 'NULL'}"
             for i, amount in case["rows"]
         ]
-        # The numeric result rendering has no '='. Consume every machine record
-        # once, so a valid line cannot mask contradictory or repeated evidence.
-        bounds, activity, *facts, outcome = (
-            line for line in receipt.split("\n") if "=" in line
-        )
+        bounds, activity, *facts, outcome = receipt[:-1].split("\n")
+        # Only the numeric ToString() rendering between activity and the
+        # first observed row can contain display lines without '='.
+        first = next((i for i, line in enumerate(facts) if "=" in line), len(facts))
+        facts = facts[first:]
         window = re.fullmatch(r"trace_range=(\d+),(\d+)", bounds, re.ASCII)
         require(window, "invalid trace range")
         start, stop = map(int, window.groups())
@@ -421,7 +421,10 @@ def check_route(trace, receipts, warehouse, pid, *, descriptor, plans=None):
         rows.extend(["recovery=42 type=BIGINT", f"process_id={pid}"])
         require(facts[: len(rows)] == rows, "wrong SQL rows, control, recovery or PID")
         inputs = facts[len(rows) :]
-        require(len(inputs) == tasks, "expected one collected batch per scan task")
+        require(
+            len(inputs) == tasks,
+            "expected one collected batch per scan task in receipt",
+        )
         if cpu:
             require(
                 start == stop
