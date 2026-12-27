@@ -183,6 +183,22 @@ TEST_CASE("Paimon GPU planning is a session request", "[integration][paimon_sql_
   CHECK(requested(con));
   duckdb::Connection other(*con.context->db);
   CHECK_FALSE(requested(other));
+
+  // Enabling Paimon must not reclassify a local planner refusal.
+  fixture.run_ok("CREATE TABLE local_keys(k DOUBLE)");
+  fixture.run_ok("INSERT INTO local_keys VALUES (1), (1), (2)");
+  fixture.run_ok("CHECKPOINT");
+  auto const sql = "SELECT k FROM local_keys INTERSECT ALL SELECT k FROM local_keys WHERE k < 2";
+  fixture.run_ok("SET gpu_execution=true");
+  fixture.run_ok("SET enable_duckdb_fallback=false");
+  auto denied = con.Query(sql);
+  REQUIRE(denied->HasError());
+  CHECK(denied->GetErrorType() == duckdb::ExceptionType::INVALID);
+  CHECK(denied->GetError().find("INTERSECT ALL on column 0 (DOUBLE): floating-point keys") !=
+        std::string::npos);
+  fixture.run_ok("SET enable_duckdb_fallback=true");
+  fixture.expect_plan_fallback_matches_cpu(sql);
+
   fixture.run_ok("RESET enable_paimon_gpu");
   CHECK_FALSE(requested(con));
 }
