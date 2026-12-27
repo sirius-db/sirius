@@ -176,7 +176,6 @@ class E2ERunnerTests(unittest.TestCase):
                 **(env or os.environ),
             },
         )
-        self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
         reports = list(output.glob("run-*/report.json"))
         self.assertEqual(len(reports), 1, result.stdout + result.stderr)
         self.attempt = reports[0].parent
@@ -191,6 +190,7 @@ class E2ERunnerTests(unittest.TestCase):
                 "report_sha256": hashlib.sha256(report_bytes).hexdigest(),
             },
         )
+        self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
         return self.report
 
     def test_complete_pair_passes_and_preserves_actual_argv_and_hash(self):
@@ -770,9 +770,9 @@ class E2ERunnerTests(unittest.TestCase):
                     ending=ending + change + "\n", extra=extra, env=env, expected=1
                 )
                 self.assertIn(diagnostic, report["error"])
-                shutil.rmtree(artifacts)
-                artifacts.mkdir()
-                (self.attempt / "report.json").unlink()
+            shutil.rmtree(artifacts)
+            artifacts.mkdir()
+            (self.attempt / "report.json").unlink()
         report = self.invoke(ending=ending, extra=extra, env=env)
         self.assertEqual(report["inputs"]["revisions"], pins["revisions"])
         self.assertEqual(report["inputs"]["artifacts"], pins["artifacts"])
