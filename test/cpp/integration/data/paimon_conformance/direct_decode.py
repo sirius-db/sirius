@@ -138,6 +138,11 @@ def check_scan(
             require("partition" not in event, "unexpected partition on append scan")
             if descriptor or "file_rows" in event:
                 check(event, file_rows=rows)
+            # An explicit zero denotes a fully pruned group. The general
+            # decoder can omit this group-level measurement altogether.
+            if "device_read_bytes" in event:
+                require(index == first, "device_read_bytes outside group leader")
+                number(event, "device_read_bytes", 1)
             if "prepare_task" in event:
                 check(event, prepare_task=unit)
             if "accepted_files" in event:
@@ -364,16 +369,20 @@ def check_route(trace, receipts, warehouse, pid, *, descriptor, plans=None):
     """Check all statement windows independently of process-wide instrumentation."""
     if plans is not None:
         require(plans.keys() == receipts.keys() - {"forced-cpu"}, "plan coverage")
-    require(
-        set(receipts) in ({"gpu", "forced-cpu"}, {"history", "history-latest-control"}),
-        "missing or unexpected statement receipt",
+    order = (
+        ("forced-cpu", "gpu")
+        if "gpu" in receipts
+        else ("history", "history-latest-control")
     )
+    require(set(receipts) == set(order), "missing or unexpected statement receipt")
     cases = json.loads(Path(__file__).with_name("expectations.json").read_bytes())[
         "cases"
     ]
-    windows = []
+    cursor = 0
     queries = set()
-    for name, receipt in receipts.items():
+    for name in order:
+        receipt = receipts[name]
+        require(receipt.endswith("\n"), "truncated receipt")
         snapshot = 1 if name == "history" else 2
         key = "append_a" if snapshot == 1 else "append_b"
         (case,) = [c for c in cases if c["id"] == key]
@@ -384,12 +393,13 @@ def check_route(trace, receipts, warehouse, pid, *, descriptor, plans=None):
         # The numeric result rendering has no '='. Consume every machine record
         # once, so a valid line cannot mask contradictory or repeated evidence.
         bounds, activity, *facts, outcome = (
-            line for line in receipt.splitlines() if "=" in line
+            line for line in receipt.split("\n") if "=" in line
         )
         window = re.fullmatch(r"trace_range=(\d+),(\d+)", bounds, re.ASCII)
         require(window, "invalid trace range")
         start, stop = map(int, window.groups())
-        windows.append((start, stop))
+        require(start == cursor <= stop, "trace range violates statement order")
+        cursor = stop
         cpu = name == "forced-cpu"
         stats = re.fullmatch(
             r"query_ordinal=([1-9]\d*) planning_generation=(\d+) gpu_execution=([01]) fallback=false "
@@ -433,7 +443,7 @@ def check_route(trace, receipts, warehouse, pid, *, descriptor, plans=None):
             destination = re.fullmatch(
                 r"gpu_device=(\d+) execution_id=([1-9]\d*)", outcome, re.ASCII
             )
-            require(destination, "invalid GPU outcome")
+            require(destination, "invalid GPU receipt outcome")
             device, execution = destination.groups()
             events = records(trace[start:stop])
             query = number(events[0], "query_id", 1)
@@ -452,8 +462,4 @@ def check_route(trace, receipts, warehouse, pid, *, descriptor, plans=None):
                 plans[name] if plans is not None else None,
                 descriptor=descriptor,
             )
-    cursor = 0
-    for start, stop in sorted(windows):
-        require(cursor == start <= stop, "unattributed or overlapping trace")
-        cursor = stop
     require(cursor == len(trace) > 0, "missing or extra trace")

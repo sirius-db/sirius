@@ -289,16 +289,28 @@ def validate_descriptor_abi(backend, sdk):
         symbols[role] = []
         for name in names:
             matches = re.findall(
-                rf"^[0-9a-fA-F ]*{kind} (paimon::{re.escape(name)}\([^\n]*\)(?: const)?)(?:@@?[^\s]+)?$",
+                rf"^[0-9a-fA-F ]*{kind} (paimon::{re.escape(name)}\([^\n]*\)(?: const)?)(@@?[^@\s]+)?$",
                 table,
                 re.MULTILINE,
             )
             if len(matches) != 1:
                 raise ValueError(f"Expected one {name} in {role}")
             symbols[role].append(matches[0])
-    if symbols["backend"] != symbols["sdk"]:
-        raise ValueError("Paimon descriptor ABI mismatch")
-    return symbols["sdk"]
+    for (required, version), (provided, export) in zip(
+        symbols["backend"], symbols["sdk"], strict=True
+    ):
+        # Unversioned imports need an unversioned or default export.
+        # An explicit @V can resolve to either @V or @@V.
+        if version:
+            compatible = not version.startswith("@@") and export in (
+                version,
+                "@" + version,
+            )
+        else:
+            compatible = not export or export.startswith("@@")
+        if required != provided or not compatible:
+            raise ValueError("Paimon descriptor ABI mismatch")
+    return [name for name, _ in symbols["sdk"]]
 
 
 def shared_native_modules(images, roles):
@@ -433,6 +445,7 @@ def verify_runtime_identity(
 def case_evidence(root, names=("gpu", "forced-cpu")):
     evidence = {}
     seen_contexts = set()
+    empty = hashlib.sha256(b"").hexdigest()
     for name in names:
         case = root / name
         files = {
@@ -444,6 +457,8 @@ def case_evidence(root, names=("gpu", "forced-cpu")):
                 "telemetry-directory.txt",
             )
         }
+        if files["sql.log"] == empty:
+            raise ValueError(f"Empty SQL log for {name}")
         with regular_reader(case / "telemetry-directory.txt") as stream:
             telemetry = root / os.fsdecode(stream.read())
         prefix = telemetry.relative_to(root)
@@ -479,7 +494,9 @@ def case_evidence(root, names=("gpu", "forced-cpu")):
             observed = digest(stream)
             if digest(case / checked) != observed:
                 raise ValueError(f"Changed checked {entity} telemetry for {name}")
-            if name == "forced-cpu" and observed != hashlib.sha256(b"").hexdigest():
+            if name != "forced-cpu" and observed == empty:
+                raise ValueError(f"Empty GPU {entity} telemetry for {name}")
+            if name == "forced-cpu" and observed != empty:
                 raise ValueError(f"Nonempty forced CPU {entity} telemetry")
             files[str(checked)] = observed
             files[str(stream.relative_to(root))] = observed
