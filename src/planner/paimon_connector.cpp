@@ -42,6 +42,7 @@
 #include <atomic>
 #include <cerrno>
 #include <cstdlib>
+#include <format>
 #include <future>
 #include <memory>
 #include <mutex>
@@ -527,6 +528,18 @@ certification_result certify(bound_table_scan const&,
   result.later_checks = {};
   return result;
 }
+[[noreturn]] void decline_split_plan(retained_scan const& scan, char const* reason)
+{
+  // Slots follow the original bindings, independent of preparation order.
+  // A sibling may have been planned already or never visited.
+  std::string message;
+  for (size_t i = 0; i < scan.scans; ++i) {
+    if (i) message += ' ';
+    message += std::format("[input {}: {}]", i, i == scan.slot ? reason : "not admitted");
+  }
+  throw paimon_read_plan_declined(message);
+}
+
 std::shared_ptr<paimon_append_plan const> plan_input(retained_scan const& scan,
                                                      prepare_test_hooks const* hooks,
                                                      sm::preparation_stop_token stop)
@@ -586,12 +599,10 @@ std::shared_ptr<paimon_append_plan const> plan_input(retained_scan const& scan,
     register_sql_plan(*scan.budget, scan.slot, decision::empty, {}, scan.max_live_groups);
     return result;
   }
-  if (result->admission == decision::missing_split_eligibility)
-    throw paimon_read_plan_declined("Paimon missing_split_eligibility");
   if (result->admission == decision::empty)
-    throw paimon_read_plan_declined("Paimon empty plan has no RAW scan");
+    decline_split_plan(scan, "Paimon empty plan has no RAW scan");
   if (result->admission != expected_route || result->raw_splits.empty())
-    throw paimon_read_plan_declined("Paimon missing_split_eligibility");
+    decline_split_plan(scan, "Paimon missing_split_eligibility");
   return result;
 }
 
