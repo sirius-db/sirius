@@ -58,6 +58,8 @@ inline bool valid_filter(filter_node const& node, std::span<field const> fields)
 {
   using op   = filter_node::op;
   using kind = filter_literal::kind;
+  // Only known operations can safely apply the all-NULL row group shortcut.
+  if (node.operation > op::is_not_null) return false;
   if (node.operation == op::and_op || node.operation == op::or_op) {
     return node.literals.empty() && !node.children.empty() &&
            std::ranges::all_of(node.children,

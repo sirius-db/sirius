@@ -79,6 +79,9 @@ TEST_CASE("Paimon admission validates every branch before row group pruning",
   }
   hint = filter_node{op::less_than, 1, {{kind::bigint, 7}, {kind::bigint, 8}}, {}};
   CHECK_THROWS_AS(validate(s), std::invalid_argument);
+  equal.operation = static_cast<op>(255);
+  hint            = equal;
+  CHECK_THROWS_AS(validate(s), std::invalid_argument);
 }
 
 TEST_CASE("Paimon rejects empty footer envelopes at admission",
