@@ -18,14 +18,12 @@ from run_paimon_sdk_tests import (
     DESCRIPTOR_CASES,
     MOR_POLICY_CASES,
     NATIVE_CASES,
-    NATIVE_SIGNED_CASES,
     GROUPS,
     CASES,
     HISTORY_CASES,
     POLICY_CASES,
     READ_PLAN_CASES,
     SESSION_REQUIRED,
-    SIGNED_CASES,
     SIGNED_SQL,
     read_discovery,
     verify_execution,
@@ -216,7 +214,7 @@ class PaimonSdkReportsTest(unittest.TestCase):
 
 
 class DriverTests(unittest.TestCase):
-    def run_driver(self, mode, *, omit=None, component=None):
+    def run_driver(self, mode, *, omit=None, component=None, drop=False):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             binary = root / "catch"
@@ -556,9 +554,22 @@ if (mode == "exit" and not listing) or (mode=="discovery-exit" and listing) or (
                 names["[paimon_sql_policy]"].extend(sorted(SESSION_REQUIRED))
             names["[paimon_e2e]"] = sorted(CASES)
             names["[paimon_e2e_history]"] = sorted(HISTORY_CASES)
-            names[SIGNED_SQL] = sorted(
-                NATIVE_SIGNED_CASES if "--read-plan" in options else SIGNED_CASES
-            )
+            # Independent Catch inventory, not derived from the driver's allowlist.
+            names[SIGNED_SQL] = [
+                "Bound Paimon joins keep their original rows or fail before execution",
+                "Paimon wide scans preserve safe bound fallback",
+            ]
+            if "--read-plan" in options:
+                names[SIGNED_SQL].extend(
+                    [
+                        "Paimon HOST admission waits outside the execution slot",
+                        "Paimon signed scans distinguish schema publication from snapshot expiry",
+                        "Paimon signed admission cancels and resumes behind occupied SQL slots",
+                        "Paimon planning and device waits honor query deadlines",
+                    ]
+                )
+            if mode in ("ok", "physical-full"):
+                names[SIGNED_SQL].append("additional signed SQL case")
             if omit:
                 tag, fragment = omit
                 selected = names[f"[{tag}]"]
@@ -577,10 +588,12 @@ if (mode == "exit" and not listing) or (mode=="discovery-exit" and listing) or (
                         )
                     ]
                 elif fragment:
-                    # Keep the total unchanged, even for single-case groups.
                     (idx,) = [i for i, case in enumerate(selected) if fragment in case]
                     missing = selected[idx]
-                    selected[idx] = "unrelated replacement"
+                    if drop:
+                        del selected[idx]
+                    else:
+                        selected[idx] = "unrelated replacement"
                 else:
                     selected.clear()
             env = os.environ.copy()
@@ -614,7 +627,7 @@ if (mode == "exit" and not listing) or (mode=="discovery-exit" and listing) or (
             )
             if omit:
                 self.assertNotEqual(result.returncode, 0)
-                if fragment == "resources":
+                if drop or fragment == "resources":
                     self.assertIn("cases, expected at least", result.stderr)
                 elif fragment:
                     self.assertIn(
@@ -726,7 +739,9 @@ if (mode == "exit" and not listing) or (mode=="discovery-exit" and listing) or (
                 self.assertEqual(result.returncode, 0, result.stderr)
                 count = len(names["[paimon_sql_policy]"])
                 self.assertIn(f"policy: {count} cases passed", result.stdout)
-                self.assertIn("signed-sql: 1 cases passed", result.stdout)
+                self.assertIn(
+                    f"signed-sql: {len(names[SIGNED_SQL])} cases passed", result.stdout
+                )
                 for group, (_, minimum, _) in GROUPS.items():
                     self.assertIn(f"{group}: {minimum} cases passed", result.stdout)
             else:
@@ -748,6 +763,20 @@ if (mode == "exit" and not listing) or (mode=="discovery-exit" and listing) or (
         self.run_driver(
             "stock", component="append", omit=("paimon_append", "projected chunks stay")
         )
+
+    def test_required_signed_sql(self):
+        for mode, fragment in (
+            ("bound", "wide scans"),
+            ("physical-session", "wide scans"),
+            ("physical-session", "schema publication"),
+            ("physical-session", "signed admission cancels"),
+            ("physical-session", "honor query deadlines"),
+        ):
+            for drop in (True, False):
+                with self.subTest(mode=mode, fragment=fragment, drop=drop):
+                    self.run_driver(
+                        mode, omit=("paimon_signed_sql", fragment), drop=drop
+                    )
 
     def test_required_native_cases(self):
         for tag, fragment in (
