@@ -35,6 +35,7 @@
 #include <fstream>
 #include <future>
 #include <iterator>
+#include <optional>
 #include <stdexcept>
 #include <stop_token>
 #include <string>
@@ -495,13 +496,25 @@ TEST_CASE("Bound Paimon joins keep their original rows or fail before execution"
                      "SET enable_duckdb_fallback=false"})
       REQUIRE_FALSE(a.Query(sql)->HasError());
     paimon_envelopes probe(*context);
+    // Both scopes are live, and the first exits while a's query is pending.
+    // Each connection must see only its own callback, including on Complete.
+    using namespace sirius::planner::testing;
+    size_t main_calls = 0, pending_calls = 0;
+    std::optional<scoped_paimon_prepare_hooks> first;
+    first.emplace(paimon_plan_hook{}, paimon_limit_hook{}, [&](size_t) { ++main_calls; });
+    scoped_paimon_prepare_hooks second({}, {}, [&](size_t) { ++pending_calls; });
     auto held = a.Submit(scan(1));
     REQUIRE_FALSE(held->HasError());
     REQUIRE(probe.calls == 0);
     rows(scan(2), {{"1"}, {"1"}, {"3"}});
     REQUIRE(probe.calls == 1);
+    CHECK(main_calls == 1);
+    CHECK(pending_calls == 0);
+    first.reset();
     held->Complete();
     REQUIRE_FALSE(held->HasError());
+    CHECK(main_calls == 1);
+    CHECK(pending_calls == 1);
     CHECK(fixture.collect_rows(*held) == std::vector<std::vector<std::string>>{{"1"}, {"1"}});
     REQUIRE(probe.calls == 2);
     auto dropped = a.Submit(scan(2));
