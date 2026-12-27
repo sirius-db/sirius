@@ -653,6 +653,15 @@ TEST_CASE("Paimon descriptor rejects a missing referenced index without exposing
     auto close_err = partial.Close();
     REQUIRE(close_err.IsIOError());
   }
+  // Compare with the SDK on the same input. Only the public code may cross the boundary.
+  auto check_read_error = [](descriptor const& plan, row_lineage const& pos) {
+    auto bad = plan.Files().front().ReadRowSelection();
+    REQUIRE_FALSE(bad.ok());
+    CHECK_THROWS_MATCHES(
+      read_sdk_deletions(&plan, 0, pos, 1),
+      std::runtime_error,
+      Catch::Matchers::Message("Paimon DV read failed: " + bad.status().CodeAsString()));
+  };
   {
     // A missing index under a directory containing "crc" must not leak the path.
     auto crc_path = std::filesystem::path(temp.directory) / "private-crc-table";
@@ -661,14 +670,7 @@ TEST_CASE("Paimon descriptor rejects a missing referenced index without exposing
     REQUIRE(crc_desc->Files().size() == 2);
     std::filesystem::remove_all(crc_path / "index");
     auto crc_pos = original({{crc_desc->Files().front().FileMeta().file_path, 4}}, {{0, 0, 4}});
-    try {
-      (void)read_sdk_deletions(crc_desc.get(), 0, crc_pos, 1);
-      FAIL("missing DV index under crc directory became visible");
-    } catch (std::runtime_error const& error) {
-      auto const msg = std::string_view(error.what());
-      CHECK(msg.starts_with("Paimon DV read failed: "));
-      CHECK(msg.find("private-crc-table") == std::string_view::npos);
-    }
+    check_read_error(*crc_desc, crc_pos);
   }
   auto parked = index;
   parked += ".parked";
@@ -692,14 +694,7 @@ TEST_CASE("Paimon descriptor rejects a missing referenced index without exposing
   CHECK_THROWS_AS(read_sdk_deletions(d.get(), 0, wrong, 1, {}, untouched), std::invalid_argument);
   CHECK(untouched[0].begin_ns == 0);
   CHECK(untouched[1].begin_ns == 0);
-  try {
-    (void)read_sdk_deletions(d.get(), 0, positions, 1);
-    FAIL("missing DV index became visible");
-  } catch (std::runtime_error const& error) {
-    auto const msg = std::string_view(error.what());
-    CHECK(msg.starts_with("Paimon DV read failed"));
-    CHECK(msg.find("private-table") == std::string_view::npos);
-  }
+  check_read_error(*d, positions);
   // This pinned history index encodes a single Roaring32 run [0, 4).
   // Replace only the run container and its CRC32 in a private copy. A stale
   // checksum would exercise the CRC guard instead of the intended checks.
@@ -708,16 +703,7 @@ TEST_CASE("Paimon descriptor rejects a missing referenced index without exposing
     out.write(frame.data(), frame.size());
     out.close();
     REQUIRE(out.good());
-    auto bad = file.ReadRowSelection();
-    REQUIRE_FALSE(bad.ok());
-    try {
-      (void)read_sdk_deletions(d.get(), 0, positions, 1);
-      FAIL("corrupt DV index became visible");
-    } catch (std::runtime_error const& error) {
-      auto const msg = std::string_view(error.what());
-      CHECK(msg.starts_with("Paimon DV read failed: "));
-      CHECK(msg.find("private-table") == std::string_view::npos);
-    }
+    check_read_error(*d, positions);
     std::filesystem::remove(index);
   };
   auto reject_run = [&](std::array<unsigned char, 12> tail) {
