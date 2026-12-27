@@ -8,6 +8,11 @@
 namespace {
 using namespace sirius::op::scan::paimon_parquet;
 
+template <typename T>
+concept accepts_batch_count = requires(merge_layout const& plan, T (*count)(std::size_t)) {
+  deduplicate_workspace(plan, 1, count);
+};
+
 TEST_CASE("Paimon rejects impossible group counts before checking membership",
           "[paimon_merge_group]")
 {
@@ -264,6 +269,9 @@ TEST_CASE("Paimon charges packing only while interleaved runs compete", "[paimon
           deduplicate_workspace(large, 2));
   REQUIRE(deduplicate_workspace(large, 2, [](std::size_t) { return 2; }) < (96ULL << 20));
   REQUIRE(deduplicate_workspace(large, 2, merge_storage::independent_batches) > (1ULL << 30));
+  CHECK(accepts_batch_count<std::size_t>);
+  CHECK_FALSE(accepts_batch_count<bool>);
+  CHECK_FALSE(accepts_batch_count<double>);
   REQUIRE_THROWS_MATCHES(deduplicate_workspace(large, 2, [](std::size_t) { return 0U; }),
                          std::invalid_argument,
                          Catch::Matchers::Message("Missing Paimon MERGE batch count"));

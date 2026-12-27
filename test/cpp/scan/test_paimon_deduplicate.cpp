@@ -705,6 +705,24 @@ TEST_CASE("Paimon one run preserves file and batch boundaries", "[paimon_dedupli
   REQUIRE(download(run()->view()) == expected);
   REQUIRE(stats.merge_inputs == 0);
   REQUIRE(stats.packed_rows == 0);
+  // Same data and adjacent offsets. Only the first slice uses an all-null mask.
+  // Borrowing it across the boundary would also null out the third winner.
+  {
+    auto masked = upload({{1, 0, 0, 11}, {2, 0, 0, 22}, {3, 0, 2, 33}, {4, 0, 3, 44}}, 3);
+    auto value  = original.column(3);
+    cudf::column_view nulls{
+      value.type(), value.size(), value.head(), masked->view().column(3).null_mask(), value.size()};
+    files[0].batches[0] =
+      cudf::table_view{{original.column(0), original.column(1), original.column(2), nulls}};
+    auto result = run();
+    REQUIRE(stats.packed_rows == 4);
+    auto out = result->view().column(1);
+    REQUIRE(out.size() == 3);
+    REQUIRE(out.null_count() == 2);
+    REQUIRE((copy_mask(out, stream).front() & 7U) == 4U);
+    REQUIRE(copy_col<int64_t>(out, stream).back() == 33);
+    files[0].batches[0] = original;
+  }
   auto other = upload({{3, 0, 2, 303}});
   auto c     = v[1];
   files[1].batches[0] =

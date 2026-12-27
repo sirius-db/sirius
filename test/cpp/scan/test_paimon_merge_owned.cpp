@@ -324,6 +324,14 @@ TEST_CASE("Paimon validates decoded runs before concatenating physical sections"
                        {},
                        stats);
   };
+  SECTION("nonempty sections retain descriptor order")
+  {
+    data.back().kind = 2;
+    auto output      = run();
+    REQUIRE(download(output.view()) == rows{{1, 11}, {2, 20}, {3, 31}});
+    CHECK(stats.output_rows == 3);
+    CHECK_FALSE(grant.expired());
+  }
   SECTION("a deleted section contributes zero rows")
   {
     auto output = run();
@@ -680,6 +688,35 @@ TEST_CASE("Paimon independent merge grants retire out of order", "[paimon_dedupl
     REQUIRE(g.sources.size() == split->files.size());
     return decoded;
   };
+
+  // Corrupt one handoff field after a real decode, before dispatch to a worker.
+  // Both objects were created mutable by this fixture and the decoder.
+  for (bool short_grant : {false, true}) {
+    CAPTURE(short_grant);
+    probe log;
+    auto stream  = ::cuda::stream_ref{fast_stream};
+    auto decoded = prepare(2, log, stream);
+    auto& source = const_cast<prepared_group&>(decoded->source());
+    if (short_grant) {
+      REQUIRE(source.granted_device > 0);
+      --source.granted_device;
+    } else {
+      auto& fields = const_cast<append_split&>(*source.split).fields;
+      fields[1].id = fields[2].id;
+    }
+    merge_stats stats{99};
+    auto run = [&] {
+      return merge_decoded(
+        std::move(decoded), limits.files, log.granted.reduction_bytes, stream, mr, {}, stats);
+    };
+    auto const* reason =
+      short_grant ? "Incomplete Paimon MERGE reservation" : "Paimon MERGE projection mismatch";
+    REQUIRE_THROWS_WITH(run(), reason);
+    REQUIRE(stats.runs == 99);
+    REQUIRE(stats.output_rows == 0);
+    REQUIRE(log.lease.expired());
+    REQUIRE(log.backing.expired());
+  }
 
   for (bool cancel : {false, true}) {
     CAPTURE(cancel);
