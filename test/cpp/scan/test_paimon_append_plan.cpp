@@ -303,9 +303,9 @@ TEST_CASE("Paimon declines lookup merge before requesting a reader schema", "[pa
   CHECK(admit_deferred({4}).has_value());
   auto both = admit_deferred({4, 4});
   REQUIRE(both.has_value());
-  REQUIRE(both->size() == 2);
-  for (auto const& files : *both)
-    CHECK(files.size() == 1);
+  paimon_parquet::field const key{0, "k", 0, 0, false};
+  paimon_parquet::file_mapping const mapping{{key, key}};
+  CHECK((*both == paimon_parquet::plan_mappings{{mapping}, {mapping}}));
 #else
   CHECK_FALSE(admit_deferred({4}).has_value());
   CHECK_FALSE(admit_deferred({4, 4}).has_value());
