@@ -845,6 +845,48 @@ TEST_CASE("Paimon append waits for the previous output and reopens after a later
   REQUIRE(f.lease.expired());
 }
 
+TEST_CASE("Paimon cancels the general Parquet route before submitting to cuDF",
+          "[scan][paimon_append][paimon_append_retirement]")
+{
+  struct stopping_io final : sirius::test::tracking_local_ioctx {
+    mutable std::stop_source stop;
+    bool armed{};
+    bool prefers_bulk_io() const noexcept override
+    {
+      if (armed) stop.request_stop();
+      return false;
+    }
+  };
+  fixture f;
+  f.write(2);
+  auto ctx                                      = std::make_shared<stopping_io>();
+  auto group                                    = f.open(0, ctx);
+  std::weak_ptr<cucascade::io::datasource> file = group->sources.front().datasource;
+  auto const reads                              = ctx->counts->calls.load();
+  rmm::cuda_stream stream;
+  auto mr = cudf::get_current_device_resource_ref();
+  sirius::op::scan::parquet_read_metrics metrics;
+  // Route selection happens after the initial cancellation check.
+  ctx->armed = true;
+  try {
+    auto table = materialize_parquet_profiled(
+      group->sources, group->options, {}, stream, mr, &metrics, ctx->stop.get_token());
+    stream.synchronize();
+    FAIL("Cancelled general read reached cuDF");
+  } catch (std::system_error const& e) {
+    REQUIRE(e.code() == std::errc::operation_canceled);
+  }
+  REQUIRE(ctx->stop.stop_requested());
+  CHECK(metrics.decode_begin == decltype(metrics.decode_begin){});
+  CHECK(ctx->counts->calls.load() == reads);
+  group.reset();
+  REQUIRE(file.expired());
+  REQUIRE(f.lease.expired());
+  ctx->armed    = false;
+  auto reopened = decode(f.open(0, ctx), stream, mr, {});
+  check_output(*reopened, *f.split, 0);
+}
+
 TEST_CASE("Paimon append reads uring files on demand and retires cancelled groups",
           "[scan][paimon_append]")
 {

@@ -5,6 +5,7 @@
 #include "op/scan/paimon/append_packed_source.hpp"
 #include "op/scan/paimon/append_packing.hpp"
 #include "scan/paimon_append_test_fixture.hpp"
+#include "util/env_guard.hpp"
 
 #ifdef SIRIUS_PAIMON_NATIVE_SCAN
 #include "op/scan/paimon/append_scan.hpp"
@@ -528,6 +529,10 @@ TEST_CASE("Paimon independent reads finish in reverse order without losing a sho
 TEST_CASE("Paimon append prepares the next footer during device materialization",
           "[scan][paimon_append][paimon_append_schedule]")
 {
+  sirius::util::env_guard trace{"SIRIUS_PAIMON_TRACE", "/dev/null"};
+  // The barrier proves worker progress. Only the other run measures overlap.
+  bool const barrier = GENERATE(true, false);
+  CAPTURE(barrier);
   fixture f;
   f.limits.handle_share = 2;
   f.write(5000);
@@ -552,25 +557,44 @@ TEST_CASE("Paimon append prepares the next footer during device materialization"
     allocation   = clock::now();
     run.capacity = 2;
     run.wake();
-    if (run.published.try_acquire_for(10s)) ready = clock::now();
+    if (barrier && run.published.try_acquire_for(10s)) ready = clock::now();
   });
   auto a =
     decode_scheduled(metadata(*first), 42, 17, stream, ::cuda::mr::device_resource_ref{mr}, {});
   auto done = clock::now();
-  REQUIRE(ready != clock::time_point{});
+  if (barrier) {
+    REQUIRE(ready != clock::time_point{});
+    REQUIRE(footer < ready);
+    REQUIRE(ready <= done);
+  } else {
+    REQUIRE(run.published.try_acquire_for(10s));
+  }
   REQUIRE(worker != consumer);
   REQUIRE(allocation < footer);
-  REQUIRE(footer < ready);
-  REQUIRE(ready <= done);
-  std::cout << "paimon_append next_footer_to_publication_ns="
-            << std::chrono::duration_cast<std::chrono::nanoseconds>(ready - footer).count()
-            << " allocation_to_decode_return_ns="
-            << std::chrono::duration_cast<std::chrono::nanoseconds>(done - allocation).count()
-            << '\n';
   REQUIRE(run.live.load() == 2);
   auto second = run.out->connector->get_next_split();
   REQUIRE(second.has_value());
   auto b = decode_scheduled(metadata(**second), 42, 17, stream, mr.upstream, {});
+  if (!barrier) {
+    auto ns = [](auto t) {
+      return std::chrono::duration_cast<std::chrono::nanoseconds>(t.time_since_epoch()).count();
+    };
+    auto const& decode = a->source().metrics;
+    REQUIRE(b->source().timings.size() == 1);
+    auto const& prep = b->source().timings.front();
+    REQUIRE(prep.begin <= ns(footer));
+    REQUIRE(ns(footer) < prep.ready);
+    REQUIRE(decode.decode_begin < decode.retired);
+    REQUIRE(decode.retired <= done);
+    // A scheduler can serialize both intervals. Report the intersection,
+    // including zero, without imposing a wall-clock threshold on CI.
+    auto const overlap =
+      std::min(prep.ready, ns(decode.retired)) - std::max(prep.begin, ns(decode.decode_begin));
+    std::cout << "paimon_append decode_begin_ns=" << ns(decode.decode_begin)
+              << " retired_ns=" << ns(decode.retired) << " prepare_begin_ns=" << prep.begin
+              << " prepare_ready_ns=" << prep.ready
+              << " overlap_ns=" << std::max<int64_t>(0, overlap) << '\n';
+  }
   check_output(*a, *f.split, 0);
   check_output(*b, *f.split, 1);
   a.reset();
@@ -682,7 +706,7 @@ TEST_CASE("Paimon scheduled decode holds its exact grant through final delivery"
   auto copy = consumer.release(stream, mr);
   REQUIRE(run.live.load() == 0);
   REQUIRE(copy->num_rows() == f.split->files.front().row_count);
-  auto keys = download<int64_t>(copy->view().column(1).head(), copy->num_rows());
+  auto keys = download_keys(copy->view().column(1));
   for (size_t i = 0; i < keys.size(); ++i)
     if (keys[i] != static_cast<int64_t>(i % 13)) FAIL("Incorrect delivered key at row " << i);
 }
@@ -833,13 +857,15 @@ void check_native_append_snapshot(fs::path const& root, bool require_multiple_gr
   REQUIRE(peak == required);
   REQUIRE(live_bytes == 0);
 
+  using row = std::pair<int64_t, std::optional<int64_t>>;
+  std::vector<row> physical_rows;
   if (require_multiple_groups) {
     duckdb::DuckDB db{nullptr};
     db.LoadStaticExtension<duckdb::CoreFunctionsExtension>();
     db.LoadStaticExtension<duckdb::ParquetExtension>();
     duckdb::Connection con{db};
-    bool multiple = false;
     for (auto const& file : plan->raw_splits.front()->files) {
+      CAPTURE(file.path);
       auto info = con.Query("SELECT count(DISTINCT row_group_id) FROM parquet_metadata(" +
                             duckdb::Value(file.path).ToSQLString() + ")");
       REQUIRE(info != nullptr);
@@ -855,10 +881,30 @@ void check_native_append_snapshot(fs::path const& root, bool require_multiple_gr
       auto tail        = info->Fetch();
       REQUIRE_FALSE(info->HasError());
       REQUIRE((!tail || tail->size() == 0));
-      REQUIRE(count > 0);
-      multiple |= count > 1;
+      REQUIRE(count > 1);
+      // Independent physical order, before the SQL multiset comparison.
+      auto data = con.Query(
+        "SELECT file_row_number, k, CAST(v * 100 AS BIGINT) "
+        "FROM read_parquet(" +
+        duckdb::Value(file.path).ToSQLString() +
+        ", file_row_number=true) AS t(k, v) ORDER BY file_row_number");
+      REQUIRE(data != nullptr);
+      REQUIRE_FALSE(data->HasError());
+      int64_t offset = 0;
+      while (auto rows = data->Fetch()) {
+        if (!rows->size()) break;
+        for (size_t i = 0; i < rows->size(); ++i) {
+          REQUIRE(rows->GetValue(0, i).GetValue<int64_t>() == offset);
+          auto price = rows->GetValue(2, i);
+          physical_rows.emplace_back(
+            rows->GetValue(1, i).GetValue<int64_t>(),
+            price.IsNull() ? std::nullopt : std::optional{price.GetValue<int64_t>()});
+          ++offset;
+        }
+      }
+      REQUIRE_FALSE(data->HasError());
+      REQUIRE(offset == file.row_count);
     }
-    REQUIRE(multiple);
   }
 
   cucascade::memory::reservation_manager_configurator builder;
@@ -934,18 +980,34 @@ void check_native_append_snapshot(fs::path const& root, bool require_multiple_gr
         REQUIRE(starts == 1);
         REQUIRE(ends == 1);
         REQUIRE_FALSE(live.expired());
+        REQUIRE(output.lineage_record);
+        auto const& lineage = *output.lineage_record;
+        auto const ordinals = lineage.ordinals_on(stream);
+        auto const& files   = plan->raw_splits.front()->files;
+        REQUIRE(lineage.domain()->files.size() == files.size());
+        size_t pos = 0;
+        for (size_t j = 0; j < files.size(); ++j) {
+          REQUIRE(lineage.domain()->files[j].identity == files[j].path);
+          for (int64_t i = 0; i < files[j].row_count; ++i) {
+            REQUIRE(lineage.resolve(ordinals.at(pos)) == std::pair{j, i});
+            ++pos;
+          }
+        }
+        REQUIRE(pos == ordinals.size());
         auto table = reader->post_filter_and_project(std::move(output), *space, stream);
         stream.synchronize();
+        REQUIRE(live.expired());
         auto view = table->view();
         REQUIRE(view.num_rows() == 4);
         REQUIRE(view.num_columns() == 2);
-        auto keys  = download<int64_t>(view.column(0).head(), 4);
+        auto keys  = download_keys(view.column(0));
         auto cents = download<int64_t>(view.column(1).head(), 4);
         REQUIRE(view.column(1).nullable());
         auto valid = download<cudf::bitmask_type>(view.column(1).null_mask(), 1)[0];
-        std::vector<std::pair<int64_t, std::optional<int64_t>>> rows;
+        std::vector<row> rows;
         for (size_t i = 0; i != 4; ++i)
           rows.emplace_back(keys[i], valid & (1u << i) ? std::optional{cents[i]} : std::nullopt);
+        if (require_multiple_groups) REQUIRE(rows == physical_rows);
         std::sort(rows.begin(), rows.end());
         REQUIRE(rows == decltype(rows){{1, 1000}, {1, 1000}, {2, std::nullopt}, {3, 500}});
         REQUIRE_THROWS_AS(reader->materialize_metadata_to_table(*step.batch, *space, stream),
@@ -1008,6 +1070,7 @@ void check_native_partition(std::string const& name,
   REQUIRE(plan->admission == route);
   REQUIRE(plan->snapshot_id == snapshot);
   size_t grants = 0, registrations = 0, opens = 0;
+  std::weak_ptr<group_size> live;
   uint64_t peak = 0, limit = UINT64_MAX, retained = 0;
   std::weak_ptr<void const> storage;
   auto bind = [&](uint64_t capacity) {
@@ -1016,8 +1079,11 @@ void check_native_partition(std::string const& name,
       42,
       {16, 1 << 20, 4 << 20, 128 << 20, 1 << 20, 64 << 20},
       [&](group_size const& g) {
+        REQUIRE(live.expired());
         ++grants;
-        return std::make_shared<group_size>(g);
+        auto grant = std::make_shared<group_size>(g);
+        live       = grant;
+        return grant;
       },
       17,
       [](auto) {},
@@ -1121,9 +1187,17 @@ void check_native_partition(std::string const& name,
     size_t cursor = 0;
     auto step     = source.coalescer->advance(*input, cursor, 1);
     REQUIRE(step.batch);
+    auto const group = append_identity(*step.batch);
+    REQUIRE(group);
+    REQUIRE(group->raw_dv == (route == partition_route::raw_dv));
+    REQUIRE(group->merge == (route == partition_route::merge));
+    REQUIRE_FALSE(live.expired());
     auto output = reader->materialize_metadata_to_table(*step.batch, *space, stream);
-    auto table  = reader->post_filter_and_project(std::move(output), *space, stream);
+    // Neither mask compaction nor winner selection preserves input ordinals.
+    if (group->raw_dv || group->merge) REQUIRE_FALSE(output.lineage_record);
+    auto table = reader->post_filter_and_project(std::move(output), *space, stream);
     stream.synchronize();
+    REQUIRE(live.expired());
     auto view = table->view();
     REQUIRE(size_t(view.num_columns()) == ids.size());
     REQUIRE(view.num_rows() > 0);

@@ -110,12 +110,27 @@ std::vector<T> download(void const* ptr, std::size_t count)
   return values;
 }
 
+// These fixtures expect a key in every row. NULL payload bytes alone can
+// still match the expected key (in particular zero).
+inline auto download_keys(cudf::column_view const& keys)
+{
+  REQUIRE(keys.type().id() == cudf::type_id::INT64);
+  REQUIRE(keys.null_count() == 0);
+  if (keys.nullable()) {
+    auto const end = size_t(keys.offset()) + keys.size();
+    auto mask      = download<cudf::bitmask_type>(keys.null_mask(), (end + 31) / 32);
+    for (size_t i = keys.offset(); i < end; ++i)
+      if (!((mask[i / 32] >> (i % 32)) & 1)) FAIL("NULL key at row " << i - keys.offset());
+  }
+  return download<int64_t>(keys.data<int64_t>(), keys.size());
+}
+
 inline void check_output(decoded_group const& batch, append_split const& split, std::size_t first)
 {
   auto const& input = batch.source();
   auto view         = batch.view();
   auto v            = download<int64_t>(view.column(0).head(), view.num_rows());
-  auto k            = download<int64_t>(view.column(1).head(), view.num_rows());
+  auto k            = download_keys(view.column(1));
   REQUIRE(view.column(0).nullable());
   auto mask = download<cudf::bitmask_type>(view.column(0).null_mask(), (view.num_rows() + 31) / 32);
   int64_t pos = 0;
