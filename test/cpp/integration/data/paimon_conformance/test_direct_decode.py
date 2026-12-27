@@ -79,7 +79,7 @@ def fixture(root, pid, history=False, mutate=None):
         dict(event="end", pid=pid, attempts=0, batches=0, rows=0),
     ]
     receipts = {}
-    names = ("history", "history-latest-control") if history else ("gpu", "forced-cpu")
+    names = ("history", "history-latest-control") if history else ("forced-cpu", "gpu")
     for name in names:
         gpu = name != "forced-cpu"
         start = len(trace)
@@ -174,6 +174,7 @@ class DecodeTests(unittest.TestCase):
                 event["scan_id"] = 2
             if "contract" in event:
                 event["contract"] = 2
+        left[1]["device_read_bytes"] = 1
         right[-2]["batch_id"] = 1
         right[-1]["budgets"][0]["scan_id"] = 2
         for events in (left, right):
@@ -204,6 +205,7 @@ class DecodeTests(unittest.TestCase):
             (2, dict(scan_id=2)),
             (2, dict(accepted_files=1)),
             (2, dict(prepare_task=99)),
+            (2, dict(device_read_bytes=0)),
             (2, dict(query_id=9)),
             (3, dict(backend="cpu")),
             (4, dict(scan_id=1)),
@@ -261,6 +263,27 @@ class DecodeTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "extra trace"):
                 check_route(trace + trace, receipts, root, 1, descriptor=True)
 
+    def test_windows_follow_statement_order(self):
+        root = Path("/warehouse")
+        for history in (False, True):
+            trace, sdk, receipts = fixture(root, 1, history)
+            check_run(trace, sdk, dict(reversed(receipts.items())), root, 1)
+            first, second = receipts
+            cut = int(receipts[first].splitlines()[0].split(",")[1])
+            other = len(trace) - cut
+            reversed_windows = {
+                first: receipts[first].replace(
+                    f"trace_range=0,{cut}", f"trace_range={other},{len(trace)}"
+                ),
+                second: receipts[second].replace(
+                    f"trace_range={cut},{len(trace)}", f"trace_range=0,{other}"
+                ),
+            }
+            with self.subTest(history=history), self.assertRaisesRegex(
+                ValueError, "statement order"
+            ):
+                check_run(trace[cut:] + trace[:cut], sdk, reversed_windows, root, 1)
+
     def test_unfiltered_descriptor_inputs(self):
         root = Path("/warehouse")
         for index, field, value in (
@@ -271,6 +294,9 @@ class DecodeTests(unittest.TestCase):
             (0, "partition_pruned_empty", True),
             (2, "partition", [{"field_id": 0, "value": 1}]),
             (2, "file_rows", 9),
+            (1, "device_read_bytes", 0),
+            (1, "device_read_bytes", False),
+            (2, "device_read_bytes", 1),
             (1, "handle_share", 1),
             (1, "group_row_groups", 1),
             (2, "group_row_groups", 2),
@@ -292,6 +318,7 @@ class DecodeTests(unittest.TestCase):
             (0, dict(partition_pruned_empty=True)),
             (0, dict(planned_files=0)),
             (1, dict(file_rows=999)),
+            (1, dict(device_read_bytes=0)),
         ):
             with self.subTest(changes=changes), self.assertRaises(ValueError):
                 check_run(
@@ -523,6 +550,17 @@ class DecodeTests(unittest.TestCase):
     def test_conflicting_route_receipts(self):
         root = Path("/warehouse")
         trace, _, receipts = fixture(root, 1, mutate=descriptor_events)
+        for ending in ("", "\vgarbage\n"):
+            with self.subTest(ending=ending), self.assertRaisesRegex(
+                ValueError, "receipt"
+            ):
+                check_route(
+                    trace,
+                    {**receipts, "gpu": receipts["gpu"][:-1] + ending},
+                    root,
+                    1,
+                    descriptor=True,
+                )
         for name, extra in (
             ("gpu", receipts["forced-cpu"].splitlines()[-1]),
             ("forced-cpu", "cpu_binding=failed"),

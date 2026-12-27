@@ -743,6 +743,13 @@ class E2ERunnerTests(unittest.TestCase):
             "        (checked / (entity + '.ndjson')).write_text(measured)\n"
         )
         for change, diagnostic in [
+            ("(root / 'gpu/sql.log').write_bytes(b'')", "Empty SQL log"),
+            ("(root / 'forced-cpu/sql.log').write_bytes(b'')", "Empty SQL log"),
+            (
+                "(root / 'telemetry/gpu/Task/observed.ndjson').write_bytes(b'')\n"
+                "(root / 'gpu/checked-streams/Task.ndjson').write_bytes(b'')",
+                "Empty GPU Task",
+            ),
             ("(root / 'telemetry/forced-cpu/Task/observed.ndjson').unlink()", "Task"),
             (
                 "(root / 'telemetry/forced-cpu/DataBatch/observed.ndjson').write_text('x')\n"
@@ -962,19 +969,24 @@ class E2ERunnerTests(unittest.TestCase):
         nm = self.root / "nm"
         nm.write_text(
             "#!/bin/sh\n"
-            "suffix=''\n"
+            "request='' export_ver=''\n"
             'case "$ABI" in\n'
             "missing) exit 0;;\n"
             "mixed) echo '    U paimon::ReadPlanBuilder::Build()'; ABI=int;;\n"
             "old) echo '    U paimon::SplitReadDescriptor::Create(int)'; ABI=int;;\n"
             "duplicate) echo '000b T paimon::MergeSpec::UseLookupMerge() const'; ABI=int;;\n"
-            "versioned) ABI=int; suffix=1;;\n"
+            "versioned) ABI=int; request=@V1; export_ver=@@V1;;\n"
+            "explicit) ABI=int; request=@V1; export_ver=@V1;;\n"
+            "default) ABI=int; export_ver=@@V1;;\n"
+            "wrong_version) ABI=int; request=@V1; export_ver=@@V2;;\n"
+            "no_version) ABI=int; request=@V1;;\n"
+            "nondefault) ABI=int; export_ver=@V1;;\n"
             "esac\n"
             'case "$3" in\n'
-            "*/libpaimon.so) prefix='000a T'; ver=${suffix:+@@PAIMON_1.0};;\n"
+            "*/libpaimon.so) prefix='000a T'; ver=$export_ver;;\n"
             "*) prefix='    U'\n"
             '   case "$ABI" in no_*|long) ABI=int;; esac\n'
-            "   ver=${suffix:+@PAIMON_1.0};;\n"
+            "   ver=$request;;\n"
             "esac\n"
             'echo "$prefix paimon::SplitReadDescriptorBuilder::Create($ABI)$ver"\n'
             '[ "$ABI" = no_build ] || echo "$prefix paimon::SplitReadDescriptorBuilder::Build(int) const$ver"\n'
@@ -987,6 +999,11 @@ class E2ERunnerTests(unittest.TestCase):
         for abi, plugins_in, descriptor, diagnostic in (
             ("int", ("gpu",), True, None),
             ("versioned", ("gpu",), True, None),
+            ("explicit", ("gpu",), True, None),
+            ("default", ("gpu",), True, None),
+            ("wrong_version", ("gpu",), True, "ABI mismatch"),
+            ("no_version", ("gpu",), True, "ABI mismatch"),
+            ("nondefault", ("gpu",), True, "ABI mismatch"),
             ("long", ("gpu",), True, "ABI mismatch"),
             (
                 "missing",
