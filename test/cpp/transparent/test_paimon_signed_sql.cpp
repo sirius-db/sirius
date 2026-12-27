@@ -18,6 +18,9 @@
 #include "utils/gpu_execution_fixture.hpp"
 #include "utils/scoped_temp_directory.hpp"
 
+#ifdef SIRIUS_PAIMON_DV
+#include <cucascade/utils/cleanup_utils.hpp>
+#endif
 #include <duckdb/main/client_config.hpp>
 #include <duckdb/main/extension_manager.hpp>
 #include <duckdb/main/settings.hpp>
@@ -84,9 +87,21 @@ void check_bound_snapshot(duckdb::Connection& con, std::filesystem::path const& 
     for (size_t i = 0; i < ids.size(); ++i)
       CHECK(result->Collection().GetValue(0, i).GetValue<int64_t>() == ids[i]);
   };
+#ifdef SIRIUS_PAIMON_NATIVE_SCAN
+  auto runtime = sirius::test::get_registered_sirius_context(con);
+  REQUIRE(runtime);
+  auto before = runtime->get_transparent_execution_stats();
+#endif
   check(source + filter, {1, 1});
   REQUIRE(state->published);
   check(source + filter, {1, 1, 3});
+#ifdef SIRIUS_PAIMON_NATIVE_SCAN
+  auto after = runtime->get_transparent_execution_stats();
+  CHECK(after.executions == before.executions + 2);
+  CHECK(after.fallbacks == before.fallbacks);
+  CHECK(after.fallback_replans == before.fallback_replans);
+  CHECK(after.runtime_fallbacks == before.runtime_fallbacks);
+#endif
   fs::rename(state->snapshot / "snapshot-2", copy / "held");
   REQUIRE((std::ofstream(state->snapshot / "LATEST") << "1").good());
   state->published = false;
@@ -1642,14 +1657,18 @@ TEST_CASE("Paimon native SQL requires the selected keyed reader before admission
   auto& con = *fixture.con;
   auto ctx  = sirius::test::get_registered_sirius_context(con);
   REQUIRE(ctx);
-  auto check = [&](char const* table,
+  namespace fs   = std::filesystem;
+  auto keyed_sql = [](fs::path const& path, int snapshot) {
+    return "SELECT o_orderkey,o_custkey FROM paimon_scan(" +
+           duckdb::Value(path.string()).ToSQLString() +
+           ",snapshot_from_id=" + std::to_string(snapshot) +
+           ") WHERE o_custkey % 100 = 7 ORDER BY o_orderkey";
+  };
+  auto check = [&](fs::path const& table,
                    int snapshot,
                    char const* disabled,
                    std::vector<std::vector<std::string>> const& expected) {
-    auto path = (std::filesystem::path(root) / table).string();
-    auto sql = "SELECT o_orderkey,o_custkey FROM paimon_scan(" + duckdb::Value(path).ToSQLString() +
-               ",snapshot_from_id=" + std::to_string(snapshot) +
-               ") WHERE o_custkey % 100 = 7 ORDER BY o_orderkey";
+    auto sql = keyed_sql(fs::path(root) / table, snapshot);
     CAPTURE(sql);
     fixture.run_ok("SET enable_duckdb_fallback=false");
     paimon_envelopes probe(*ctx);
@@ -1691,6 +1710,58 @@ TEST_CASE("Paimon native SQL requires the selected keyed reader before admission
   check("history", 2, dv, {{"186789", "134707"}});
   check("history", 4, dv, {{"3552389", "93107"}});
   check("history", 6, dv, {{"2", "78007"}, {"3552389", "93107"}});
+#ifdef SIRIUS_PAIMON_DV
+  {
+    // Snapshot 4 needs the sole index. Damage only our copy, after native
+    // admission and before the first task opens the deferred DV stream.
+    sirius::test::scoped_temp_directory temp;
+    auto table  = fs::path(temp.directory) / "tpch.db" / "history";
+    auto source = fs::path(root) / "history";
+    fs::create_directories(table.parent_path());
+    fs::copy(source, table, fs::copy_options::recursive);
+    fs::path index;
+    for (auto const& file : fs::directory_iterator(table / "index")) {
+      if (!file.path().filename().string().starts_with("index-")) continue;
+      REQUIRE(index.empty());
+      index = file.path();
+    }
+    REQUIRE_FALSE(index.empty());
+    auto original = source / "index" / index.filename();
+    REQUIRE_FALSE(fs::equivalent(index, original));
+    auto const size = fs::file_size(index);
+    REQUIRE(size > 1);
+    fixture.run_ok("SET enable_duckdb_fallback=true");
+    fixture.run_ok("SET sirius_test_sync_native_checkpoint=true");
+    auto const before = ctx->get_transparent_execution_stats();
+    auto failed       = [&] {
+      cucascade::utils::on_scope_exit reset{
+        [&]() noexcept { ctx->native_checkpoint_hook_for_testing = {}; }};
+      ctx->native_checkpoint_hook_for_testing = [&](auto& client, auto phase, auto) {
+        if (&client == con.context.get() && phase == "before_window")
+          fs::resize_file(index, size - 1);
+      };
+      return con.Query(keyed_sql(table, 4));
+    }();
+    fixture.run_ok("RESET sirius_test_sync_native_checkpoint");
+    REQUIRE(fs::file_size(index) == size - 1);
+    REQUIRE(failed->HasError());
+    INFO(failed->GetError());
+    CHECK(failed->GetError().find("Paimon DV read failed:") != std::string::npos);
+    CHECK(failed->GetError().find("paimon_scan: connector policy forbids CPU replay") !=
+          std::string::npos);
+    CHECK(failed->RowCount() == 0);
+    CHECK_THROWS(failed->Fetch());
+    auto const after = ctx->get_transparent_execution_stats();
+    CHECK(after.executions == before.executions + 1);
+    CHECK(after.fallbacks == before.fallbacks);
+    CHECK(after.runtime_fallbacks == before.runtime_fallbacks);
+    CHECK(after.fallback_replans == before.fallback_replans);
+    CHECK(ctx->admission_counts().active_queries == 0);
+    CHECK(ctx->get_scan_manager().num_active_queries() == 0);
+    fs::copy_file(original, index, fs::copy_options::overwrite_existing);
+    check(table, 4, nullptr, {{"3552389", "93107"}});
+  }
+#endif
   check("mor", 1, mor, {{"1", "107"}, {"2", "207"}, {"3", "307"}});
   check("mor", 2, mor, {{"4", "407"}});
   check("mor", 3, mor, {{"2", "607"}});
@@ -1700,11 +1771,8 @@ TEST_CASE("Paimon native SQL requires the selected keyed reader before admission
     sirius::test::scoped_temp_directory temp;
     auto const trace_path = (std::filesystem::path(temp.directory) / "mor_decline.trace").string();
     sirius::util::env_guard const trace_env("SIRIUS_PAIMON_TRACE", trace_path);
-    auto const mor_path = (std::filesystem::path(root) / "mor").string();
-    auto const mor_sql  = "SELECT o_orderkey,o_custkey FROM paimon_scan(" +
-                         duckdb::Value(mor_path).ToSQLString() +
-                         ",snapshot_from_id=1) WHERE o_custkey % 100 = 7 ORDER BY o_orderkey";
-    for (bool decline_by_handles : {true, false}) {
+    auto const mor_sql = keyed_sql(fs::path(root) / "mor", 1);
+    auto decline       = [&](bool decline_by_handles) {
       CAPTURE(decline_by_handles);
       sirius::planner::testing::scoped_paimon_prepare_hooks narrow(
         {}, [decline_by_handles](size_t, uint64_t& handles, uint64_t& compressed) {
@@ -1719,6 +1787,11 @@ TEST_CASE("Paimon native SQL requires the selected keyed reader before admission
       REQUIRE(denied);
       REQUIRE(denied->HasError());
       CHECK(denied->GetErrorType() == duckdb::ExceptionType::NOT_IMPLEMENTED);
+      INFO(denied->GetError());
+      CHECK(denied->GetError().find(decline_by_handles
+                                      ? "Paimon MERGE exceeds file handle share"
+                                      : "Paimon file exceeds decode budget") != std::string::npos);
+      CHECK(denied->RowCount() == 0);
       CHECK(ctx->get_transparent_execution_stats().executions == before_denied.executions);
       CHECK_FALSE(std::filesystem::exists(trace_path));
 
@@ -1735,7 +1808,12 @@ TEST_CASE("Paimon native SQL requires the selected keyed reader before admission
       CHECK(after_fb.fallbacks == before_fb.fallbacks + 1);
       CHECK(after_fb.fallback_replans == before_fb.fallback_replans);
       CHECK(after_fb.runtime_fallbacks == before_fb.runtime_fallbacks);
-      CHECK_FALSE(std::filesystem::exists(trace_path));
+      CHECK_FALSE(fs::exists(trace_path));
+    };
+    for (bool by_handles : {true, false}) {
+      decline(by_handles);
+      check("mor", 1, nullptr, {{"1", "107"}, {"2", "207"}, {"3", "307"}});
+      REQUIRE(fs::remove(trace_path));
     }
   }
 #endif
