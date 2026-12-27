@@ -452,6 +452,8 @@ TEST_CASE("Paimon deletion vectors keep nullable payloads aligned across thread 
 
     rmm::mr::limiting_resource_adaptor cap{
       cuda::mr::any_resource<cuda::mr::device_accessible>{gpu.mr}, mask_cap + out_cap};
+    rmm::mr::statistics_resource_adaptor explicit_stats{
+      cuda::mr::any_resource<cuda::mr::device_accessible>{rmm::device_async_resource_ref{cap}}};
     rmm::mr::limiting_resource_adaptor scratch_cap{
       cuda::mr::any_resource<cuda::mr::device_accessible>{gpu.mr}, scratch_bound};
     rmm::mr::statistics_resource_adaptor scratch_stats{
@@ -469,11 +471,16 @@ TEST_CASE("Paimon deletion vectors keep nullable payloads aligned across thread 
     } sync_before_adaptor_dtor{gpu.stream};
     {
       default_mr_guard guard{rmm::device_async_resource_ref{scratch_stats}};
-      rmm::device_async_resource_ref capped_mr{cap};
+      rmm::device_async_resource_ref capped_mr{explicit_stats};
       auto compacted = apply_deletion_vectors(
         std::move(large_in), large_pos, large_files, large_budget, gpu.stream, capped_mr);
       REQUIRE(compacted.num_rows() == expected_rows);
       CHECK(compacted.column(0).null_count() == 1);
+      // Both mask allocations must coexist with the output on the explicit resource.
+      // The caps alone would allow either mask to migrate to the default resource.
+      auto const output_bytes = expected_rows * sizeof(int64_t) + (expected_rows + 7) / 8;
+      CHECK(explicit_stats.get_bytes_counter().peak >=
+            static_cast<std::int64_t>(large_budget.device + output_bytes));
       CHECK(scratch_cap.get_allocated_bytes() == 0);
       auto const scratch_peak = scratch_stats.get_bytes_counter().peak;
       CHECK(scratch_peak > 0);

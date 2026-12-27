@@ -453,13 +453,20 @@ TEST_CASE("Paimon DV reservation bounds actual peak and returns partial allocati
   // Model a stop arriving between the pre-lock check and exclusive acquisition.
   // A successful reread would not increase the pool's refusal count.
   struct retry_reader {
+    std::exception_ptr failure;
     mutable int reads{};
     int ReadRowSelection() const
     {
-      if (++reads == 1) throw paimon_pool_exhausted{};
+      if (++reads == 1) std::rethrow_exception(failure);
       return 0;
     }
-  } reader;
+  };
+  // A second attempt would succeed and hide a real allocator failure.
+  retry_reader oom{std::make_exception_ptr(std::bad_alloc{})};
+  CHECK_THROWS_AS(dv::read_selection(oom, &gate, [] {}), std::bad_alloc);
+  CHECK(oom.reads == 1);
+
+  retry_reader reader{std::make_exception_ptr(paimon_pool_exhausted{})};
   std::stop_source before_lock;
   auto check_stop = [&] {
     if (before_lock.stop_requested()) throw sirius::query_interrupted{};
@@ -677,9 +684,14 @@ TEST_CASE("Paimon descriptor rejects a missing referenced index without exposing
   reject_slice({{0, 3, 2}});
   reject_slice({{0, 2, 2}, {0, 1, 2}});
   // The invalid second file must be rejected before any read of the missing first index.
-  auto wrong = original({{file.FileMeta().file_path, 4}, {file.FileMeta().file_path, 3}},
-                        {{0, 0, 4}, {1, 0, 3}});
-  CHECK_THROWS_AS(read_sdk_deletions(d.get(), 0, wrong, 1), std::invalid_argument);
+  auto wrong =
+    original({{file.FileMeta().file_path, 4}, {d->Files()[1].FileMeta().file_path + ".other", 3}},
+             {{0, 0, 4}, {1, 0, 3}});
+  wrong.validate(7);
+  std::array<dv::read_timing, 2> untouched{};
+  CHECK_THROWS_AS(read_sdk_deletions(d.get(), 0, wrong, 1, {}, untouched), std::invalid_argument);
+  CHECK(untouched[0].begin_ns == 0);
+  CHECK(untouched[1].begin_ns == 0);
   try {
     (void)read_sdk_deletions(d.get(), 0, positions, 1);
     FAIL("missing DV index became visible");
@@ -720,6 +732,7 @@ TEST_CASE("Paimon descriptor rejects a missing referenced index without exposing
   reject_run({2, 0, 1, 0, 0, 0, 2, 0, 0x1d, 0xd0, 0x3f, 0x14});
   // Keep the valid original run and change only its checksum.
   reject(bad_crc);
+  reject(bytes.substr(0, bytes.size() - 1));
   std::filesystem::rename(parked, index);
   auto recovered = read_sdk_deletions(d.get(), 0, positions, 1);
   REQUIRE(recovered.size() == 1);
