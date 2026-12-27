@@ -598,6 +598,7 @@ TEST_CASE("Paimon preserves corrupt input failures through later refusals and re
       a->release      = nullptr;
     };
     std::vector<std::shared_ptr<paimon::CommitMessage>> all_messages;
+    std::string file_for_key_7;
     for (int64_t i = 0; i < 34; ++i) {
       auto row  = std::make_shared<row_holder>();
       row->k[0] = i;
@@ -637,6 +638,13 @@ TEST_CASE("Paimon preserves corrupt input failures through later refusals and re
       auto msgs = writer.value()->PrepareCommit(false, i);
       REQUIRE(msgs.ok());
       REQUIRE(msgs.value().size() == 1);
+      if (i == 7) {
+        REQUIRE(msgs.value().front() != nullptr);
+        auto files = msgs.value().front()->GetAddedDataFiles((table_path / "bucket-0").string());
+        REQUIRE(files.ok());
+        REQUIRE(files.value().size() == 1);
+        file_for_key_7 = files.value().front().file_path;
+      }
       all_messages.push_back(std::move(msgs.value().front()));
     }
     auto built_commit = paimon::CommitContextBuilder(table_path.string(), "sirius-test-mor")
@@ -685,7 +693,8 @@ TEST_CASE("Paimon preserves corrupt input failures through later refusals and re
     REQUIRE(single_mor->admission == paimon_split_decision::merge);
     CHECK_FALSE(single_mor->partition_pruned_empty);
     REQUIRE(single_mor->raw_splits.size() == 1);
-    CHECK(single_mor->raw_splits.front()->files.size() == 1);
+    REQUIRE(single_mor->raw_splits.front()->files.size() == 1);
+    CHECK(single_mor->raw_splits.front()->files.front().path == file_for_key_7);
     single_mor.reset();
     REQUIRE(mor_plan.retained.expired());
 

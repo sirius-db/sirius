@@ -831,6 +831,7 @@ TEST_CASE("Paimon checks empty bindings and rejects unsupported inputs before ad
   }
   for (auto const& [from, to] :
        {std::pair{R"(["p","k"])", R"(["v","k"])"},
+        std::pair{R"("id":2)", R"("id":1)"},
         std::pair{R"(["p"])", R"(["p","p"])"},
         std::pair{R"("bucket-key":"k")", R"("bucket-key":"p")"},
         std::pair{R"("p","type":"BIGINT NOT NULL")", R"("p","type":"DECIMAL(12, 2) NOT NULL")"}}) {

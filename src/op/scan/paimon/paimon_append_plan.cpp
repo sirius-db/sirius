@@ -321,8 +321,10 @@ std::vector<paimon_plan_field> bind_fields(paimon_read_metadata const& m,
   all.reserve(count);
   result.reserve(ids.size());
   std::set<std::string_view> names;  // all has reserved every field above.
-  for (size_t i = 0; i < count; ++i) {
-    auto f = yyjson_arr_get(fields, i);
+  size_t i, n;
+  yyjson_val* f;
+  yyjson_arr_foreach(fields, i, n, f)
+  {
     object(f, [](auto const&, auto*) {});
     auto label = yyjson_obj_get(f, "name");
     if (yyjson_is_str(label) && yyjson_get_len(label) > std::string{}.capacity())
