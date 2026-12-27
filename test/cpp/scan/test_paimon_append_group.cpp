@@ -35,6 +35,52 @@ TEST_CASE("Paimon admission separates historical schemas with equal projections"
   REQUIRE(next_group(std::span{s.files}.subspan(1), 1, limits).files == 2);
 }
 
+TEST_CASE("Paimon admission rejects swapped writer names only within the same schema",
+          "[scan][paimon_append][paimon_append_host][paimon_input_validation]")
+{
+  auto s    = example();
+  s.binding = append_split::mapping::same_schema_names;
+  s.fields  = {{0, "a", 0, 0, true}, {1, "b", 0, 0, true}};
+  for (auto& f : s.files)
+    f.mapping = {{s.fields[0], s.fields[0]}, {s.fields[1], s.fields[1]}};
+  REQUIRE_NOTHROW(validate(s));
+  auto& last = s.files.back();
+  std::swap(std::get<field>(last.mapping[0].from).name, std::get<field>(last.mapping[1].from).name);
+  CHECK_THROWS_AS(validate(s), std::invalid_argument);
+
+  s.binding = append_split::mapping::field_ids;
+  CHECK_THROWS_AS(validate(s), std::invalid_argument);
+  --last.schema_id;
+  CHECK_NOTHROW(validate(s));
+}
+
+TEST_CASE("Paimon admission validates every branch before row group pruning",
+          "[scan][paimon_append][paimon_append_host][paimon_input_validation]")
+{
+  using op   = filter_node::op;
+  using kind = filter_literal::kind;
+  auto s     = example();
+  auto& hint = s.files.back().pushdown_filter;
+  filter_node equal{op::equal, 1, {{kind::bigint, 7}}, {}};
+  filter_node prices{op::in_list, 7, {{kind::decimal12, 42}, {kind::decimal12, 43}}, {}};
+  hint = filter_node{op::or_op, -1, {}, {equal, prices}};
+  REQUIRE_NOTHROW(validate(s));
+  hint->children.back().literals.back().type = kind::bigint;
+  CHECK_THROWS_AS(validate(s), std::invalid_argument);
+  hint->children.back() = filter_node{op::is_null, 7, {}, {}};
+  REQUIRE_NOTHROW(validate(s));
+  hint->children.front().literals.clear();
+  CHECK_THROWS_AS(validate(s), std::invalid_argument);
+
+  for (auto operation : {op::equal, op::in_list, op::not_in_list, op::and_op, op::or_op}) {
+    CAPTURE(operation);
+    hint = filter_node{operation, 1, {}, {}};
+    CHECK_THROWS_AS(validate(s), std::invalid_argument);
+  }
+  hint = filter_node{op::less_than, 1, {{kind::bigint, 7}, {kind::bigint, 8}}, {}};
+  CHECK_THROWS_AS(validate(s), std::invalid_argument);
+}
+
 TEST_CASE("Paimon rejects empty footer envelopes at admission",
           "[scan][paimon_append][paimon_append_host]")
 {
