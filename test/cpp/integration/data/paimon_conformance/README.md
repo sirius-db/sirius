@@ -150,13 +150,14 @@ forced-CPU rejection, GPU pair, historical GPU case and direct decode
 
 The [Integration workflow](../../../../../.github/workflows/integration.yml)
 uses the repository Pixi lock and runs alongside Test on relevant pull requests,
-weekly and on manual dispatch. The build job compiles the pinned stock SDK and
-`sirius_unittest` with `SIRIUS_ENABLE_PAIMON_SDK=ON`. The GPU job verifies the
-archive, revisions and fixtures, then lists and executes each selected group.
-Changes to the Paimon planner, scan source policy or its tests trigger this
-workflow. For the bound-scan veto, the GPU job requires the three policy cases
-and the hidden signed join test. With the session setting, seven policy
-cases must run. These tests check routing and delegation. They cannot
+weekly and on manual dispatch. The build job selects a pinned SDK from the
+checkout and builds `sirius_unittest` with `SIRIUS_ENABLE_PAIMON_SDK=ON`.
+The GPU job verifies the archive, revisions and fixtures before discovery.
+For the bound-scan veto it runs the policy and signed SQL groups. Session
+routing adds checks for provider authentication, predicate safety and
+resource limits. The [driver](../../../../../test/scripts/run_paimon_sdk_tests.py)
+requires the named cases for the selected profile and checks that every
+discovered case in each executed group ran. Policy checks alone cannot
 establish direct GPU decode.
 Keep the build and test checkouts at the same commit.
 
@@ -255,12 +256,14 @@ generated case list qualifies a GPU route.
 
 ### Direct SQL and forced-CPU pair
 
-The stock SDK job discovers the two hidden groups and reports execution as
-`NOT RUN`. On a checkout with native scan, DV, MOR, physical planning and
-SQL routing, select **Integration → Run workflow → native** to require
-both groups using the pinned shared descriptor SDK. A missing prerequisite
-fails this profile. Normal pull request and scheduled jobs retain the
-stock SDK. The two direct groups check the committed nonempty append
+On pull requests, scheduled runs and manual dispatch, Integration automatically
+selects the shared descriptor SDK when Git tracks every path in the workflow's
+`native_stack` list (append planner, decoder, deletion vectors, deduplication
+and SQL routing). This profile runs the hidden pair and history groups.
+Otherwise the stock profile discovers both groups and reports their execution
+as `NOT RUN`. Selecting **Integration → Run workflow → native** forces the
+native profile even on an incomplete checkout, so missing prerequisites fail
+the job. The two direct groups check the committed nonempty append
 snapshots on a single GPU with a direct scan-to-collector plan. They do
 not qualify empty plans, filters, joins, retries or keyed scans.
 

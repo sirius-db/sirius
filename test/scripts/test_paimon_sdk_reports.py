@@ -30,6 +30,10 @@ from run_paimon_sdk_tests import (
 )
 
 
+# Keep these regression inputs independent of the driver's required sets.
+POOL_CASE = "Paimon protects unreturned scan pools during layout construction"
+MAPPING_CASE = "Paimon charges live file mappings once across two scans"
+CTE_CASE = "Opaque Paimon fallback respects CTE definition order"
 SOURCE = "<SourceInfo><File>plan.cpp</File><Line>10</Line></SourceInfo>"
 EXPRESSION = (
     '<Expression success="true" filename="plan.cpp" line="12" type="REQUIRE">'
@@ -237,8 +241,6 @@ if tag == "[arrow_driver]" and not mode.startswith(("arrow-", "tag-")):
     mode = "ok"
 if tag == "[paimon_sql_policy]" and mode == "policy-omit":
     names[0] = "unrelated policy"
-if mode == "session-omit" and tag == "[paimon_sql_policy]":
-    names = names[:-1]
 if mode == "signed-empty" and tag == "[paimon_signed_sql]":
     names = []
 if mode == "empty":
@@ -350,6 +352,7 @@ if (mode == "exit" and not listing) or (mode=="discovery-exit" and listing) or (
                 + [f"extra {i}" for i in range(minimum - len(required))]
                 for tag, minimum, required in GROUPS.values()
             }
+            plan = set(names.pop("[paimon_append_plan]")) | {POOL_CASE}
             names["[paimon_sql_policy]"] = sorted(POLICY_CASES)
             policy = "bound" if mode == "bound" else "session"
             options = []
@@ -362,11 +365,10 @@ if (mode == "exit" and not listing) or (mode=="discovery-exit" and listing) or (
                         else "--read-plan"
                     )
                 ]
-                plan = names["[paimon_append_plan]"]
                 plan.remove(
                     "Paimon plans bound and historical append snapshots without authorizing direct reads"
                 )
-                plan.extend(sorted(DESCRIPTOR_CASES))
+                plan.update(DESCRIPTOR_CASES, {MAPPING_CASE})
                 names["[paimon_read_plan]"] = sorted(READ_PLAN_CASES)
                 names["[paimon_sdk_merge]"] = [
                     "Paimon MERGE binds the physical plan to the scheduled files and partition"
@@ -377,7 +379,8 @@ if (mode == "exit" and not listing) or (mode=="discovery-exit" and listing) or (
                 options.append("--stock-controls")
                 if component:
                     options.extend(["--component", component])
-                del names["[paimon_append_plan]"]
+            else:
+                names["[paimon_append_plan]"] = sorted(plan)
             for key, cases in COMPONENT_CASES.items():
                 if key == component or "--read-plan" in options:
                     for tag, required in cases.items():
@@ -551,7 +554,9 @@ if (mode == "exit" and not listing) or (mode=="discovery-exit" and listing) or (
                 revisions.write_text(json.dumps(revs_obj))
                 options.extend(["--descriptor-revisions", str(revisions)])
             if policy == "session":
-                names["[paimon_sql_policy]"].extend(sorted(SESSION_REQUIRED))
+                names["[paimon_sql_policy]"].extend(
+                    sorted(SESSION_REQUIRED | {CTE_CASE})
+                )
             names["[paimon_e2e]"] = sorted(CASES)
             names["[paimon_e2e_history]"] = sorted(HISTORY_CASES)
             # Independent Catch inventory, not derived from the driver's allowlist.
@@ -627,6 +632,10 @@ if (mode == "exit" and not listing) or (mode=="discovery-exit" and listing) or (
             )
             if omit:
                 self.assertNotEqual(result.returncode, 0)
+                if tag in ("paimon_sql_policy", "paimon_append_plan"):
+                    group = "policy" if tag == "paimon_sql_policy" else "plan"
+                    self.assertTrue((reports / group / "discover.xml").exists())
+                    self.assertFalse((reports / group / "run.xml").exists())
                 if drop or fragment == "resources":
                     self.assertIn("cases, expected at least", result.stderr)
                 elif fragment:
@@ -652,7 +661,6 @@ if (mode == "exit" and not listing) or (mode=="discovery-exit" and listing) or (
                 self.assertFalse((reports / "plan/run.xml").exists())
             if mode in (
                 "policy-omit",
-                "session-omit",
                 "signed-empty",
                 "signed-visible",
             ):
@@ -742,8 +750,10 @@ if (mode == "exit" and not listing) or (mode=="discovery-exit" and listing) or (
                 self.assertIn(
                     f"signed-sql: {len(names[SIGNED_SQL])} cases passed", result.stdout
                 )
-                for group, (_, minimum, _) in GROUPS.items():
-                    self.assertIn(f"{group}: {minimum} cases passed", result.stdout)
+                for group, (tag, _, _) in GROUPS.items():
+                    self.assertIn(
+                        f"{group}: {len(names[tag])} cases passed", result.stdout
+                    )
             else:
                 self.assertNotEqual(result.returncode, 0, result.stdout)
                 if mode == "arrow-swapped":
@@ -800,6 +810,14 @@ if (mode == "exit" and not listing) or (mode=="discovery-exit" and listing) or (
                 self.run_driver("physical-session", omit=(tag, fragment))
 
     def test_entry(self):
+        for mode, tag, case in (
+            ("bound", "paimon_append_plan", POOL_CASE),
+            ("physical-planner", "paimon_append_plan", MAPPING_CASE),
+            ("ok", "paimon_sql_policy", CTE_CASE),
+        ):
+            for drop in (True, False):
+                with self.subTest(case=case, drop=drop):
+                    self.run_driver(mode, omit=(tag, case), drop=drop)
         for mode in (
             "ok",
             "physical-full",
@@ -826,7 +844,6 @@ if (mode == "exit" and not listing) or (mode=="discovery-exit" and listing) or (
             "arrow-exit",
             "policy-omit",
             "bound",
-            "session-omit",
             "signed-empty",
             "signed-visible",
             "arrow-short",

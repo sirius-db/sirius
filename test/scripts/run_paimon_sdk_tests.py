@@ -26,6 +26,7 @@ PLAN_CASES = {
     "Paimon budget coordinator parks and resumes pressured scans",
     "Paimon distinguishes statement floors regardless of the last registered scan",
     "Paimon credits only unused pool allowance to the host balance",
+    "Paimon protects unreturned scan pools during layout construction",
     "Paimon layout construction and execution floors fit in either binding order",
     "Paimon validates corrupt file metadata before zero-row declines",
     "Paimon checks empty bindings and rejects unsupported inputs before admission",
@@ -45,6 +46,7 @@ DESCRIPTOR_CASES = {
     "Paimon RAW keeps the grant and checks all writer fields for narrow projections",
     "Paimon SDK predicate pushdown validates filters and binds per-file descriptors",
     "Paimon charges retained file predicates to disjoint statement pool grants",
+    "Paimon charges live file mappings once across two scans",
     "Paimon keeps inline file predicates without borrowing deletion vector capacity",
     "Paimon discards over-budget file predicates atomically and checks cancellation",
     "Paimon reads fragmented deletion frames and rejects incomplete input",
@@ -161,6 +163,7 @@ SESSION_REQUIRED = {
     "Paimon dynamic Q10 rounds once and rejects a one-byte short grant",
     "A Paimon planning decline returns the snapshot bound before publication",
     "Paimon authentication reports an unavailable or untrusted provider",
+    "Opaque Paimon fallback respects CTE definition order",
     "Only safe opaque Paimon predicates can use the original CPU plan",
 }
 SIGNED_SQL = "[paimon_signed_sql]"
