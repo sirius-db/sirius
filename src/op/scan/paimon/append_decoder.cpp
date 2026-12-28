@@ -111,7 +111,11 @@ void check_schema(parquet_metadata const& proof, append_split const& split, file
   // Only the unchanged binding has an authoritative complete field list.
   // Historical readers must check the SDK's writer fields instead.
   bool const historical = input.schema_id != split.schema_id;
-  if (!historical &&
+  // The C++ writer stores the key once, in the value row. Only the validated
+  // unpartitioned MERGE projection can omit Java's extra _KEY_<name> column.
+  bool const cpp_merge = !historical && split.admission == append_split::eligibility::merge &&
+                         split.partition.empty() && input.mapping.size() == 4 && schema.size() == 5;
+  if (!historical && !cpp_merge &&
       (!split.partition.empty() || split.binding == append_split::mapping::same_schema_names ||
        split.admission != append_split::eligibility::independent_append) &&
       columns != schema.size() - 1)
@@ -129,6 +133,25 @@ void check_schema(parquet_metadata const& proof, append_split const& split, file
         !names.insert(column.name).second || column.num_children != 0 ||
         column.repetition_type == pq::FieldRepetitionType::REPEATED)
       throw std::invalid_argument("Ambiguous or nested Paimon Parquet schema");
+  }
+  if (cpp_merge) {
+    // Physical order is sequence, kind, key, value. Both system columns
+    // are optional on disk but remain required in the decoded projection.
+    if (proof.original_required_fields.size() != schema.size() ||
+        proof.original_logical_annotations.size() != schema.size() ||
+        !proof.original_logical_annotations[2])
+      throw std::invalid_argument("Incomplete Paimon C++ writer schema");
+    size_t i = 1;
+    for (auto slot : {1, 2, 0, 3}) {
+      auto const& f = split.fields[slot];
+      auto const& c = schema[i];
+      if (c.name != f.name || bool(proof.original_required_fields[i]) != (slot == 0) ||
+          (slot != 0 && c.repetition_type != pq::FieldRepetitionType::OPTIONAL))
+        throw std::invalid_argument("Unexpected Paimon C++ writer layout");
+      check_field(c, f);
+      ++i;
+    }
+    return;
   }
   auto verify = [&](field const& f) {
     auto it = std::find_if(

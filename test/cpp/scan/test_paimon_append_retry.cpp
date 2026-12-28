@@ -314,6 +314,81 @@ TEST_CASE("Paimon retries only before the scheduled append take",
 }
 
 #ifdef SIRIUS_PAIMON_MOR
+TEST_CASE("Paimon scheduled MOR validates the C++ writer layout before decoding",
+          "[scan][paimon_append][paimon_mor_cpp]")
+{
+  // mor-cpp is an Apache Paimon C++ file. Its variants change one field
+  // or remove the shadow from the required-system-column Java layout.
+  auto dir   = fs::canonical(sirius::test::test_project_root() / "test/cpp/scan/data/paimon");
+  auto check = [&](std::string suffix, std::string footer_error = {}, bool null_system = false) {
+    CAPTURE(suffix);
+    auto path  = (dir / ("mor-cpp" + suffix + ".parquet")).string();
+    auto split = std::make_shared<append_split>(
+      append_split{2,
+                   0,
+                   0,
+                   {{0, "id", 0, 0, false},
+                    {2147483646, "_SEQUENCE_NUMBER", 0, 0, false},
+                    {2147483645, "_VALUE_KIND", 0, 0, false, true},
+                    {1, "amount", 0, 0, true},
+                    {1073741823, "_KEY_id", 0, 0, false}},
+                   {{path, static_cast<int64_t>(fs::file_size(path)), 1, 0}},
+                   append_split::eligibility::merge,
+                   append_split::mapping::field_ids,
+                   4});
+    for (auto const& f : split->projection())
+      split->files.front().mapping.push_back({f, f});
+    auto layout = [path](size_t) { return merge_layout{{{path, 1, 1, 1}}, {{{{0}}}}}; };
+    scheduled_scan run;
+    run.start(
+      {8, 32 << 20, 64 << 20, 256 << 20, 2 << 20, 64 << 20}, {split}, {}, false, {.merge = layout});
+    auto guard = run.runner.shutdown_guard();
+    if (!footer_error.empty()) {
+      run.runner.finish();
+      REQUIRE(run.runner.completion.has_error());
+      REQUIRE(run.runner.completion.failure().detail == footer_error);
+      REQUIRE_FALSE(run.published.try_acquire());
+    } else {
+      rmm::cuda_stream stream;
+      auto input = run.next();
+      auto read  = [&] {
+        return decode_scheduled(metadata(*input),
+                                42,
+                                17,
+                                stream,
+                                cudf::get_current_device_resource_ref(),
+                                 {},
+                                split.get());
+      };
+      if (null_system) {
+        REQUIRE_THROWS_WITH(read(), "Paimon decoded type or nullability mismatch");
+      } else {
+        auto batch = read();
+        auto view  = batch->view();
+        REQUIRE(view.num_rows() == 1);
+        REQUIRE(view.num_columns() == 4);
+        REQUIRE(download_required_int64(view.column(0)).front() == 1);
+        REQUIRE(download_required_int64(view.column(1)).front() == 0);
+        REQUIRE(view.column(2).type().id() == cudf::type_id::INT8);
+        REQUIRE(download<int8_t>(view.column(2).head(), 1).front() == 0);
+        REQUIRE(download_required_int64(view.column(3)).front() == 100);
+      }
+      input.reset();
+      run.runner.finish();
+      REQUIRE_FALSE(run.runner.completion.has_error());
+    }
+    REQUIRE(run.live.load() == 0);
+  };
+  SECTION("project key, sequence, kind and value") { check(""); }
+  SECTION("missing value") { check("-missing", "Expected the complete Paimon schema"); }
+  SECTION("shadow as key") { check("-alias", "Unexpected Paimon C++ writer layout"); }
+  SECTION("wrong value ID") { check("-wrong-id", "Paimon field ID or physical type mismatch"); }
+  SECTION("untyped INT32 kind") { check("-wrong-kind", "Incomplete Paimon C++ writer schema"); }
+  SECTION("truncated Java layout") { check("-no-shadow", "Unexpected Paimon C++ writer layout"); }
+  SECTION("NULL sequence") { check("-null-seq", {}, true); }
+  SECTION("NULL kind") { check("-null-kind", {}, true); }
+}
+
 TEST_CASE("Paimon retries only before taking the scheduled MOR input",
           "[scan][paimon_append][paimon_keyed_retry]")
 {
