@@ -160,6 +160,105 @@ TEST_CASE("Paimon protects unreturned scan pools during layout construction",
   CHECK(provider.outstanding() == 0);
 }
 
+TEST_CASE("Paimon trims only unreachable HOST credit after the final binding",
+          "[paimon_append_plan]")
+{
+  namespace sm       = sirius::scan_manager;
+  using budget       = paimon_query_budget;
+  auto const reverse = GENERATE(false, true);
+  auto const proven  = GENERATE(false, true);
+  CAPTURE(reverse, proven);
+  sm::test::test_reservation_provider provider;
+  provider.grant_bytes = 100;
+  budget query(100, {80, 40, 80, 40, 40}, {{8, 60, 40}, {8, 60, 40}, {8, 60, 40}});
+  sm::preparation_ledger ledger(provider);
+  std::array envelope{sm::scan_envelope{{}, {100}, true}};
+  REQUIRE(ledger.admit(envelope, sm::memory_space_id(cucascade::memory::Tier::HOST, 0)).deferred);
+  query.prepare(ledger);
+  auto a = query.reserve_pool(0, 8);
+  query.shrink_pool(0, 2);
+  auto layout = query.reserve_resident(0, 6);
+  auto b      = query.reserve_pool(1, 8);
+  budget::plan_limit raw{4, 10, 60, 2, 3};
+  budget::plan_limit dv{2, 9, 60, 2, 0, 5};
+  raw.device_per_host = 2;
+  dv.device_per_host  = proven ? 4 : 0;
+  if (reverse) query.register_plan(2, {});
+  query.register_plan(1, dv);
+  CHECK_FALSE(query.tighten_host_after_bind());
+  query.register_plan(0, raw);
+  if (!reverse) query.register_plan(2, {});
+  auto target = query.tighten_host_after_bind();
+  // Pools 2+8, layout 3, floors 4+2. Private excess 5-4 and 3-2,
+  // plus ceil((40-10-9)/2) shared. An unknown ratio vetoes the trim.
+  if (proven) {
+    REQUIRE(target);
+    CHECK(*target == 32);
+  } else {
+    CHECK_FALSE(target);
+  }
+  CHECK_FALSE(query.tighten_host_after_bind());
+  CHECK(query.host_request(0) == 100);
+  auto gate = std::make_shared<sm::preparation_gate>();
+  query.bind_wakeup(sm::preparation_wakeup{gate});
+  CHECK_THROWS_AS(query.reserve_group(0, 4, 7), std::logic_error);
+  auto first = query.reserve_group(0, 4, 8);
+  REQUIRE(first);
+  budget::notify_started(first);
+  CHECK(query.available(0).host_bytes == (proven ? 13 : 60));
+  // A packed group larger than a singleton may borrow the shared device balance.
+  auto packed = query.reserve_group(0, 11, 22);
+  REQUIRE(packed);
+  auto peer = query.reserve_group(1, 2, 9, {}, 5);
+  REQUIRE(peer);
+  budget::notify_prepared(peer);
+  budget::notify_started(packed);
+  budget::notify_finished(packed);
+  CHECK(query.available(0).device_bytes == 1);
+  CHECK_FALSE(query.tighten_host_after_bind());
+  packed.reset();
+  CHECK(query.available(0).device_bytes == 23);
+  CHECK(query.available(0).host_bytes == (proven ? 13 : 60));
+  query.cancel();
+  CHECK_THROWS_AS(query.tighten_host_after_bind(), std::system_error);
+}
+
+TEST_CASE("Paimon HOST trimming handles empty plans and overflowing device floor sums",
+          "[paimon_append_plan]")
+{
+  namespace sm = sirius::scan_manager;
+  using budget = paimon_query_budget;
+  sm::test::test_reservation_provider provider;
+  provider.grant_bytes = 8;
+  sm::preparation_ledger ledger(provider);
+  std::array envelope{sm::scan_envelope{{}, {8}, true}};
+  REQUIRE(ledger.admit(envelope, sm::memory_space_id(cucascade::memory::Tier::HOST, 0)).deferred);
+  constexpr auto top = UINT64_MAX;
+  budget query(8, {top, top, top, top, top}, {{1, 8, top}, {1, 8, top}});
+  query.prepare(ledger);
+  auto a = query.reserve_pool(0, 1);
+  SECTION("An opened empty plan still holds its pool")
+  {
+    query.register_plan(0, {});
+    query.register_plan(1, {});
+    CHECK(query.tighten_host_after_bind() == 1);
+  }
+  SECTION("Two independent device floors need not fit their sum in uint64_t")
+  {
+    auto b = query.reserve_pool(1, 1);
+    budget::plan_limit bounds{1, top, 8, 1};
+    bounds.device_per_host = GENERATE(uint64_t{1}, UINT64_MAX);
+    query.register_plan(0, bounds);
+    query.register_plan(1, bounds);
+    auto target = query.tighten_host_after_bind();
+    if (bounds.device_per_host == 1) {
+      CHECK_FALSE(target);
+    } else {
+      CHECK(target == 4);
+    }
+  }
+}
+
 TEST_CASE("Paimon protects progress and shares spare capacity across two scans",
           "[paimon_append_plan]")
 {

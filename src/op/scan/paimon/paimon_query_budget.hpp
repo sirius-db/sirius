@@ -64,6 +64,9 @@ class paimon_query_budget {
     // use the window before the first GPU task starts.
     uint64_t dv_capacity_bytes{};
     bool parallel_preparation{}, trace{};
+    // Every admissible group, including packed prefixes, charges at least
+    // this many device bytes per HOST byte. Zero means no proof.
+    uint64_t device_per_host{};
   };
 
   paimon_query_budget(uint64_t host,
@@ -246,6 +249,36 @@ class paimon_query_budget {
     state_->cancelled = false;
   }
 
+  // Called at the end of binding, before any work is published. Only tighten
+  // logical credit. The caller may keep the original backing if a smaller
+  // reservation is unavailable. host_request() remains the admission request.
+  std::optional<uint64_t> tighten_host_after_bind() const
+  {
+    std::lock_guard lock(state_->mutex);
+    state_->check_live();
+    if (state_->registered != state_->slots.size()) return std::nullopt;
+
+    // Each live group holds both charges through retirement. Bound each
+    // scan's private device floor separately, then count shared device
+    // credit once at the weakest ratio. Subtract from the original surplus
+    // to avoid overflow even when the device floors cannot be summed.
+    auto ceil_div    = [](uint64_t n, uint64_t d) { return n / d + (n % d != 0); };
+    auto unused      = state_->free_host;
+    uint64_t weakest = 0;
+    for (auto const& scan : state_->slots) {
+      auto const& b = scan.bounds;
+      if (!b.max_h) continue;
+      auto const k = b.device_per_host;
+      if (scan.live || !k || k > b.max_g / b.max_h) return std::nullopt;
+      weakest = weakest ? std::min(weakest, k) : k;
+      unused  = remaining(unused, ceil_div(b.max_g, k) - b.max_h);
+    }
+    if (weakest) unused = remaining(unused, ceil_div(state_->free_device, weakest));
+    if (!unused) return std::nullopt;
+    state_->free_host -= unused;
+    return state_->host_limit - unused;
+  }
+
   void require_ready() const
   {
     std::lock_guard lock(state_->mutex);
@@ -305,6 +338,8 @@ class paimon_query_budget {
     if (!host || !device || host > scan.limit.host_bytes || device > scan.limit.device_bytes ||
         dv_bytes > b.dv_capacity_bytes)
       throw paimon_planning_error(paimon_refusal::limit, "Paimon group exceeds plan bounds");
+    if (b.device_per_host && device / host < b.device_per_host)
+      throw std::logic_error("Paimon group violates its device to HOST bound");
     pool = scan.pool.lock();
     if (!pool || !state_->wake) throw std::logic_error("Inactive Paimon scan");
     auto room = state_->capacity(scan);
