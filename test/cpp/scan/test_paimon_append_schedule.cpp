@@ -21,6 +21,7 @@
 #include <cudf/utilities/memory_resource.hpp>
 
 #include <rmm/cuda_stream.hpp>
+#include <rmm/mr/failure_callback_resource_adaptor.hpp>
 #include <rmm/mr/limiting_resource_adaptor.hpp>
 #include <rmm/mr/statistics_resource_adaptor.hpp>
 
@@ -31,6 +32,7 @@
 #include <cucascade/memory/reservation_manager_configurator.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <exception>
@@ -860,20 +862,31 @@ TEST_CASE("Paimon append rejects an over-VRAM projection and recovers after boun
     rmm::mr::limiting_resource_adaptor cap{
       cuda::mr::any_resource<cuda::mr::device_accessible>{::cuda::mr::device_resource_ref{stats}},
       limit};
+    // A generic OOM (for example in cuDF scratch) is not evidence of hitting this cap.
+    std::atomic<size_t> rejected{};
+    rmm::mr::failure_callback_resource_adaptor<> observed{
+      cuda::mr::any_resource<cuda::mr::device_accessible>{::cuda::mr::device_resource_ref{cap}},
+      [&](size_t bytes, void*) {
+        rejected = bytes;
+        return false;  // Propagate the original failure without retrying.
+      },
+      nullptr};
     scheduled_scan run;
     run.start(f.limits, {f.split});
     auto guard = run.runner.shutdown_guard();
     auto input = run.next();
     auto read  = [&] {
       return decode_scheduled(
-        metadata(*input), 42, 17, stream, ::cuda::mr::device_resource_ref{cap}, {});
+        metadata(*input), 42, 17, stream, ::cuda::mr::device_resource_ref{observed}, {});
     };
     CAPTURE(limited, limit, run.requested_device.load());
     if (limited) {
       REQUIRE_THROWS_AS(read(), rmm::out_of_memory);
+      REQUIRE(rejected.load() > limit);
       REQUIRE_THROWS_WITH(read(), "Paimon group already consumed");
     } else {
       auto batch = read();
+      REQUIRE(rejected.load() == 0);
       REQUIRE(batch->source().row_groups == 4);
       REQUIRE(batch->view().num_columns() == 1);
       auto keys = download_required_int64(batch->view().column(0));
@@ -895,7 +908,7 @@ TEST_CASE("Paimon append rejects an over-VRAM projection and recovers after boun
               << " cuda_total=" << total << " cuda_free_before=" << available
               << " decode_budget=" << f.limits.device_bytes
               << " grant=" << run.requested_device.load() << " explicit_limit=" << limit
-              << " explicit_peak=" << peak << '\n';
+              << " explicit_peak=" << peak << " rejected_bytes=" << rejected.load() << '\n';
     REQUIRE(peak <= limit);
     if (!limited) REQUIRE(peak >= column_bytes);
   }
