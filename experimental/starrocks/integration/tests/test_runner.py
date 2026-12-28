@@ -47,16 +47,14 @@ class RunnerTests(unittest.TestCase):
             [(q["name"], q["order"]) for q in items],
             [("q06", []), ("q12", [0]), ("q09", [0, 1])],
         )
-        orig = CASES_DIR.parents[3] / "test/performance/tpch_queries/orig"
+        source_dir = CASES_DIR.parents[3] / "test/performance/tpch_queries"
         for q in items:
             sql = q["sql"]
             for table in q["tables"]:
-                ref = "(SELECT * FROM {" + table + "})"
+                ref = "(SELECT * FROM {" + table + "}) AS " + table
                 self.assertIn(ref, sql)
                 sql = sql.replace(ref, table)
-            if q["name"] == "q06":
-                sql = sql.replace("lineitem AS l", "lineitem")
-            source = orig / f"q{int(q['name'][1:])}.sql"
+            source = source_dir / f"q{int(q['name'][1:])}.sql"
             self.assertEqual(sql.split(), source.read_text().split())
 
     def test_missing_input_blocks_before_start(self):

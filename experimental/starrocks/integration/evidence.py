@@ -14,7 +14,7 @@ REASONS = {
 }
 LINKED_FAILURES = ("fragment_failed", "peer_lost")
 INSTANCE_EVENTS = frozenset(
-    "accepted rejected start end report retired stop build built reply waiting failed sender_done".split()
+    "accepted rejected start end report report_retry retired stop build built reply waiting failed sender_done".split()
 )
 
 
@@ -165,6 +165,18 @@ class Trace:
             elif phase in INSTANCE_EVENTS:
                 require(d.get("instance"), f"missing instance: {marker}")
                 record, key = self.members[attempt, d["instance"]], phase
+                if phase == "report_retry":
+                    # A resend is evidence about the first write. It cannot
+                    # supply a missing milestone or move a live gate.
+                    self.check_member_event(attempt, record, "report", event)
+                    require(
+                        "report" in record
+                        and isinstance(d.get("report_id"), str)
+                        and d["report_id"].strip()
+                        and record["report"].data == d,
+                        "unmatched final status retry",
+                    )
+                    continue
                 self.check_member_event(attempt, record, phase, event)
             else:
                 require(
@@ -216,12 +228,24 @@ class Trace:
             require(not m and set(d) == {"instance"}, "invalid rejection")
             return
         require("rejected" not in m, "event after rejection")
+        if phase == "report":
+            require(
+                d.get("sent") is True and d.get("done") is True,
+                "missing evidence of a sent final status",
+            )
         if phase == "accepted":
             require(attempt not in self.releases, "submission after release")
             require(positive(d.get("total")), "invalid local instance count")
-        elif phase == "build" and "occupied" in d:
-            require(positive(d["occupied"]), "invalid build occupancy")
-        elif phase not in ("build", "built"):
+            require(
+                "build" not in m or "built" in m, "submission before build completed"
+            )
+        elif phase in ("build", "built"):
+            require("accepted" not in m, "build after submission")
+            if phase == "built":
+                require("build" in m, "missing build start")
+            elif "occupied" in d:
+                require(positive(d["occupied"]), "invalid build occupancy")
+        else:
             require("accepted" in m, f"{phase} before submission")
 
         window = d.get("window")
@@ -326,8 +350,6 @@ def check_members(members, limits, labels, case):
         )
         accepted = m["accepted"]
         cn, label = accepted.cn, accepted.label
-        if "build" in m or "built" in m:
-            require(ordered(m, "build", "built", "accepted"), "invalid build")
         cause = m["report"].data["cause"]
         if "failed" in m:
             require(cause == "fragment_failed" and "start" in m, "unexpected failure")

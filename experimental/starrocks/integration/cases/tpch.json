@@ -1,23 +1,23 @@
 {
-  "source": "sirius-db/sirius@b081b8fc7e3556935c6408f0012d0258a7e6ad8c:test/performance/tpch_queries/orig (q6, q12, q9); SF1 Parquet, StarRocks 8a8e1864",
+  "source": "sirius-db/sirius@cf438eb11cb75315a3eb18ac10cf67484d5f281e:test/performance/tpch_queries (q6, q12, q9); SF1 Parquet, StarRocks 8a8e1864",
   "queries": [
     {
       "name": "q06",
       "tables": ["lineitem"],
       "order": [],
-      "sql": "select\n  sum(l_extendedprice * l_discount) as revenue\nfrom\n  (SELECT * FROM {lineitem}) AS l\nwhere\n  l_shipdate >= date '1997-01-01'\n  and l_shipdate < date '1998-01-01'\n  and l_discount between 0.03 - 0.01 and 0.03 + 0.01\n  and l_quantity < 24;\n"
+      "sql": "SELECT\n    sum(l_extendedprice * l_discount) AS revenue\nFROM\n    (SELECT * FROM {lineitem}) AS lineitem\nWHERE\n    l_shipdate >= CAST('1994-01-01' AS date)\n    AND l_shipdate < CAST('1995-01-01' AS date)\n    AND l_discount BETWEEN 0.05\n    AND 0.07\n    AND l_quantity < 24;\n"
     },
     {
       "name": "q12",
       "tables": ["lineitem", "orders"],
       "order": [0],
-      "sql": "select\n  l.l_shipmode,\n  sum(case\n    when o.o_orderpriority = '1-URGENT'\n      or o.o_orderpriority = '2-HIGH'\n      then 1\n    else 0\n  end) as high_line_count,\n  sum(case\n    when o.o_orderpriority <> '1-URGENT'\n      and o.o_orderpriority <> '2-HIGH'\n      then 1\n    else 0\n  end) as low_line_count\nfrom\n  (SELECT * FROM {orders}) o,\n  (SELECT * FROM {lineitem}) l\nwhere\n  o.o_orderkey = l.l_orderkey\n  and l.l_shipmode in ('TRUCK', 'REG AIR')\n  and l.l_commitdate < l.l_receiptdate\n  and l.l_shipdate < l.l_commitdate\n  and l.l_receiptdate >= date '1994-01-01'\n  and l.l_receiptdate < date '1995-01-01'\ngroup by\n  l.l_shipmode\norder by\n  l.l_shipmode;\n"
+      "sql": "SELECT\n    l_shipmode,\n    sum(\n        CASE WHEN o_orderpriority = '1-URGENT'\n            OR o_orderpriority = '2-HIGH' THEN\n            1\n        ELSE\n            0\n        END) AS high_line_count,\n    sum(\n        CASE WHEN o_orderpriority <> '1-URGENT'\n            AND o_orderpriority <> '2-HIGH' THEN\n            1\n        ELSE\n            0\n        END) AS low_line_count\nFROM\n    (SELECT * FROM {orders}) AS orders,\n    (SELECT * FROM {lineitem}) AS lineitem\nWHERE\n    o_orderkey = l_orderkey\n    AND l_shipmode IN ('MAIL', 'SHIP')\n    AND l_commitdate < l_receiptdate\n    AND l_shipdate < l_commitdate\n    AND l_receiptdate >= CAST('1994-01-01' AS date)\n    AND l_receiptdate < CAST('1995-01-01' AS date)\nGROUP BY\n    l_shipmode\nORDER BY\n    l_shipmode;\n"
     },
     {
       "name": "q09",
       "tables": ["lineitem", "nation", "orders", "part", "partsupp", "supplier"],
       "order": [0, 1],
-      "sql": "select\n  nation,\n  o_year,\n  sum(amount) as sum_profit\nfrom\n  (\n    select\n      n.n_name as nation,\n      extract(year from o.o_orderdate) as o_year,\n      l.l_extendedprice * (1 - l.l_discount) - ps.ps_supplycost * l.l_quantity as amount\n    from\n      (SELECT * FROM {part}) p,\n      (SELECT * FROM {supplier}) s,\n      (SELECT * FROM {lineitem}) l,\n      (SELECT * FROM {partsupp}) ps,\n      (SELECT * FROM {orders}) o,\n      (SELECT * FROM {nation}) n\n    where\n      s.s_suppkey = l.l_suppkey\n      and ps.ps_suppkey = l.l_suppkey\n      and ps.ps_partkey = l.l_partkey\n      and p.p_partkey = l.l_partkey\n      and o.o_orderkey = l.l_orderkey\n      and s.s_nationkey = n.n_nationkey\n      and p.p_name like '%yellow%'\n  ) as profit\ngroup by\n  nation,\n  o_year\norder by\n  nation,\n  o_year desc;\n"
+      "sql": "SELECT\n    nation,\n    o_year,\n    sum(amount) AS sum_profit\nFROM (\n    SELECT\n        n_name AS nation,\n        extract(year FROM o_orderdate) AS o_year,\n        l_extendedprice * (1 - l_discount) - ps_supplycost * l_quantity AS amount\n    FROM\n        (SELECT * FROM {part}) AS part,\n        (SELECT * FROM {supplier}) AS supplier,\n        (SELECT * FROM {lineitem}) AS lineitem,\n        (SELECT * FROM {partsupp}) AS partsupp,\n        (SELECT * FROM {orders}) AS orders,\n        (SELECT * FROM {nation}) AS nation\n    WHERE\n        s_suppkey = l_suppkey\n        AND ps_suppkey = l_suppkey\n        AND ps_partkey = l_partkey\n        AND p_partkey = l_partkey\n        AND o_orderkey = l_orderkey\n        AND s_nationkey = n_nationkey\n        AND p_name LIKE '%green%') AS profit\nGROUP BY\n    nation,\n    o_year\nORDER BY\n    nation,\n    o_year DESC;\n"
     }
   ]
 }

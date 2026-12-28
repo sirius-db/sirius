@@ -39,8 +39,8 @@ done
 ```
 
 Alternatively point `--data` at those six `<table>.parquet` files. The runner never generates or changes this dataset.
-`cases/tpch.json` adapts the repository's [original SQL](../../../test/performance/tpch_queries/orig)
-using `(SELECT * FROM {table}) alias` for FE column resolution. Only the file reader changes between
+`cases/tpch.json` adapts the repository's [TPC-H queries](../../../test/performance/tpch_queries)
+using `(SELECT * FROM {table}) AS table` for FE column resolution. Only the file reader changes between
 `FILES()` and DuckDB `read_parquet()`. Missing inputs block the run.
 
 | Query | What to look for in this run | Result keys (zero-based) |
@@ -106,24 +106,31 @@ unexpected failure, and either takes precedence over BLOCKED. Self-tests exercis
 as its only argument. Read `manifest.json`, arm gates and create `observer-ready` before clients start.
 Append newline-terminated `CN LABEL ATTEMPT EVENT [JSON]` records to `events.log` in **verified causal
 order**, retaining raw evidence. Use gates or acknowledgements, not sleeps, cross-host timestamps or
-log arrival order. Flush live observations immediately; exit successfully after `clients-done`.
+log arrival order. Flush live observations immediately. After `clients-done`, drain outstanding
+reports and transport records within the watchdog before exiting. A client can finish before
+the CN sends its final status.
 Keep helpers in the foreground adapter's process group. Detached daemons are not supported.
 
 Use the `/*d6a:RUN_NAME:A*/` comment (also B/C) for correlation only. For the ordinary SELECT path
 investigated in [#3033](https://github.com/sirius-db/sirius/issues/3033), `ATTEMPT` is the inner RPC
-`query_id`, not the audit ID. Never combine retries. Emit one record per milestone for each unique
-initial instance, not for batch common, incremental scan ranges or duplicate deliveries.
+`query_id`. Keep query attempts separate. Emit one record per milestone for each unique
+initial instance. Batch common parameters, incremental scan ranges and duplicate deliveries
+do not create new members.
 
 ### Submission and execution windows
 
-Correlate every member event by `(ATTEMPT, full instance ID)` on one CN. Successful submission
-does not imply admission, an open execution window or a successful dispatch reply. Do not wait for
-a window to reply or use a queue ticket as a window ID.
+Correlate every member event by `(ATTEMPT, full instance ID)` on one CN. Emit `accepted` only
+once the plan and required inputs are prepared and the executor owns execution, cancellation
+and final reporting. Registration or queue insertion alone cannot establish that handoff.
+If build events are present, require `build < built < accepted`. The successful response write
+must follow `accepted`. It need not wait for a permit, an open window, upstream data or completion.
+A fast member can even report completion before its reply. Keep failed response writes and
+batch errors in the raw trace. Account for each submitted member even if its batch fails.
 
 | Member event | `window` and required evidence |
 | --- | --- |
 | `build`, `built`, `accepted` | Omit while unbound. `accepted` records successful submission and local `total` (`instances_number`). |
-| `reply` | Optional ID. Record actual dispatch response write after submission, even if before `start` or after `retired`. Required for success. |
+| `reply` | Optional ID. Record the actual successful dispatch response write. Required for success. |
 | `start`, `end` | Both required for execution, with the same ID. `start` binds it uniquely within the CN and attempt. |
 | `waiting`, `failed`, `sender_done` | Same ID, inside the execution interval. |
 | `stop`, `report`, `retired` | Same ID for a member that ran. If never admitted, omit or use null on `stop` and `report`; **explicit `window: null` on `retired`** is required. |
@@ -136,19 +143,41 @@ no window opened. Only then emit `retired` with JSON `"window":null`. A missing 
 subject to the watchdog. A contradictory report fails even if it arrives in a later read.
 A `queued` gate, stop request or absent `start`/`end` is insufficient. Never emit execution events,
 execution usage or a permit return for this member. Record an actual `stop` if issued.
-Every accepted member still needs exactly one final `report` with `cause` and safe
-`retired`, in either order. For example, after a confirmed cancellation:
+
+### Final reports and retries
+
+Every accepted member needs one logical `report` and a safe `retired`, in either order.
+Emit `report` at the first completed write of `FrontendService.reportExecStatus(done=true)`
+to the FE coordinator. Include `cause` and the JSON booleans `"done":true` and `"sent":true`.
+Progress, enqueueing a report, a failed connection and SQL EOS cannot establish this event.
+For a successful member the write follows `end`. A cancelled member that never opened a
+window can retire before the write.
 
 ```text
-1 A rpc-A report {"instance":"i3","cause":"cancelled"}
 1 A rpc-A retired {"instance":"i3","window":null}
+1 A rpc-A report {"instance":"i3","cause":"cancelled","done":true,"sent":true,"report_id":"r3"}
+1 A rpc-A report_retry {"instance":"i3","cause":"cancelled","done":true,"sent":true,"report_id":"r3"}
 ```
+
+Retain each RPC attempt in raw evidence, including the destination, FE-assigned `backend_num`,
+query and instance IDs, status, write outcome and FE response or transport error. Only group
+retransmissions of the same immutable terminal decision. The adapter may expose a resend as
+`report_retry` if the first `report` carries a nonempty string `report_id` identifying that
+decision. Repeat its exact normalized fields on the same CN, attempt and instance. A retry
+cannot open a gate or replace the first send. A second `report` always fails, even if identical.
+
+The harness checks the adapter's send evidence. FE acknowledgement is independent. A late
+`NOT_FOUND` can mean that the FE has removed the query and does not prove receipt by the
+coordinator. Check a matching successful FE response separately when testing delivery.
+Neither SQL completion nor local retirement depends on receiving all acknowledgements.
 
 `report.cause` is the reason reported to the FE, not the local interrupt that removed a waiter.
 When a fragment or peer fails, a queued sibling must have its own `stop` after the fault and
 before retirement, report `fragment_failed` or `peer_lost` respectively, and prove no window
 opened. Do not replace the original failure with `cancelled`. Direct cancellation and expiry
-use `cancelled` and `deadline`; a queue withdrawal need not involve a separate stop request.
+use `cancelled` and `deadline`. A queue withdrawal need not involve a separate stop request.
+
+### Window identity and occupancy
 
 Use positive integer window IDs or their canonical decimal strings (`7` and `"7"` identify
 the same window). Symbolic IDs such as `"w-rx"` remain valid. Reject zero, signed or zero-padded

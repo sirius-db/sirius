@@ -18,10 +18,10 @@ class AcceptanceTests(unittest.TestCase):
         cluster = Mock()
         queries = {
             "A": ("SELECT revenue", [(3,)], []),
-            "B": ("SELECT shipmode", [("REG AIR",), ("TRUCK",)], [0]),
+            "B": ("SELECT shipmode", [("MAIL",), ("SHIP",)], [0]),
         }
         cluster.query.side_effect = lambda sql, _: (
-            [("3",)] if "revenue" in sql else [("TRUCK",), ("REG AIR",)]
+            [("3",)] if "revenue" in sql else [("SHIP",), ("MAIL",)]
         )
         with self.assertRaisesRegex(AssertionError, "out-of-order"):
             exercise(cluster, "tpch-concurrent", queries, 1, 5, None)
@@ -80,6 +80,28 @@ class AcceptanceTests(unittest.TestCase):
 
     def test_recovery_waits_for_release_not_client_error(self):
         self.run_deadline()
+
+    def test_final_send_after_client_and_retirement_is_checked_before_exit(self):
+        rx, (end, report, retired) = member(1, "A", "rx", 2)
+        tx, done = member(1, "A", "tx", 2)
+        tx[0] = change(tx[0], occupied=1, receiver="rx")
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp)
+            cluster = Mock(run=run, limits=[2])
+            cluster.query.return_value = [("1",)]
+            (run / "observer-ready").touch()
+            log = run / "events.log"
+            log.write_text("\n".join(rx + tx + done + [end, retired]) + "\n")
+
+            def finish(timeout):
+                self.assertTrue((run / "clients-done").exists())
+                with log.open("a") as out:
+                    out.write(report + "\n")
+                return 0
+
+            cluster._start.return_value.wait.side_effect = finish
+            queries = {"A": ("SELECT 1", [(1,)])}
+            exercise(cluster, "planning-overlap", queries, 1, 5, "observer")
 
     def test_live_retirement_does_not_mask_a_later_contradiction(self):
         with self.assertRaisesRegex(AssertionError, "invalid unstarted outcome"):
@@ -194,19 +216,83 @@ def member(
         event("accepted", total=total),
         event("reply"),
     ]
+    status = dict(cause=cause, done=True, sent=True)
     if queued:
-        return begin, [event("report", cause=cause), event("retired", window=None)]
+        return begin, [event("report", **status), event("retired", window=None)]
     window = f"w-{instance}"
     begin.append(event("start", window=window, demand=demand, occupied=occupied))
     end = [
         event("end", window=window),
-        event("report", window=window, cause=cause),
+        event("report", window=window, **status),
         event("retired", window=window),
     ]
     return begin, end
 
 
 class EvidenceTests(unittest.TestCase):
+    def test_submission_must_precede_reply_even_if_execution_has_not_started(self):
+        build, built, accepted, reply, start = member(1, "A", "rx")[0]
+        trace = acceptance.Trace([build, built, accepted, reply])
+        self.assertNotIn("1 A start", trace.markers)
+        trace.extend([start])
+        for invalid in (
+            [build, reply],
+            [build, accepted],
+            [built, accepted],
+            [accepted, build],
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(AssertionError):
+                acceptance.Trace(invalid)
+
+    def test_only_a_sent_final_status_counts_as_a_report(self):
+        begin, (end, report, retired) = member(1, "A", "tx")
+        for field in ("done", "sent"):
+            for value in (False, None, 1, "true"):
+                with self.subTest(field=field, value=value):
+                    trace = acceptance.Trace(begin + [end, retired])
+                    with self.assertRaisesRegex(AssertionError, "final status"):
+                        trace.extend([change(report, **{field: value})])
+                    self.assertNotIn("1 A report", trace.markers)
+            with self.subTest(missing=field), self.assertRaisesRegex(
+                AssertionError, "final status"
+            ):
+                acceptance.Trace(begin + [end, change(report, omit=(field,))])
+
+    def test_retransmission_cannot_replace_or_rewrite_a_logical_report(self):
+        rx, finished = member(1, "A", "rx", 2)
+        tx, (end, report, retired) = member(1, "A", "tx", 2)
+        tx[0] = change(tx[0], occupied=1, receiver="rx")
+        report = change(report, report_id="tx-final")
+        retry = report.replace(" report ", " report_retry ")
+        # The first send can follow retirement and precede the deployment reply.
+        prefix = rx + tx[:3] + tx[4:] + [end, retired]
+        suffix = [tx[3]] + finished
+        trace = acceptance.Trace(prefix + [report] + suffix)
+        first = trace.members["rpc-A", "tx"]["report"]
+        trace.extend([retry, retry])
+        acceptance.check_trace("planning-overlap", trace, [2])
+        self.assertIs(first, trace.members["rpc-A", "tx"]["report"])
+        self.assertNotIn("1 A report_retry", trace.markers)
+        for invalid in (
+            [retry],
+            [report, report],
+            [report, change(report, report_id="second")],
+            [report, change(retry, cause="cancelled")],
+            [report, change(retry, report_id="other")],
+            [report, change(retry, sent=False)],
+            [report, change(retry, done=False)],
+            [report, change(retry, sent=1)],
+            [report, change(retry, done=1)],
+            [report, change(retry, instance="rx")],
+            [report, change(retry, window="other")],
+            [report, retry.replace("rpc-A", "rpc-B")],
+            [report, retry.replace("1 A", "2 A")],
+            [change(report, omit=("report_id",)), change(retry, omit=("report_id",))],
+            [change(report, report_id=""), change(retry, report_id="")],
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(AssertionError):
+                acceptance.Trace(prefix + invalid)
+
     def test_only_start_binds_a_window_for_live_gates(self):
         a, done = member(1, "A", "a", demand=3)
         for invalid in (
