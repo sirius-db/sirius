@@ -5,6 +5,7 @@
 #include "op/scan/paimon/append_packed_source.hpp"
 #include "op/scan/paimon/append_packing.hpp"
 #include "scan/paimon_append_test_fixture.hpp"
+#include "sirius/message_exception.hpp"
 #include "util/env_guard.hpp"
 
 #ifdef SIRIUS_PAIMON_NATIVE_SCAN
@@ -20,6 +21,10 @@
 #include <cudf/utilities/memory_resource.hpp>
 
 #include <rmm/cuda_stream.hpp>
+#include <rmm/mr/limiting_resource_adaptor.hpp>
+#include <rmm/mr/statistics_resource_adaptor.hpp>
+
+#include <cuda_runtime_api.h>
 
 #include <catch.hpp>
 #include <cucascade/memory/memory_reservation_manager.hpp>
@@ -28,6 +33,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
+#include <exception>
 #include <filesystem>
 #include <iostream>
 #include <sstream>
@@ -736,6 +742,8 @@ TEST_CASE("Paimon append retires a stopped job and late device failure before re
     }
     SECTION("later metadata fails while the first output is borrowed")
     {
+      auto const cancel = GENERATE(false, true);
+      CAPTURE(cancel);
       f.write(279);
       f.limits.handle_share = 2;
       auto held             = run.runner.make_hold();
@@ -747,16 +755,39 @@ TEST_CASE("Paimon append retires a stopped job and late device failure before re
         }
       };
       run.start(f.limits, {f.split});
+      auto guard = run.runner.shutdown_guard();
       auto input = run.next();
       auto batch = decode_scheduled(metadata(*input), 42, 17, stream, mr, {});
+      input.reset();
+      std::weak_ptr<cucascade::io::datasource> file = batch->source().sources.front().datasource;
       REQUIRE(held->await(10s));
+      REQUIRE(run.live.load() == 2);
+      std::exception_ptr cancellation;
+      if (cancel) {
+        run.runner.coordinator.request_stop(sm::stop_reason::user_cancel);
+        cancellation = run.runner.completion.terminal_error();
+        REQUIRE(cancellation != nullptr);
+        REQUIRE_THROWS_AS(std::rethrow_exception(cancellation), sirius::query_interrupted);
+      }
       held->release();
       run.runner.finish();
+      REQUIRE(run.runner.coordinator.snapshot().phase ==
+              sm::preparation_coordinator::lifecycle::quiescent);
       REQUIRE(run.runner.completion.has_error());
-      REQUIRE(run.runner.completion.failure().detail == "second Paimon footer");
+      if (cancel) {
+        REQUIRE(run.runner.completion.terminal_error() == cancellation);
+      } else {
+        REQUIRE(run.runner.completion.failure().detail == "second Paimon footer");
+      }
       REQUIRE_FALSE(run.published.try_acquire());
+      REQUIRE(run.starts.load() == 1);
+      REQUIRE(run.finishes.load() == 1);
+      REQUIRE_FALSE(file.expired());
       REQUIRE(run.live.load() == 1);
       check_output(*batch, *f.split, 0);
+      batch.reset();
+      REQUIRE(file.expired());
+      REQUIRE(run.live.load() == 0);
       f.limits.handle_share = 4;
     }
     SECTION("throw after the device read")
@@ -779,6 +810,95 @@ TEST_CASE("Paimon append retires a stopped job and late device failure before re
   check_output(*batch, *f.split, 0);
   retry.runner.finish();
   REQUIRE_FALSE(retry.runner.completion.has_error());
+}
+
+TEST_CASE("Paimon append rejects an over-VRAM projection and recovers after bounded OOM",
+          "[.][paimon_append_over_vram]")
+{
+  auto path = std::getenv("SIRIUS_TEST_PAIMON_WIDE_FILE");
+  REQUIRE(path != nullptr);
+  REQUIRE(fs::path(path).is_absolute());
+  fixture f;
+  auto const encoded = fs::file_size(path);
+  REQUIRE(encoded <= f.limits.compressed_bytes);
+  // Read only the footer. The successful narrow decode also checks all declared
+  // fields against the file and verifies every row in the projected column.
+  auto shape = f.con.Query("SELECT * FROM read_parquet(" +
+                           duckdb::Value(std::string(path)).ToSQLString() + ") LIMIT 0");
+  if (shape->HasError()) FAIL(shape->GetError());
+  auto const width = shape->ColumnCount();
+  REQUIRE(width > 1);
+  constexpr int64_t rows        = 4LL << 20;
+  constexpr size_t column_bytes = rows * sizeof(int64_t);
+  // Generator covers devices up to 16 GiB with two extra columns for rounding.
+  REQUIRE(width <= (16ULL << 30) / column_bytes + 2);
+  size_t available{}, total{};
+  REQUIRE(cudaMemGetInfo(&available, &total) == cudaSuccess);
+  CAPTURE(encoded, width, rows, total, available, width * column_bytes, f.limits.device_bytes);
+  REQUIRE(width * column_bytes > total);
+  f.split->fields.clear();
+  for (size_t i = 0; i < width; ++i)
+    f.split->fields.push_back({static_cast<int32_t>(i), "c" + std::to_string(i), 0, 0, false});
+  f.split->files.push_back({path, static_cast<int64_t>(encoded), rows, f.split->schema_id});
+  {
+    scheduled_scan denied;
+    REQUIRE_THROWS_WITH(denied.start(f.limits, {f.split}), "Paimon file exceeds decode budget");
+    REQUIRE(denied.claims.load() == 0);
+    REQUIRE(denied.opened.load() == 0);
+    REQUIRE(denied.live.load() == 0);
+  }
+
+  // Bound explicit read/output allocations, not CUDA-wide usage or cuDF scratch.
+  // Track below the cap so a rejected allocation cannot inflate the observed peak.
+  f.split->projection_count = 1;
+  rmm::cuda_stream stream;
+  auto mr = cudf::get_current_device_resource_ref();
+  for (bool limited : {true, false}) {
+    auto const limit = limited ? column_bytes / 2 : f.limits.device_bytes;
+    rmm::mr::statistics_resource_adaptor stats{
+      cuda::mr::any_resource<cuda::mr::device_accessible>{mr}};
+    rmm::mr::limiting_resource_adaptor cap{
+      cuda::mr::any_resource<cuda::mr::device_accessible>{::cuda::mr::device_resource_ref{stats}},
+      limit};
+    scheduled_scan run;
+    run.start(f.limits, {f.split});
+    auto guard = run.runner.shutdown_guard();
+    auto input = run.next();
+    auto read  = [&] {
+      return decode_scheduled(
+        metadata(*input), 42, 17, stream, ::cuda::mr::device_resource_ref{cap}, {});
+    };
+    CAPTURE(limited, limit, run.requested_device.load());
+    if (limited) {
+      REQUIRE_THROWS_AS(read(), rmm::out_of_memory);
+      REQUIRE_THROWS_WITH(read(), "Paimon group already consumed");
+    } else {
+      auto batch = read();
+      REQUIRE(batch->source().row_groups == 4);
+      REQUIRE(batch->view().num_columns() == 1);
+      auto keys = download_required_int64(batch->view().column(0));
+      REQUIRE(keys.size() == rows);
+      for (int64_t i = 0; i < rows; ++i)
+        if (keys[i] != i / (rows / 4)) FAIL("Incorrect wide input at row " << i);
+    }
+    input.reset();
+    run.runner.finish();
+    stream.synchronize();
+    REQUIRE_FALSE(run.runner.completion.has_error());
+    REQUIRE(run.starts.load() == 1);
+    REQUIRE(run.finishes.load() == 1);
+    REQUIRE(run.live.load() == 0);
+    REQUIRE(cap.get_allocated_bytes() == 0);
+    REQUIRE(stats.get_bytes_counter().value == 0);
+    auto const peak = static_cast<size_t>(stats.get_bytes_counter().peak);
+    std::cout << "paimon_append encoded=" << encoded << " full_payload=" << width * column_bytes
+              << " cuda_total=" << total << " cuda_free_before=" << available
+              << " decode_budget=" << f.limits.device_bytes
+              << " grant=" << run.requested_device.load() << " explicit_limit=" << limit
+              << " explicit_peak=" << peak << '\n';
+    REQUIRE(peak <= limit);
+    if (!limited) REQUIRE(peak >= column_bytes);
+  }
 }
 
 #ifdef SIRIUS_PAIMON_NATIVE_SCAN
