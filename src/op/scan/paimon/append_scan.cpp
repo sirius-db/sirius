@@ -438,7 +438,12 @@ bool retains_full_input(pipeline::sirius_pipeline const& pipe,
   if (!order || !keys || order->projections.size() != columns || pipe.get_sink().get() != keys)
     return false;
   for (size_t i = 0; i < columns; ++i) {
-    if (order->projections[i] != i || scan.types[i].id() != type_id::BIGINT) return false;
+    // The bound RAW reader admits BIGINT and DECIMAL64. Without overrides
+    // or deferral their native carriers survive the gather unchanged.
+    auto const& type = scan.types[i];
+    if (order->projections[i] != i || (type.id() != type_id::BIGINT && !type.is_decimal()) ||
+        type.fixed_width_byte_size() != sizeof(int64_t))
+      return false;
   }
   auto const& ports = keys->get_next_ports_after_sink();
   if (ports.size() != 1) return false;

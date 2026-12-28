@@ -39,10 +39,9 @@ struct packed_bounds {
   uint64_t unfiltered_rows{};
 
   // Zero capacity means the caller cannot certify a closed set of tiers.
-  bool exceeds_sort_capacity(size_t bigint_columns, uint64_t capacity) const noexcept
+  bool exceeds_sort_capacity(size_t columns, uint64_t capacity) const noexcept
   {
-    return capacity && bigint_columns &&
-           unfiltered_rows > capacity / sizeof(int64_t) / bigint_columns;
+    return capacity && columns && unfiltered_rows > capacity / sizeof(int64_t) / columns;
   }
 };
 

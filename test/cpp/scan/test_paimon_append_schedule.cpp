@@ -9,7 +9,12 @@
 #include "util/env_guard.hpp"
 
 #ifdef SIRIUS_PAIMON_NATIVE_SCAN
+#include "compression/spill_compression.hpp"
 #include "op/scan/paimon/append_scan.hpp"
+#include "op/scan/sirius_gpu_scan_operator.hpp"
+#include "op/sirius_physical_sort_key_sample.hpp"
+#include "op/sirius_physical_sort_sample.hpp"
+#include "pipeline/sirius_pipeline.hpp"
 #include "scan/paimon_test_inputs.hpp"
 
 #include <paimon/fs/file_system_factory.h>
@@ -994,7 +999,7 @@ TEST_CASE("Paimon append rejects an over-VRAM projection and recovers after boun
 }
 
 #ifdef SIRIUS_PAIMON_NATIVE_SCAN
-void check_native_append_snapshot(fs::path const& root, bool require_multiple_groups)
+auto native_append_plan(fs::path const& root)
 {
   namespace scan = sirius::op::scan;
   sirius::test::load_paimon_modules();
@@ -1016,7 +1021,75 @@ void check_native_append_snapshot(fs::path const& root, bool require_multiple_gr
   REQUIRE(plan->raw_splits.size() == 1);
   REQUIRE(plan->descriptor(0));
   REQUIRE(plan->raw_splits.front()->files.size() == 2);
+  return plan;
+}
 
+TEST_CASE("Native Append full sort charges the gathered BIGINT and DECIMAL64",
+          "[scan][paimon_append][paimon_append_bounds]")
+{
+  namespace op = sirius::op;
+  namespace pl = sirius::pipeline;
+  using sirius::logical_type;
+  auto plan = native_append_plan(sirius::test::paimon_reference_db() / "append_basic");
+  struct restore_spill {
+    sirius::compression::spill_compression_settings saved =
+      sirius::compression::get_spill_compression_settings();
+    ~restore_spill() { sirius::compression::set_spill_compression_settings(saved); }
+  } restore;
+  sirius::compression::set_spill_compression_settings({});
+
+  // Snapshot 2 has four rows, including a null amount. Masks are extra,
+  // but the value buffers alone occupy 4 * 2 * 8 bytes.
+  auto check = [&](uint64_t capacity, uint64_t sample_bytes = 0) {
+    auto reader = make_append_scan(
+      plan,
+      42,
+      {2, 1 << 20, 4 << 20, 128 << 20, 1 << 20, 64 << 20},
+      [](group_size const&) -> std::shared_ptr<void const> {
+        throw std::logic_error("unexpected group");
+      },
+      17,
+      [](auto) {},
+      2,
+      [capacity](auto...) { return capacity; },
+      [](auto const&) {},
+      [](auto const&) {},
+      [](uint64_t bytes) { return std::make_shared<uint64_t>(bytes); },
+      [] { return group_capacity{}; });
+    op::scan::sirius_gpu_scan_operator scan(
+      {logical_type::make(sirius::type_id::BIGINT), logical_type::make_decimal(12, 2)},
+      4,
+      reader,
+      42);
+    REQUIRE(scan.normalization_targets().at(1) == cudf::data_type(cudf::type_id::DECIMAL64, -2));
+    op::sirius_physical_order order(scan.types, {}, {0, 1}, 4);
+    cucascade::shared_data_repository repo;
+    op::sirius_physical_sort_sample sample(&order, op::split_equal_keys::no, sample_bytes);
+    op::sirius_physical_sort_key_sample keys(&order, sample.key_sample());
+    auto pipe = std::make_shared<pl::sirius_pipeline>(pl::pipeline_build_context{nullptr});
+    pl::sirius_pipeline_build_state build;
+    build.add_pipeline_operator(*pipe, keys);
+    build.add_pipeline_operator(*pipe, order);
+    build.add_pipeline_operator(*pipe, scan);
+    pipe->is_ready();
+    auto port          = std::make_unique<op::sirius_physical_operator::port>();
+    port->type         = op::MemoryBarrierType::PIPELINE;
+    port->src_pipeline = pipe;
+    port->repo         = &repo;
+    sample.add_port("input", std::move(port));
+    keys.add_next_port_after_sink({&sample, "input"});
+    check_append_sort_capacity(*pipe);
+  };
+  check(64);
+  check(63, 1);
+  REQUIRE_THROWS_WITH(check(63), "Paimon full sort exceeds GPU and HOST capacity of 63 bytes");
+  sirius::compression::set_spill_compression_settings({.enabled = true});
+  check(63);
+}
+
+void check_native_append_snapshot(fs::path const& root, bool require_multiple_groups)
+{
+  auto plan = native_append_plan(root);
   // Fixed scheduling copies the paths and one shared pointer per input, not
   // the underlying files or their mappings. Test admission without GPU work.
   uint64_t paths = 0;
