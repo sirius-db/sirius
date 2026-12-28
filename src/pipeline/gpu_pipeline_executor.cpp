@@ -500,13 +500,13 @@ void gpu_pipeline_executor::process_task(
       op::scan::paimon_parquet::check_append_sort_capacity(*pipe);
     }
 #endif
-    auto reserving    = [&] {
+    auto reserving = [&] {
       gpu_task->telemetry_fsm().reserving({
-           .requested_bytes      = reservation_info.original_request,
-           .input_basis          = reservation_info.input_basis,
-           .peak_estimate        = reservation_info.peak_memory_estimate,
-           .bytes_to_materialize = reservation_info.bytes_to_materialize_input,
-           .manager_thread       = {.target = manager_thread_handle.id(), .data = {}},
+        .requested_bytes      = reservation_info.original_request,
+        .input_basis          = reservation_info.input_basis,
+        .peak_estimate        = reservation_info.peak_memory_estimate,
+        .bytes_to_materialize = reservation_info.bytes_to_materialize_input,
+        .manager_thread       = {.target = manager_thread_handle.id(), .data = {}},
       });
     };
     // Only the accepted scan and its materialization are mandatory. A

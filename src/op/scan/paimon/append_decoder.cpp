@@ -1001,12 +1001,12 @@ static gpu_ingestible::preparation_source make_source(
     uint64_t host = 0, device = 0;
     packed_bounds bounds;
     if (layout) {
-      auto const& s = *splits.front();
+      auto const& s      = *splits.front();
       auto const columns = s.projection().size();
       bool complete      = route == append_split::eligibility::independent_append && !hooks.range;
       bounds.device_per_host = UINT64_MAX;
       uint64_t min_file_rows = UINT64_MAX;
-      uint64_t sum  = 0;
+      uint64_t sum           = 0;
       for (auto const& f : s.files) {
         total.add(f, route == append_split::eligibility::raw_dv);
         auto g =
