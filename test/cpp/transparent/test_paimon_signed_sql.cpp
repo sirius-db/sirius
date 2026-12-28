@@ -49,31 +49,41 @@ using namespace sirius::transparent::paimon_policy_test;
 
 struct publish_after_bind : duckdb::OptimizerExtensionInfo {
   std::filesystem::path snapshot;
-  bool published = false;
+  int pending = 0;
+
+  void publish(int id)
+  {
+    auto name = "snapshot-" + std::to_string(id);
+    std::filesystem::rename(snapshot.parent_path() / name, snapshot / name);
+    if (!(std::ofstream(snapshot / "LATEST") << id))
+      throw std::runtime_error("Could not publish snapshot");
+  }
 };
 
-void check_bound_snapshot(duckdb::Connection& con, std::filesystem::path const& table)
+void check_bound_snapshot(sirius::test::GpuExecutionFixture& fixture,
+                          std::filesystem::path const& table)
 {
+  auto& con    = *fixture.con;
   namespace fs = std::filesystem;
   sirius::test::scoped_temp_directory temp;
   auto copy = fs::path(temp.directory) / "reference.db" / "append_basic";
   fs::create_directories(copy.parent_path());
   fs::copy(table, copy, fs::copy_options::recursive);
-  auto state      = duckdb::make_shared_ptr<publish_after_bind>();
-  state->snapshot = copy / "snapshot";
-  fs::rename(state->snapshot / "snapshot-2", copy / "held");
-  REQUIRE((std::ofstream(state->snapshot / "LATEST") << "1").good());
+  auto state       = duckdb::make_shared_ptr<publish_after_bind>();
+  state->snapshot  = copy / "snapshot";
+  auto hide_second = [&] {
+    fs::rename(state->snapshot / "snapshot-2", copy / "snapshot-2");
+    REQUIRE((std::ofstream(state->snapshot / "LATEST") << "1").good());
+  };
+  hide_second();
 
   duckdb::OptimizerExtension hook;
   hook.optimizer_info        = state;
   hook.pre_optimize_function = [](duckdb::OptimizerExtensionInput& input,
                                   duckdb::unique_ptr<duckdb::LogicalOperator>& plan) {
     auto& update = static_cast<publish_after_bind&>(*input.info);
-    if (update.published || !contains_paimon_scan(*plan)) return;
-    fs::rename(update.snapshot.parent_path() / "held", update.snapshot / "snapshot-2");
-    if (!(std::ofstream(update.snapshot / "LATEST") << "2"))
-      throw std::runtime_error("Could not publish snapshot 2");
-    update.published = true;
+    if (!update.pending || !contains_paimon_scan(*plan)) return;
+    update.publish(std::exchange(update.pending, 0));
   };
   duckdb::OptimizerExtension::Register(duckdb::DBConfig::GetConfig(*con.context), std::move(hook));
 
@@ -88,13 +98,57 @@ void check_bound_snapshot(duckdb::Connection& con, std::filesystem::path const& 
     for (size_t i = 0; i < ids.size(); ++i)
       CHECK(result->Collection().GetValue(0, i).GetValue<int64_t>() == ids[i]);
   };
-#ifdef SIRIUS_PAIMON_NATIVE_SCAN
   auto runtime = sirius::test::get_registered_sirius_context(con);
   REQUIRE(runtime);
+  auto original = [&](std::string const& sql, std::vector<int64_t> const& ids, bool intercept) {
+    auto before = runtime->get_transparent_execution_stats();
+    check(sql, ids);
+    auto after = runtime->get_transparent_execution_stats();
+    CHECK(after.executions == before.executions);
+    CHECK(after.fallbacks == before.fallbacks + (intercept ? 1 : 0));
+    CHECK(after.fallback_replans == before.fallback_replans);
+    CHECK(after.runtime_fallbacks == before.runtime_fallbacks);
+  };
+  // The provider opts out of statement caching. A new EXECUTE may bind
+  // latest again, but each execution must use its own original CPU plan.
+  for (bool intercept : {false, true}) {
+    CAPTURE(intercept);
+    fixture.run_ok(intercept ? "SET gpu_execution=true" : "SET gpu_execution=false");
+    fixture.run_ok("PREPARE changing AS " + source +
+                   ") WHERE amount >= 5.00 AND id >= $1 ORDER BY id");
+    original("EXECUTE changing(1)", {1, 1}, intercept);
+    state->publish(2);
+    original("EXECUTE changing(1)", {1, 1, 3}, intercept);
+    original("EXECUTE changing(2)", {3}, intercept);
+    hide_second();
+    state->pending = 2;
+    original("EXECUTE changing(1)", {1, 1}, intercept);
+    REQUIRE(state->pending == 0);
+    if (intercept) {
+      fixture.run_ok("SET enable_duckdb_fallback=false");
+      auto denied = con.Query("EXECUTE changing(1)");
+      REQUIRE(denied->HasError());
+      CHECK(denied->GetErrorType() == duckdb::ExceptionType::NOT_IMPLEMENTED);
+      CHECK(denied->GetError().find("Paimon scan declined before execution") != std::string::npos);
+      fixture.run_ok("SET enable_duckdb_fallback=true");
+    }
+    fixture.run_ok("DEALLOCATE changing");
+    hide_second();
+  }
+
+  // No snapshot at bind is different from an empty filter result. Publish
+  // the first snapshot before optimization and only expose it on a new bind.
+  fs::rename(state->snapshot / "snapshot-1", copy / "snapshot-1");
+  REQUIRE(fs::remove(state->snapshot / "LATEST"));
+  state->pending = 1;
+  original(source + filter, {}, true);
+  REQUIRE(state->pending == 0);
+  state->pending = 2;
+#ifdef SIRIUS_PAIMON_NATIVE_SCAN
   auto before = runtime->get_transparent_execution_stats();
 #endif
   check(source + filter, {1, 1});
-  REQUIRE(state->published);
+  REQUIRE(state->pending == 0);
   check(source + filter, {1, 1, 3});
 #ifdef SIRIUS_PAIMON_NATIVE_SCAN
   auto after = runtime->get_transparent_execution_stats();
@@ -103,12 +157,11 @@ void check_bound_snapshot(duckdb::Connection& con, std::filesystem::path const& 
   CHECK(after.fallback_replans == before.fallback_replans);
   CHECK(after.runtime_fallbacks == before.runtime_fallbacks);
 #endif
-  fs::rename(state->snapshot / "snapshot-2", copy / "held");
-  REQUIRE((std::ofstream(state->snapshot / "LATEST") << "1").good());
-  state->published = false;
+  hide_second();
+  state->pending = 2;
   auto copied =
     con.Query("WITH x AS NOT MATERIALIZED (" + source + ")) SELECT * FROM x a CROSS JOIN x b");
-  REQUIRE(state->published);
+  REQUIRE(state->pending == 0);
   REQUIRE(copied->HasError());
   CHECK(copied->GetError().find("does not match the bound scan") != std::string::npos);
   CHECK(copied->RowCount() == 0);
@@ -225,7 +278,7 @@ TEST_CASE("Bound Paimon joins keep their original rows or fail before execution"
   REQUIRE(context);
   auto table = sirius::test::integration_config_path().parent_path() /
                "data/paimon_conformance/warehouse/reference.db/append_basic";
-  check_bound_snapshot(con, table);
+  check_bound_snapshot(fixture, table);
   auto scan = [&](int snapshot) {
     return "SELECT id FROM paimon_scan(" + duckdb::Value(table.string()).ToSQLString() +
            ", snapshot_from_id=" + std::to_string(snapshot) + ") WHERE amount >= 5.00";
