@@ -15,6 +15,12 @@ std::shared_ptr<split_validator const> append_split_validator();
 // (execution scan ID, bound snapshot ID) for GPU operator delivery events.
 std::optional<std::pair<uint64_t, int64_t>> append_scan_identity(gpu_ingestible const&) noexcept;
 
+// Register (host, device, waiting, resident, minimum device bytes per host byte).
+// Return the maximum available uncompressed sort storage across all reachable
+// tiers after final HOST registration, or 0 if unknown (including disk).
+using register_append_bounds =
+  std::function<uint64_t(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t)>;
+
 // One source per execution. Return all requested fields in plan order, including
 // residual inputs. The caller applies predicates and final projection above it.
 // The caller supplies the scan contract and a thread-safe query reservation.
@@ -26,7 +32,7 @@ std::shared_ptr<gpu_ingestible> make_append_scan(
   uint64_t scan_id,
   std::function<void(scan_manager::preparation_wakeup)> bind_wakeup,
   size_t window,
-  std::function<void(uint64_t, uint64_t, uint64_t, uint64_t)> register_bounds,
+  register_append_bounds register_bounds,
   std::function<void(std::shared_ptr<void const> const&)> start_group,
   std::function<void(std::shared_ptr<void const> const&)> finish_group,
   std::function<std::shared_ptr<void const>(uint64_t)> reserve_resident,

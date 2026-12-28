@@ -999,20 +999,32 @@ static gpu_ingestible::preparation_source make_source(
     if (hooks.register_bounds && (!hooks.window || !hooks.start_group || !hooks.finish_group))
       throw std::invalid_argument("Missing Paimon startup window");
     uint64_t host = 0, device = 0;
+    packed_bounds bounds;
     if (layout) {
       auto const& s = *splits.front();
+      auto const columns = s.projection().size();
+      bool complete      = route == append_split::eligibility::independent_append && !hooks.range;
+      bounds.device_per_host = UINT64_MAX;
       uint64_t sum  = 0;
       for (auto const& f : s.files) {
         total.add(f, route == append_split::eligibility::raw_dv);
         auto g =
           next_group({&f, 1},
-                     s.projection().size(),
+                     columns,
                      independent_limits(limits, f, route == append_split::eligibility::raw_dv),
                      route == append_split::eligibility::raw_dv);
+        // HOST charges add across files. Every RAW/DV group pays compressed
+        // bytes and two full projections (decode and delivery), but shares
+        // workspace and rounding. Successful singleton admission bounds this
+        // sum by g.device_bytes, including when a later claim is shortened.
+        auto const linear      = g.compressed_bytes + 2 * sizeof(int64_t) * columns * g.rows;
+        bounds.device_per_host = std::min(bounds.device_per_host, linear / g.host_bytes);
+        complete &= !f.pushdown_filter;
         sum += std::min(g.host_bytes, UINT64_MAX - sum);
         host   = std::max(host, g.host_bytes);
         device = std::max(device, g.device_bytes);
       }
+      if (complete) bounds.unfiltered_rows = total.rows;
       auto places =
         limits.execution_slots +
         std::min<uint64_t>(limits.preparation_depth, UINT64_MAX - limits.execution_slots);
@@ -1031,7 +1043,8 @@ static gpu_ingestible::preparation_source make_source(
         host,
         device,
         waiting > UINT64_MAX / hooks.window ? UINT64_MAX : waiting * hooks.window,
-        resident);
+        resident,
+        bounds);
   }
   auto progress = packed ? std::make_shared<append_progress>(total) : nullptr;
   gpu_ingestible::preparation_source source;

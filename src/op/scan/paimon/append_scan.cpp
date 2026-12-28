@@ -1,10 +1,15 @@
 // Copyright 2026, Sirius Contributors. SPDX-License-Identifier: Apache-2.0
 #include "op/scan/paimon/append_scan.hpp"
 
+#include "compression/spill_compression.hpp"
 #include "log/logging.hpp"
 #include "op/scan/detail/read_retirement.hpp"
 #include "op/scan/paimon/append_packed_source.hpp"
 #include "op/scan/paimon/append_packing.hpp"
+#include "op/scan/sirius_gpu_scan_operator.hpp"
+#include "op/sirius_physical_sort_key_sample.hpp"
+#include "op/sirius_physical_sort_sample.hpp"
+#include "pipeline/sirius_pipeline.hpp"
 #ifdef SIRIUS_PAIMON_DV
 #include "op/scan/paimon/sdk_deletion_vectors.hpp"
 #include "sirius/exception.hpp"
@@ -27,6 +32,7 @@
 #include <bit>
 #include <cerrno>
 #include <cstdlib>
+#include <mutex>
 #include <sstream>
 #include <system_error>
 
@@ -415,6 +421,36 @@ struct read_cost {
   }
 };
 
+// Only this direct chain must retain every gathered column simultaneously.
+// The PIPELINE edge alone says nothing about early consumption: a zero
+// sample threshold waits for the producer to finish.
+bool retains_full_input(pipeline::sirius_pipeline const& pipe,
+                        sirius_gpu_scan_operator const& scan,
+                        size_t columns)
+{
+  if (scan.consumer() || !scan.deferred_output().empty() || scan.types.size() != columns ||
+      scan.has_physical_overrides())
+    return false;
+  auto const ops = pipe.get_operators();
+  if (ops.size() != 3 || &ops.front().get() != &scan) return false;
+  auto const* order = dynamic_cast<sirius_physical_order const*>(&ops[1].get());
+  auto const* keys  = dynamic_cast<sirius_physical_sort_key_sample const*>(&ops[2].get());
+  if (!order || !keys || order->projections.size() != columns || pipe.get_sink().get() != keys)
+    return false;
+  for (size_t i = 0; i < columns; ++i) {
+    if (order->projections[i] != i || scan.types[i].id() != type_id::BIGINT) return false;
+  }
+  auto const& ports = keys->get_next_ports_after_sink();
+  if (ports.size() != 1) return false;
+  auto const* sample =
+    dynamic_cast<sirius_physical_sort_sample const*>(ports.front().next_operator);
+  if (!sample || sample->sort_sample_bytes() || sample->key_sample() != keys->key_sample() ||
+      sample->get_ports().size() != 1)
+    return false;
+  auto const* input = sample->try_get_port(ports.front().next_operator_port_name);
+  return input && input->src_pipeline.get() == &pipe && input->repo;
+}
+
 class append_source final : public gpu_ingestible {
   std::shared_ptr<void const> backing_;
   scan_binding info_;
@@ -428,6 +464,9 @@ class append_source final : public gpu_ingestible {
   uint64_t scan_id_;
   preparation_source source_;
   size_t target_;
+  uint64_t sort_capacity_{};
+  std::once_flag sort_check_;
+  bool sort_impossible_{};
   std::shared_ptr<io::ioctx_resolver> resolver_ = std::make_shared<io::ioctx_resolver>();
 
  public:
@@ -606,18 +645,36 @@ class append_source final : public gpu_ingestible {
       }
     }
     auto register_bounds  = std::move(hooks.register_bounds);
-    hooks.register_bounds = [&](uint64_t host, uint64_t device, uint64_t window, uint64_t layouts) {
-      if (resident.bytes > peak.bytes)
-        throw std::length_error("Paimon read storage exceeded bound");
-      resident.add(layouts);
-      register_bounds(host, device, window, resident.bytes);
-    };
+    hooks.register_bounds =
+      [&](uint64_t host, uint64_t device, uint64_t window, uint64_t layouts, packed_bounds bounds) {
+        if (resident.bytes > peak.bytes)
+          throw std::length_error("Paimon read storage exceeded bound");
+        resident.add(layouts);
+        auto const capacity =
+          register_bounds(host, device, window, resident.bytes, bounds.device_per_host);
+        if (bounds.exceeds_sort_capacity(order_.size(), capacity)) sort_capacity_ = capacity;
+      };
     // Register all bounds before lowering. Only the IO context arrives later,
     // on the query thread before the coordinator can publish the first job.
     source_ =
       build_source(std::move(reserve), std::move(bind_wakeup), std::move(hooks), std::move(keyed));
     target_ = source_.coalescer->target_batch_bytes();
   }
+  // The scan owns backing_ through the last gather. Check before any
+  // dispatch, regardless of task order. Never reinterpret already spilled
+  // batches after another session toggles compression.
+  void check_sort(pipeline::sirius_pipeline const& pipe, sirius_gpu_scan_operator const& scan)
+  {
+    if (!sort_capacity_) return;
+    std::call_once(sort_check_, [&] {
+      sort_impossible_ = retains_full_input(pipe, scan, order_.size()) &&
+                         !compression::get_spill_compression_settings().enabled;
+    });
+    if (sort_impossible_)
+      throw std::length_error("Paimon full sort exceeds GPU and HOST capacity of " +
+                              std::to_string(sort_capacity_) + " bytes");
+  }
+
   std::pair<uint64_t, int64_t> identity() const noexcept { return {scan_id_, *plan_->snapshot_id}; }
   ingestible_table_info const& table_info() const noexcept override { return info_; }
   std::vector<size_t> materialized_column_order() const override { return order_; }
@@ -874,6 +931,14 @@ class append_source final : public gpu_ingestible {
   }
 };
 }  // namespace
+void check_append_sort_capacity(pipeline::sirius_pipeline const& pipe)
+{
+  auto const* scan = dynamic_cast<sirius_gpu_scan_operator const*>(pipe.get_source().get());
+  if (!scan) return;
+  if (auto* source = dynamic_cast<append_source*>(&scan->get_ingestible()))
+    source->check_sort(pipe, *scan);
+}
+
 std::optional<std::pair<uint64_t, int64_t>> append_scan_identity(
   gpu_ingestible const& source) noexcept
 {
@@ -892,7 +957,7 @@ std::shared_ptr<gpu_ingestible> make_append_scan(
   uint64_t scan_id,
   std::function<void(scan_manager::preparation_wakeup)> bind_wakeup,
   size_t window,
-  std::function<void(uint64_t, uint64_t, uint64_t, uint64_t)> register_bounds,
+  register_append_bounds register_bounds,
   std::function<void(std::shared_ptr<void const> const&)> start_group,
   std::function<void(std::shared_ptr<void const> const&)> finish_group,
   std::function<std::shared_ptr<void const>(uint64_t)> reserve_resident,

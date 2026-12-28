@@ -247,7 +247,7 @@ struct scheduled_scan {
         return ctx;
       };
     group_hooks hooks{2,
-                      [this](uint64_t h, uint64_t g, uint64_t w, uint64_t) {
+                      [this](uint64_t h, uint64_t g, uint64_t w, uint64_t, packed_bounds) {
                         max_h       = h;
                         max_g       = g;
                         window_host = w;

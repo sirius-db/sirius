@@ -7,6 +7,10 @@
 #include "op/scan/paimon/merge_group.hpp"
 #endif
 
+namespace sirius::pipeline {
+class sirius_pipeline;
+}
+
 namespace sirius::op::scan::paimon_parquet {
 // Remains available to the GPU scan operator after the one-shot take.
 struct append_group_identity {
@@ -22,15 +26,29 @@ std::optional<append_group_identity> append_identity(scan_info const&) noexcept;
 std::unique_ptr<batch_coalescer> make_append_coalescer(size_t bytes);
 
 #ifdef SIRIUS_PAIMON_NATIVE_SCAN
+void check_append_sort_capacity(pipeline::sirius_pipeline const& pipe);
+
 // A scheduled input cannot be replayed once its unique payload has moved.
 std::optional<append_group_identity> append_input_identity(operator_data const*) noexcept;
 bool append_input_consumed(operator_data const* input) noexcept;
 
 #endif
 
+struct packed_bounds {
+  uint64_t device_per_host{};
+  uint64_t unfiltered_rows{};
+
+  // Zero capacity means the caller cannot certify a closed set of tiers.
+  bool exceeds_sort_capacity(size_t bigint_columns, uint64_t capacity) const noexcept
+  {
+    return capacity && bigint_columns &&
+           unfiltered_rows > capacity / sizeof(int64_t) / bigint_columns;
+  }
+};
+
 struct group_hooks {
   size_t window{};
-  std::function<void(uint64_t, uint64_t, uint64_t, uint64_t)> register_bounds;
+  std::function<void(uint64_t, uint64_t, uint64_t, uint64_t, packed_bounds)> register_bounds;
   std::function<void(std::shared_ptr<void const> const&)> start_group, finish_group;
   std::function<std::shared_ptr<void const>(uint64_t)> reserve_resident;
   std::function<group_capacity()> available;

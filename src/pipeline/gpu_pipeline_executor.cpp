@@ -24,6 +24,9 @@
 #include "downgrade/downgrade_executor.hpp"
 #include "exec/leased_callable.hpp"
 #include "log/logging.hpp"
+#ifdef SIRIUS_PAIMON_NATIVE_SCAN
+#include "op/scan/paimon/append_source.hpp"
+#endif
 #include "op/sirius_physical_operator.hpp"
 #include "pipeline/completion_handler.hpp"
 #include "pipeline/oom_reschedule_exception.hpp"
@@ -490,6 +493,13 @@ void gpu_pipeline_executor::process_task(
     }
     auto bytes_needs  = reservation_info.reservation_size;
     auto const paimon = reservation_info.paimon_scan_floor != 0;
+#ifdef SIRIUS_PAIMON_NATIVE_SCAN
+    if (paimon && pipe && task_local && !task_local->paimon_ticket) {
+      if (iteration_completion && iteration_completion->execution_stop_token().stop_requested())
+        return;
+      op::scan::paimon_parquet::check_append_sort_capacity(*pipe);
+    }
+#endif
     auto reserving    = [&] {
       gpu_task->telemetry_fsm().reserving({
            .requested_bytes      = reservation_info.original_request,

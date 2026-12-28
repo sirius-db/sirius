@@ -192,6 +192,85 @@ TEST_CASE("Paimon publishes only settled claims and releases held work on stop",
   REQUIRE_FALSE(run.published.try_acquire());
 }
 
+TEST_CASE("Paimon packed input bounds cover every file before any claim",
+          "[scan][paimon_append][paimon_append_bounds]")
+{
+  fixture f;
+  f.split->files = {{"/a", 1024, 4096, 4}, {"/b", 1024, 512, 4}, {"/c", 1024, 2048, 4}};
+  auto layout    = std::make_shared<read_layout>();
+  layout->ends   = {1, 2, 3};
+  group_hooks hooks{};
+  hooks.window      = 2;
+  hooks.available   = [] { return group_capacity{}; };
+  hooks.start_group = hooks.finish_group = [](auto const&) {};
+  uint64_t rows                          = 6656;
+  // The middle file determines the minimum. Its 2036 host bytes cover
+  // compressed data and footer. Never sum a workspace per file.
+  uint64_t ratio = 8;
+  SECTION("repacking must not count the workspace twice")
+  {
+    auto const pack = next_group(f.split->files, f.split->projection().size(), f.limits);
+    REQUIRE(pack.files == 2);
+    REQUIRE(pack.device_bytes >= ratio * pack.host_bytes);
+    REQUIRE(pack.device_bytes < 2 * f.limits.workspace_bytes);
+  }
+  SECTION("only the decoded prefix")
+  {
+    f.split->projection_count = 1;
+    ratio                     = 4;
+  }
+  SECTION("a zero lower bound stays zero")
+  {
+    f.split->files[1].row_count = 1;
+    rows                        = 6145;
+    ratio                       = 0;
+  }
+  SECTION("reader predicate on a later file")
+  {
+    f.split->files.back().pushdown_filter = filter_node{filter_node::op::is_null, 41, {}, {}};
+    rows                                  = 0;
+  }
+  SECTION("row group pruning")
+  {
+    hooks.range = append_range{41, 0, 12};
+    rows        = 0;
+  }
+  bool registered       = false;
+  hooks.register_bounds = [&](uint64_t, uint64_t, uint64_t, uint64_t, packed_bounds bounds) {
+    REQUIRE_FALSE(registered);
+    REQUIRE(bounds.device_per_host == ratio);
+    REQUIRE(bounds.unfiltered_rows == rows);
+    registered = true;
+  };
+  make_packed_append_source(
+    {f.split},
+    42,
+    17,
+    f.limits,
+    [](auto const&) { return std::make_shared<int>(1); },
+    [](auto) {},
+    [ctx = sirius::test::make_test_local_ioctx()](auto) { return ctx; },
+    hooks,
+    {},
+    layout);
+  REQUIRE(registered);
+}
+
+TEST_CASE("Paimon full sort bound uses only required payload and a known capacity",
+          "[scan][paimon_append][paimon_append_bounds]")
+{
+  packed_bounds const input{0, 300941312};
+  constexpr uint64_t bytes = 19260243968;
+  CHECK_FALSE(input.exceeds_sort_capacity(8, bytes));
+  CHECK(input.exceeds_sort_capacity(8, bytes - 1));
+  CHECK_FALSE(input.exceeds_sort_capacity(7, bytes - 1));
+  CHECK_FALSE(input.exceeds_sort_capacity(8, 0));
+  CHECK_FALSE(input.exceeds_sort_capacity(0, bytes - 1));
+  CHECK_FALSE(packed_bounds{}.exceeds_sort_capacity(8, 1));
+  packed_bounds const large{0, UINT64_MAX};
+  CHECK(large.exceeds_sort_capacity(1, UINT64_MAX));
+}
+
 TEST_CASE("Paimon adaptive source retries a smaller group before the minimum or waiting",
           "[scan][paimon_append][paimon_append_schedule]")
 {
@@ -220,7 +299,7 @@ TEST_CASE("Paimon adaptive source retries a smaller group before the minimum or 
     sum += cost;
   }
   bool registered       = false;
-  hooks.register_bounds = [&](uint64_t h, uint64_t, uint64_t, uint64_t) {
+  hooks.register_bounds = [&](uint64_t h, uint64_t, uint64_t, uint64_t, packed_bounds) {
     REQUIRE(h == floor);
     registered = true;
   };
@@ -368,7 +447,7 @@ TEST_CASE("Paimon append retries the unconsumed packed file after a workspace sp
     hooks.window    = 2;
     hooks.range     = append_range{41, 0, 12};
     hooks.available = [&] { return group_capacity{f.limits.host_bytes, f.limits.device_bytes, 2}; };
-    hooks.register_bounds = [](uint64_t, uint64_t, uint64_t, uint64_t) {};
+    hooks.register_bounds = [](uint64_t, uint64_t, uint64_t, uint64_t, packed_bounds) {};
     hooks.start_group = hooks.finish_group = [](auto const&) {};
     auto source                            = make_packed_append_source(
       {f.split},
@@ -959,10 +1038,12 @@ void check_native_append_snapshot(fs::path const& root, bool require_multiple_gr
       17,
       [](auto) {},
       2,
-      [&](uint64_t, uint64_t, uint64_t, uint64_t bytes) {
+      [&](uint64_t, uint64_t, uint64_t, uint64_t bytes, uint64_t k) {
+        REQUIRE(k == 0);
         REQUIRE_FALSE(storage.expired());
         REQUIRE(live_bytes == 0);
         live_bytes = bytes;
+        return uint64_t{0};
       },
       [](auto const&) {},
       [](auto const&) {},
@@ -1073,12 +1154,14 @@ void check_native_append_snapshot(fs::path const& root, bool require_multiple_gr
         generation,
         [](auto) {},
         2,
-        [&](uint64_t h, uint64_t g, uint64_t window, uint64_t resident) {
+        [&](uint64_t h, uint64_t g, uint64_t window, uint64_t resident, uint64_t k) {
+          REQUIRE(k == 0);
           REQUIRE(h > 0);
           REQUIRE(g > 0);
           REQUIRE(window == 2 * h);
           REQUIRE(resident == fixed);
           registered = true;
+          return uint64_t{0};
         },
         [&](auto const& lease) {
           REQUIRE(lease == live.lock());
@@ -1221,11 +1304,13 @@ void check_native_partition(std::string const& name,
       17,
       [](auto) {},
       2,
-      [&](uint64_t, uint64_t, uint64_t, uint64_t resident) {
+      [&](uint64_t, uint64_t, uint64_t, uint64_t resident, uint64_t k) {
+        if (route == partition_route::merge) REQUIRE(k == 0);
         REQUIRE(resident > 0);
         REQUIRE(resident <= peak);
         retained = resident;
         ++registrations;
+        return uint64_t{0};
       },
       [](auto const&) {},
       [](auto const&) {},
