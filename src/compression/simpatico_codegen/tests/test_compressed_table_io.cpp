@@ -414,6 +414,44 @@ void test_stored_bitpack_word_offsets_checked()
   }
 }
 
+// 1e. A stored chunk width under which the chunk alone needs more words than the packed buffer
+//     holds fails the decode of a re-read table without the decode reading past the buffer.
+void test_stored_bitpack_chunk_wider_than_packed()
+{
+  ::cuda::stream_ref stream = cudf::get_default_stream();
+  auto mr                   = rmm::mr::get_current_device_resource_ref();
+  auto t                    = make_int32_table(1, 2048, 7);
+  auto ct     = simpatico::compress_with_plan(t->view(), "input -> bitpack\n", stream, mr);
+  auto& nodes = ct.columns.at(0).plan_tree->nodes;
+  auto node =
+    std::find_if(nodes.begin(), nodes.end(), [](auto const& n) { return n.op == "bitpack"; });
+  expect(node != nodes.end(), "wide chunk: plan has no bitpack node");
+  auto* rep = dynamic_cast<simpatico::codegen_fused_representation*>(node->rep.get());
+  expect(rep != nullptr && rep->word_offsets.size() != 0, "wide chunk: the rep holds offsets");
+  cudf::column* bits   = nullptr;
+  cudf::column* packed = nullptr;
+  for (auto& [name, col] : rep->buffers) {
+    if (name == "chunk_bits") { bits = col.get(); }
+    if (name == "packed") { packed = col.get(); }
+  }
+  expect(bits != nullptr && packed != nullptr, "wide chunk: the rep has bits and packed buffers");
+  std::uint8_t const wide = 128;
+  expect(1024 * wide / 32 > packed->size() * cudf::size_of(packed->type()) / 4,
+         "wide chunk: the widened chunk needs more words than the packed buffer holds");
+  expect(cudaMemcpy(
+           bits->mutable_view().head<std::uint8_t>(), &wide, sizeof wide, cudaMemcpyHostToDevice) ==
+           cudaSuccess,
+         "wide chunk: corrupt");
+
+  std::string error;
+  auto corrupt = memory_reread("wide chunk", ct, error);
+  expect(error.empty(), "wide chunk: reads");
+  expect(throws<std::runtime_error>([&] { (void)simpatico::decompress(corrupt, stream, mr); }),
+         "wide chunk: fails the decode");
+  expect(!simpatico::fused_encoding_of(*corrupt.columns.at(0).plan_tree, stream),
+         "wide chunk: Meld is not given its offsets");
+}
+
 // 2. FOR + fused bitpack on deltas: JIT fused region covers both ops.
 void test_for_bitpack()
 {
@@ -2119,6 +2157,7 @@ int main()
     {"nested_metadata_rle_scale", test_nested_metadata_rle_scale},
     {"keep_bitpack_word_offsets", test_keep_bitpack_word_offsets},
     {"stored_bitpack_word_offsets", test_stored_bitpack_word_offsets_checked},
+    {"stored_bitpack_chunk_wider_than_packed", test_stored_bitpack_chunk_wider_than_packed},
     {"for_bitpack", test_for_bitpack},
     {"for_only", test_for_only},
     {"zigzag", test_zigzag},

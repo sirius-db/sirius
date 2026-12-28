@@ -44,6 +44,7 @@
 #include <chrono>
 #include <cstddef>
 #include <memory>
+#include <new>
 #include <optional>
 #include <stdexcept>
 #include <vector>
@@ -162,7 +163,7 @@ class convertible_data_batch : public convertible_data {
       // synchronizes `stream` after the D2H copy and before destroying the source
       // representation, so the free is correctly ordered. No-op for non-GPU-table sources.
       if (cur_space != nullptr && cur_space->get_tier() == cucascade::memory::Tier::GPU) {
-        mut.rebind_stream(stream);
+        rebind_or_mark_lost(mut, stream);
       }
 
       auto& converter_registry = sirius::converter_registry::get();
@@ -249,6 +250,40 @@ class convertible_data_batch : public convertible_data {
   }
 
  private:
+  /**
+   * @brief Rebind the buffers of the batch @p mut holds to @p stream.
+   *
+   * @throws std::exception when the rebind fails. Rebinding takes a table's columns out before it
+   *         builds their new table, so a failure part way through loses them: the batch then
+   *         holds a compression::lost_spill_representation rather than a table missing columns.
+   */
+  static void rebind_or_mark_lost(cucascade::mutable_data_batch& mut, ::cuda::stream_ref stream)
+  {
+    auto* const table = dynamic_cast<cucascade::gpu_table_representation*>(mut.get_data());
+    if (table == nullptr) {
+      mut.rebind_stream(stream);
+      return;
+    }
+    auto const columns = table->get_table_view().num_columns();
+    // Allocated up front: once the rebind has taken the columns, failing to allocate it would
+    // leave the batch holding a table without them.
+    auto lost = std::make_unique<compression::lost_spill_representation>(table->get_memory_space());
+    try {
+      mut.rebind_stream(stream);
+    } catch (std::exception const& e) {
+      if (table->get_table_view().num_columns() != columns) {
+        auto& installed = *lost;
+        mut.set_data(std::move(lost));
+        SIRIUS_LOG_ERROR("[spill] batch lost rebinding it to the spill stream: {}", e.what());
+        try {
+          installed.set_what(e.what());
+        } catch (std::bad_alloc const&) {
+        }
+      }
+      throw;
+    }
+  }
+
   /**
    * @brief Spill a GPU batch in its Simpatico-compressed form, when spill compression
    *        applies to it.

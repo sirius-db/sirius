@@ -43,7 +43,7 @@
 
 // Implemented in bridge/offsets_cumsum.cu.
 extern "C" int simpatico_check_bp_offsets(const void* d_chunk_count_v,
-                                          const void* d_chunk_bits_v,
+                                          void* d_chunk_bits_v,
                                           std::int32_t num_chunks,
                                           void* d_bp_offsets_v,
                                           std::int64_t packed_words,
@@ -387,20 +387,21 @@ static std::vector<std::unique_ptr<cudf::column>> make_leaf_columns(
 }
 
 // Check the word offsets @p rep was read with against its chunk_count, chunk_bits and packed
-// buffers on @p stream, where its buffers are filled, setting each base that would leave the packed
-// words to 0, and record the result for each decode that uses them. Offsets it cannot check, those
-// of a rep whose metadata another node decodes, are dropped, so its decodes derive them.
+// buffers on @p stream, where its buffers are filled, giving each chunk that fails width 0 and base
+// 0 so a decode of it reads no further than the packed guard words, and record the result for each
+// decode that uses them. Offsets it cannot check, those of a rep whose metadata another node
+// decodes, are dropped, so its decodes derive them.
 static void check_stored_word_offsets(codegen_fused_representation& rep,
                                       ::cuda::stream_ref stream,
                                       ::cuda::mr::device_resource_ref mr)
 {
-  auto const buffer = [&](std::string_view name) -> cudf::column const* {
+  auto const buffer = [&](std::string_view name) -> cudf::column* {
     for (auto const& [n, col] : rep.buffers)
       if (n == name) return col.get();
     return nullptr;
   };
   auto const* const counts = buffer("chunk_count");
-  auto const* const bits   = buffer("chunk_bits");
+  auto* const bits         = buffer("chunk_bits");
   auto const* const packed = buffer("packed");
   if (counts == nullptr || bits == nullptr || packed == nullptr ||
       cudf::size_of(counts->type()) != sizeof(std::int32_t) ||
@@ -414,13 +415,16 @@ static void check_stored_word_offsets(codegen_fused_representation& rep,
                               cudf::size_of(packed->type()) /
                               static_cast<std::int64_t>(sizeof(std::uint32_t)) -
                             static_cast<std::int64_t>(kBitpackGuardWords);
+  if (packed_words < 0) {
+    throw std::runtime_error("read: a bitpack packed buffer is shorter than its guard words");
+  }
   rep.word_offsets_mismatch = rmm::device_buffer(sizeof(std::uint64_t), stream, mr);
   throw_if_cuda_error(
     cudaMemsetAsync(rep.word_offsets_mismatch.data(), 0, sizeof(std::uint64_t), stream.get()),
     "read: clear the word offsets check");
   auto const rc =
     simpatico_check_bp_offsets(counts->view().head(),
-                               bits->view().head(),
+                               bits->mutable_view().head(),
                                counts->size(),
                                rep.word_offsets.data(),
                                packed_words,

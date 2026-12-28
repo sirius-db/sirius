@@ -1747,6 +1747,65 @@ TEST_CASE("spill compression: a host allocation failure keeps the rows or fails 
   CHECK(lost > 0);
 }
 
+TEST_CASE(
+  "spill compression: a host allocation failure in a spill keeps the rows or loses the batch",
+  "[.][host_allocation_fault][spill_allocation_fault]")
+{
+  using fault = sirius::test::scoped_host_allocation_fault;
+  REQUIRE(fault::available());
+  REQUIRE(fault::supports_minimum());
+  if (!has_gpu()) { return; }
+  scoped_settings settings(enabled_settings());
+
+  enum class outcome { compressed, uncompressed, kept, lost };
+  auto spill = [&](std::shared_ptr<cucascade::data_batch> const& batch) {
+    sirius::convertible_data_batch convertible(batch);
+    try {
+      (void)convertible.convert({env().host}, env().stream, *env().mgr, true);
+    } catch (std::exception const&) {
+    }
+    if (holds<sirius::compression::lost_spill_representation>(*batch)) { return outcome::lost; }
+    if (holds<sirius::compressed_host_representation>(*batch)) { return outcome::compressed; }
+    if (holds<cucascade::host_data_representation>(*batch)) { return outcome::uncompressed; }
+    return outcome::kept;
+  };
+  // As in the converter's test, only allocations larger than those of cuDF's noexcept
+  // column::release() fail.
+  constexpr std::size_t smallest = sizeof(rmm::device_buffer) + 1;
+  std::size_t allocations        = 0;
+  {
+    auto batch = gpu_batch(compressible_table(1 << 14));
+    fault count(fault::every_allocation_scope, 0);
+    count.at_least(smallest);
+    REQUIRE(spill(batch) == outcome::compressed);
+    allocations = count.stop();
+  }
+  REQUIRE(allocations > 0);
+
+  // Every such allocation of the spill, from the rebind before the conversion on, fails once in
+  // turn. The batch then holds its rows, here or spilled, or says it is lost.
+  std::size_t lost = 0;
+  for (std::size_t ordinal = 1; ordinal <= allocations; ++ordinal) {
+    CAPTURE(ordinal);
+    auto batch          = gpu_batch(compressible_table(1 << 14));
+    auto const expected = digest(*batch);
+    auto result         = outcome::compressed;
+    {
+      fault inject(fault::every_allocation_scope, ordinal);
+      inject.at_least(smallest);
+      result = spill(batch);
+    }
+    CAPTURE(static_cast<int>(result));
+    if (result == outcome::lost) {
+      ++lost;
+      continue;
+    }
+    if (result != outcome::kept) { move_to(batch, env().gpu); }
+    CHECK(digest(*batch) == expected);
+  }
+  CHECK(lost > 0);
+}
+
 TEST_CASE("spill compression: restore timing", "[.restore_bench]")
 {
   if (!has_gpu()) { return; }
