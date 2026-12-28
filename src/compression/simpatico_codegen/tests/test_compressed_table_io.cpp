@@ -1061,6 +1061,23 @@ void test_nvcomp_corrupt_frame_fails_decode()
   }
 }
 
+// An nvCOMP payload too large for a column of bytes is held in 4- or 8-byte words, and one too
+// large for either is refused rather than cut.
+void test_nvcomp_payload_type()
+{
+  using simpatico::nvcomp_payload_rep;
+  auto const cap = static_cast<std::size_t>(std::numeric_limits<cudf::size_type>::max());
+  expect(nvcomp_payload_rep::payload_type(cap) == cudf::type_id::UINT8, "payload type: bytes");
+  expect(nvcomp_payload_rep::payload_type(cap + 1) == cudf::type_id::UINT32,
+         "payload type: 4-byte words past 2 GiB");
+  expect(nvcomp_payload_rep::payload_type(cap * 4) == cudf::type_id::UINT32,
+         "payload type: 4-byte words up to 8 GiB");
+  expect(nvcomp_payload_rep::payload_type(cap * 4 + 1) == cudf::type_id::UINT64,
+         "payload type: 8-byte words past 8 GiB");
+  expect(throws<std::length_error>([&] { (void)nvcomp_payload_rep::payload_type(cap * 8 + 1); }),
+         "payload type: past 16 GiB is refused");
+}
+
 // The small-dictionary decode sizes its output from the stored longest key and decoded chars. One
 // that understates either only bounds the gather, and the decode fails once its session completes.
 void test_dictionary_stored_sizes_checked()
@@ -2180,6 +2197,7 @@ int main()
     {"error_bad_version", test_error_bad_version},
     {"nvcomp_payload_compatibility", test_nvcomp_payload_compatibility},
     {"nvcomp_corrupt_frame", test_nvcomp_corrupt_frame_fails_decode},
+    {"nvcomp_payload_type", test_nvcomp_payload_type},
     {"dictionary_stored_sizes", test_dictionary_stored_sizes_checked},
     {"dictionary_stored_key_width", test_dictionary_stored_key_width_checked},
     {"nvcomp_reconstruction_metadata", test_nvcomp_reconstruction_metadata},

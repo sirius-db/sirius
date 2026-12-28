@@ -235,8 +235,16 @@ std::pair<std::unique_ptr<column_data_buffer>, std::size_t> batched_compress_byt
   }
   std::size_t const frame_size = h_dst_off[num_chunks - 1] + h_comp_bytes[num_chunks - 1];
 
-  auto frame =
-    std::make_unique<column_data_buffer>(make_column_data_buffer(frame_size, stream, mr));
+  // Whole words of the widest payload element, so a payload too large for a byte column can be
+  // held as one (nvcomp_payload_rep::payload_type), with the padding zero.
+  std::size_t const padded = align_up(frame_size, sizeof(std::uint64_t));
+  auto frame = std::make_unique<column_data_buffer>(make_column_data_buffer(padded, stream, mr));
+  if (padded > frame_size) {
+    throw_if_cuda_error(
+      cudaMemsetAsync(
+        static_cast<std::uint8_t*>(frame->data()) + frame_size, 0, padded - frame_size, s),
+      "zero frame padding");
+  }
 
   // Header + sizes assembled on host, one H2D.
   std::vector<std::uint8_t> h_hdr(header, 0);

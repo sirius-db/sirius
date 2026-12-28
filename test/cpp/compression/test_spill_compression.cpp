@@ -18,16 +18,22 @@
 // Simpatico-compressed and decoded on the way back, or spill uncompressed when
 // compression is off, does not pay, or fails.
 
+#include "cudf/column_data_buffer.hpp"
 #include "operator/operator_test_utils.hpp"
 #include "sirius_config.hpp"
 #include "spill_io_test_context.hpp"
 #include "telemetry/telemetry_context.hpp"
 #include "utils/host_allocation_fault.hpp"
 
+#include <cudf/aggregation.hpp>
+#include <cudf/binaryop.hpp>
 #include <cudf/column/column_factories.hpp>
 #include <cudf/copying.hpp>
+#include <cudf/filling.hpp>
 #include <cudf/hashing.hpp>
 #include <cudf/null_mask.hpp>
+#include <cudf/reduction.hpp>
+#include <cudf/scalar/scalar.hpp>
 #include <cudf/table/table.hpp>
 
 #include <rmm/cuda_stream.hpp>
@@ -1804,6 +1810,83 @@ TEST_CASE(
     CHECK(digest(*batch) == expected);
   }
   CHECK(lost > 0);
+}
+
+/// Text whose nvCOMP payload passes 2 GiB, 4 GiB and 8 GiB, past what a column of bytes holds,
+/// is spilled compressed and restored. Hidden: it needs about 100 GB of free GPU memory and 24 GiB
+/// of host memory.
+TEST_CASE("spill compression: text whose payload passes 2, 4 and 8 GiB", "[.large_payload]")
+{
+  scoped_settings settings(enabled_settings());
+  cucascade::memory::reservation_manager_configurator builder;
+  builder.set_number_of_gpus(1)
+    .track_reservation_per_stream(false)
+    .set_gpu_usage_limit(200ull << 30)
+    .set_reservation_fraction_per_gpu(0.9)
+    .set_per_numa_region_capacity(24ull << 30)
+    .use_gpu_id_as_host_id()
+    .set_reservation_fraction_per_numa_region(0.9);
+  sirius::memory::sirius_memory_reservation_manager mgr(builder.build());
+  auto* gpu  = mgr.get_memory_space(cucascade::memory::Tier::GPU, 0);
+  auto* host = mgr.get_memory_space(cucascade::memory::Tier::HOST, 0);
+  rmm::cuda_stream stream;
+  cucascade::representation_converter_registry registry;
+  sirius::register_compression_converters(registry);
+  auto const mr = utils::get_resource_ref(*gpu);
+
+  // 32 letters: about 5 bits a byte, so the payload is about 5/8 of the text.
+  std::vector<char> tile(64ull << 20);
+  std::mt19937_64 rng(42);
+  for (auto& c : tile) {
+    c = static_cast<char>('A' + rng() % 32);
+  }
+  for (double const gb : {3.0, 5.0, 7.5, 15.0}) {
+    CAPTURE(gb);
+    auto const rows  = static_cast<cudf::size_type>(gb * 1e9 / 100);
+    auto const bytes = static_cast<std::size_t>(rows) * 100;
+    auto chars       = sirius::make_column_data_buffer(bytes, stream, mr);
+    for (std::size_t at = 0; at < bytes; at += tile.size()) {
+      REQUIRE(cudaMemcpyAsync(static_cast<char*>(chars.data()) + at,
+                              tile.data(),
+                              std::min(tile.size(), bytes - at),
+                              cudaMemcpyHostToDevice,
+                              stream.value()) == cudaSuccess);
+    }
+    stream.synchronize();
+    cudf::numeric_scalar<std::int64_t> const zero(0, true, stream);
+    cudf::numeric_scalar<std::int64_t> const step(100, true, stream);
+    std::vector<std::unique_ptr<cudf::column>> columns;
+    columns.push_back(
+      cudf::make_strings_column(rows,
+                                cudf::sequence(rows + 1, zero, step, stream, mr),
+                                sirius::strings_data_buffer(std::move(chars)),
+                                0,
+                                cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED)));
+    cucascade::gpu_table_representation const source(
+      std::make_unique<cudf::table>(std::move(columns)), *gpu, stream);
+    auto const hash = [&](cudf::table_view const& v) {
+      return cudf::hashing::xxhash_64(v, cudf::DEFAULT_HASH_SEED, stream, mr);
+    };
+    auto const before = hash(source.get_table_view());
+    auto packed = registry.convert<sirius::compressed_host_representation>(source, host, stream);
+    std::printf("TEXT %.1f GB: stored %.3f GB\n", gb, packed->get_size_in_bytes() / 1e9);
+    CHECK(packed->get_size_in_bytes() < bytes);
+    auto back = registry.convert<cucascade::gpu_table_representation>(*packed, gpu, stream);
+    packed.reset();
+    auto const after  = hash(back->get_table_view());
+    auto const differ = cudf::binary_operation(before->view(),
+                                               after->view(),
+                                               cudf::binary_operator::NOT_EQUAL,
+                                               cudf::data_type{cudf::type_id::BOOL8},
+                                               stream,
+                                               mr);
+    auto const wrong  = cudf::reduce(differ->view(),
+                                    *cudf::make_sum_aggregation<cudf::reduce_aggregation>(),
+                                    cudf::data_type{cudf::type_id::INT64},
+                                    stream,
+                                    mr);
+    CHECK(static_cast<cudf::numeric_scalar<std::int64_t> const&>(*wrong).value(stream) == 0);
+  }
 }
 
 TEST_CASE("spill compression: restore timing", "[.restore_bench]")

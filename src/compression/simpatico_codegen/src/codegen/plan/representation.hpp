@@ -430,14 +430,27 @@ inline std::unique_ptr<compressed_representation> identity_compressor::compress(
 //
 // Every nvcomp codec (ans/bitcomp/cascaded and the simpler snappy/lz4/deflate)
 // stores the same thing: an opaque compressed byte payload held as a single
-// UINT8 channel (channels_[0], size = actual compressed bytes). Concrete reps
-// add codec-specific metadata fields and supply kind()/describe_meta()/decompress().
+// channel (channels_[0]). Concrete reps add codec-specific metadata fields and
+// supply kind()/describe_meta()/decompress().
 struct nvcomp_payload_rep : standalone_compressed_representation {
   size_t uncompressed_size = 0;
 
-  // Takes ownership of the worst-case-sized device_buffer and wraps it as a
-  // UINT8 column of exactly comp_sz elements (logical size may be < buffer size;
-  // cudf allows that).
+  // The element type a payload of @p bytes is held as. A column holds at most 2^31 - 1
+  // elements, so a larger payload is held in 4- or 8-byte words, as str_split holds large chars:
+  // the frame's header bounds its chunks, so the zero bytes padding the last word are never read.
+  static cudf::type_id payload_type(size_t bytes)
+  {
+    auto const cap = static_cast<size_t>(std::numeric_limits<cudf::size_type>::max());
+    if (bytes <= cap) return cudf::type_id::UINT8;
+    if (bytes <= cap * 4) return cudf::type_id::UINT32;
+    if (bytes <= cap * 8) return cudf::type_id::UINT64;
+    throw std::length_error("nvcomp payload of " + std::to_string(bytes) +
+                            " bytes exceeds the size of a column");
+  }
+
+  // Takes ownership of @p data and wraps its first comp_sz bytes, rounded up to whole elements
+  // of payload_type(comp_sz), as a column; @p data must hold that many bytes, the padding zero.
+  // Its logical size may be below the buffer's; cudf allows that.
   nvcomp_payload_rep(cudf::data_type t,
                      cudf::size_type n,
                      std::unique_ptr<column_data_buffer> data,
@@ -445,9 +458,16 @@ struct nvcomp_payload_rep : standalone_compressed_representation {
                      size_t uncomp_sz)
     : standalone_compressed_representation(t, n), uncompressed_size(uncomp_sz)
   {
+    auto const type     = cudf::data_type{payload_type(comp_sz)};
+    auto const elem     = static_cast<size_t>(cudf::size_of(type));
+    auto const elements = (comp_sz + elem - 1) / elem;
+    if (elements * elem > (data ? data->size() : 0)) {
+      throw std::invalid_argument("nvcomp payload of " + std::to_string(comp_sz) +
+                                  " bytes is larger than its buffer");
+    }
     channels_.push_back(std::make_unique<cudf::column>(
-      cudf::data_type{cudf::type_id::UINT8},
-      static_cast<cudf::size_type>(comp_sz),
+      type,
+      static_cast<cudf::size_type>(elements),
       data ? std::move(*data)
            : make_column_data_buffer(
                0, cudf::get_default_stream(), cudf::get_current_device_resource_ref()),
@@ -460,9 +480,13 @@ struct nvcomp_payload_rep : standalone_compressed_representation {
   {
     return (channels_.empty() || !channels_[0]) ? nullptr : channels_[0]->view().head<void>();
   }
+  // The payload's bytes, with the padding of its last element.
   size_t payload_size() const
   {
-    return (channels_.empty() || !channels_[0]) ? 0 : static_cast<size_t>(channels_[0]->size());
+    return (channels_.empty() || !channels_[0])
+             ? 0
+             : static_cast<size_t>(channels_[0]->size()) *
+                 static_cast<size_t>(cudf::size_of(channels_[0]->type()));
   }
 };
 

@@ -63,7 +63,11 @@ std::unique_ptr<compressed_representation> make_payload(std::string const& codec
                                                         Make make)
 {
   require_channels(codec, names, {"output"});
-  if (channels[0]->type().id() != cudf::type_id::UINT8) reject(codec + " 'output' must be UINT8");
+  auto const payload_type = channels[0]->type().id();
+  if (payload_type != cudf::type_id::UINT8 && payload_type != cudf::type_id::UINT32 &&
+      payload_type != cudf::type_id::UINT64) {
+    reject(codec + " 'output' must be UINT8, UINT32 or UINT64");
+  }
   auto const* meta = std::get_if<Meta>(&metadata);
   if (!meta) reject(codec + ": missing leaf metadata (uncompressed_size, original_type_id)");
   if constexpr (std::is_same_v<Meta, leaf_meta::ans> ||
@@ -76,8 +80,9 @@ std::unique_ptr<compressed_representation> make_payload(std::string const& codec
   auto const rows       = bytes > 0 && cudf::is_fixed_width(type)
                             ? static_cast<cudf::size_type>(bytes / cudf::size_of(type))
                             : 0;
-  auto const compressed = static_cast<std::size_t>(channels[0]->size());
-  auto payload          = std::move(channels[0]->release().data);
+  auto const compressed = static_cast<std::size_t>(channels[0]->size()) *
+                          static_cast<std::size_t>(cudf::size_of(channels[0]->type()));
+  auto payload = std::move(channels[0]->release().data);
   return make(*meta, type, rows, std::move(payload), compressed, bytes);
 }
 
