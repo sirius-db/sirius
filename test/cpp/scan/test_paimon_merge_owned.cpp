@@ -652,7 +652,10 @@ TEST_CASE("Paimon independent merge grants retire out of order", "[paimon_dedupl
     };
     hooks.window      = 1;
     hooks.start_group = hooks.finish_group = [](auto const&) {};
-    hooks.register_bounds                  = [&](uint64_t, uint64_t, uint64_t, uint64_t bytes) {
+    hooks.register_bounds                  = [&](
+                              uint64_t, uint64_t, uint64_t, uint64_t bytes, packed_bounds bounds) {
+      REQUIRE(bounds.device_per_host == 0);
+      REQUIRE(bounds.unfiltered_rows == 0);
       log.resident = bytes;
     };
     auto source = make_append_source(
