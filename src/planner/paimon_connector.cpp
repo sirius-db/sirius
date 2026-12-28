@@ -150,6 +150,7 @@ struct retained_scan final : duckdb::FunctionData {
   size_t slot;
   fd_snapshot descriptors{};
   paimon_host_guard host_guard{};
+  uint64_t protected_host{};
   std::shared_ptr<void> statement_permit, grant_permit;
   uint64_t fd_reserved{}, fd_query_limit{}, max_live_groups{};
   uint64_t host_available{}, host_share{}, host_retained{}, host_block{}, downgrade_workers{};
@@ -424,6 +425,7 @@ std::string trace_binding(retained_scan const& scan,
                           sirius_config const& config,
                           sm::admission_decision const& admission,
                           paimon_append_plan const& plan,
+                          uint64_t final_grant,
                           uint64_t dv_capacity,
                           size_t files,
                           size_t window)
@@ -446,6 +448,7 @@ std::string trace_binding(retained_scan const& scan,
       !yyjson_mut_obj_add_uint(d, root, "scan_id", scan.scan_id) ||
       !yyjson_mut_obj_add_uint(d, root, "host_requested", admission.c_requested) ||
       !yyjson_mut_obj_add_uint(d, root, "host_granted", admission.c_obtained) ||
+      (final_grant && !yyjson_mut_obj_add_uint(d, root, "host_after_bind", final_grant)) ||
       !yyjson_mut_obj_add_uint(d, root, "host_available", scan.host_available) ||
       !yyjson_mut_obj_add_uint(d, root, "host_share", scan.host_share) ||
       !yyjson_mut_obj_add_uint(d, root, "host_retained", scan.host_retained) ||
@@ -710,6 +713,17 @@ std::optional<sm::preparation_request> prepare(op::sirius_physical_table_scan& s
           : uint64_t{0};
       auto path        = std::getenv("SIRIUS_PAIMON_TRACE");
       bool const trace = path && *path;
+      auto runtime     = context.registered_state->Get<duckdb::SiriusContext>("sirius_state");
+      if (!runtime || !admission) throw duckdb::InvalidInputException("Missing Paimon admission");
+      // Registration is synchronous. Only the last slot can settle the shared
+      // surplus. An empty scan registers in plan_input and skips register_bounds.
+      uint64_t final_grant = 0;
+      auto settle_host     = [&] {
+        auto target = data.budget->tighten_host_after_bind();
+        if (target || data.scans == 1)
+          final_grant = admission->try_trim_retained(
+            data.host_retained, target.value_or(data.host_retained), data.protected_host);
+      };
       // Exact DuckDB output types are in physical projection order, including filter-only fields.
       if (types.size() != plan->fields.size())
         throw duckdb::InvalidInputException("Paimon physical projection changed");
@@ -740,25 +754,26 @@ std::optional<sm::preparation_request> prepare(op::sirius_physical_table_scan& s
             budget.bind_wakeup(std::move(wake));
           },
           window,
-          [budget = *data.budget,
-           slot   = data.slot,
-           route  = data.route,
-           window,
-           capacity,
-           trace,
-           hooks,
-           live = data.max_live_groups](
-            uint64_t host, uint64_t device, uint64_t waiting, uint64_t resident) {
-            auto const is_merge = route == paimon_split_decision::merge;
+          [&](uint64_t host,
+              uint64_t device,
+              uint64_t waiting,
+              uint64_t resident,
+              uint64_t device_per_host) {
             // RAW and DV may retain packed inputs. The budget checks every
             // charge against the peak reserved for this slot.
-            if (is_merge && !resident) throw std::logic_error("Missing Paimon merge layout charge");
-            register_sql_plan(budget,
-                              slot,
-                              route,
-                              {host, device, waiting, window, resident, capacity, !is_merge, trace},
-                              live,
-                              hooks.get());
+            if (merge && !resident) throw std::logic_error("Missing Paimon merge layout charge");
+            register_sql_plan(
+              *data.budget,
+              data.slot,
+              data.route,
+              {host, device, waiting, window, resident, capacity, !merge, trace, device_per_host},
+              data.max_live_groups,
+              hooks.get());
+            settle_host();
+            return data.scans == 1 && data.route == paimon_split_decision::raw
+                     ? paimon_sort_capacity(runtime->get_config().get_memory_space_configs(),
+                                            final_grant)
+                     : uint64_t{0};
           },
           paimon_query_budget::notify_started,
           paimon_query_budget::notify_finished,
@@ -782,19 +797,19 @@ std::optional<sm::preparation_request> prepare(op::sirius_physical_table_scan& s
         throw;
       }
       if (!data.prepared) throw duckdb::InvalidInputException("Missing Paimon scan");
+      if (plan->partition_pruned_empty) settle_host();
       if (trace) {
         if (!views->paimon_events) {
           static std::atomic<uint64_t> sequence{1};
           views->paimon_events        = std::make_shared<transparent::paimon_trace>();
           views->paimon_events->query = sequence.fetch_add(1);
         }
-        auto runtime = context.registered_state->Get<duckdb::SiriusContext>("sirius_state");
-        if (!runtime || !admission) throw duckdb::InvalidInputException("Missing Paimon admission");
         auto line = trace_binding(data,
                                   views->paimon_events->query,
                                   runtime->get_config(),
                                   admission->decision,
                                   *plan,
+                                  final_grant,
                                   capacity,
                                   files,
                                   files ? window : 0);
@@ -1052,6 +1067,7 @@ void admit_paimon_query(duckdb::LogicalOperator& root,
     scan->fd_reserved     = fd.reserved;
     scan->fd_query_limit  = fd.query_limit;
     scan->host_guard      = resources.after_grant(target.device_id, requested);
+    scan->protected_host  = resources.protected_host;
     scan->host_available  = available;
     scan->host_share      = resources.host;
     scan->host_retained   = requested;

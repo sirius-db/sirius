@@ -41,14 +41,36 @@ uint64_t round(uint64_t n, uint64_t quantum)
 }
 class host_backing final : public reservation_backing {
  public:
-  explicit host_backing(std::unique_ptr<cucascade::memory::reservation> reservation,
+  explicit host_backing(cucascade::memory::memory_space& space,
+                        std::unique_ptr<cucascade::memory::reservation> reservation,
                         std::shared_ptr<void> lifetime)
     : lifetime_(std::move(lifetime)),
+      space_(space),
       reservation_(std::move(reservation)),
       resource_(reservation_->get_memory_resource_of<cucascade::memory::Tier::HOST>())
   {
   }
   uint64_t charge_size(uint64_t n) const override { return round(n, resource_->get_block_size()); }
+  // shrink_to_fit would release the entire reservation for a credit-only
+  // client. Keep both the original protection and the backing identity until
+  // the replacement succeeds. The caller retires the spare outside its locks.
+  uint64_t trim(uint64_t target,
+                uint64_t protected_host,
+                std::unique_ptr<cucascade::memory::reservation>& spare)
+  {
+    auto const available = space_.get_available_memory();
+    if (target && target < reservation_->size() && available >= protected_host &&
+        target <= available - protected_host) {
+      try {
+        spare = space_.make_reservation_or_null(target);
+      } catch (std::bad_alloc const&) {
+        return reservation_->size();
+      }
+      if (spare && spare->size() == target && space_.get_available_memory() >= protected_host)
+        reservation_.swap(spare);
+    }
+    return reservation_->size();
+  }
   backing_allocation allocate(uint64_t bytes) override
   {
     auto blocks   = resource_->allocate_multiple_blocks(bytes, reservation_.get());
@@ -82,6 +104,7 @@ class host_backing final : public reservation_backing {
 
  private:
   std::shared_ptr<void> lifetime_;
+  cucascade::memory::memory_space& space_;
   std::unique_ptr<cucascade::memory::reservation> reservation_;
   cucascade::memory::fixed_size_host_memory_resource* resource_;
 };
@@ -113,7 +136,7 @@ std::optional<reservation_grant> host_reservation_provider::request(memory_space
   if (!reservation) return std::nullopt;
   auto capacity = reservation->size();
   return reservation_grant{
-    capacity, space, std::make_shared<host_backing>(std::move(reservation), lifetime_)};
+    capacity, space, std::make_shared<host_backing>(*memory, std::move(reservation), lifetime_)};
 }
 struct unit_account {
   uint64_t retained_limit = 0, retained = 0;
@@ -562,6 +585,25 @@ preparation_admission::preparation_admission(std::unique_ptr<preparation_ledger>
 {
   if (!decision.deferred || !ledger_)
     throw std::invalid_argument("owning admission requires an admitted ledger");
+}
+uint64_t preparation_admission::try_trim_retained(uint64_t expected,
+                                                  uint64_t target,
+                                                  uint64_t protected_host)
+{
+  std::unique_ptr<cucascade::memory::reservation> spare;
+  std::lock_guard lock(mutex_);
+  if (consumed_ || !ledger_ || !ledger_->state_) return 0;
+  auto& state = *ledger_->state_;
+  std::lock_guard guard(state.mutex);
+  if (state.closed || !state.grant || state.permits || !state.units.empty() ||
+      state.retained_limit != state.grant->bytes || target > expected)
+    return 0;
+  auto* backing = dynamic_cast<host_backing*>(state.grant->handle.get());
+  if (!backing || backing->charge_size(expected) != state.retained_limit) return 0;
+  auto actual          = backing->trim(backing->charge_size(target), protected_host, spare);
+  state.grant->bytes   = actual;
+  state.retained_limit = actual;
+  return actual;
 }
 std::unique_ptr<preparation_ledger> preparation_admission::consume()
 {

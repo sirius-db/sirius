@@ -187,6 +187,24 @@ struct paimon_resources {
   }
 };
 
+// Upper bound for a single direct scan. Count all potentially releasable
+// space, including other queries' reservations. Only the scan's own grant
+// stays unavailable through materialization. Zero disables the proof.
+inline uint64_t paimon_sort_capacity(std::span<cucascade::memory::memory_space_config const> spaces,
+                                     uint64_t grant)
+{
+  if (!grant || spaces.size() != 2) return 0;
+  uint64_t host = 0, gpu = 0;
+  for (auto const& space : spaces) {
+    if (auto g = std::get_if<cucascade::memory::gpu_memory_space_config>(&space))
+      gpu = g->memory_capacity;
+    if (auto h = std::get_if<cucascade::memory::host_memory_space_config>(&space))
+      host = h->memory_capacity;
+  }
+  if (!gpu || grant > host || gpu > UINT64_MAX - host) return 0;
+  return gpu + host - grant;
+}
+
 struct paimon_host_snapshot {
   int node;
   uint64_t available;

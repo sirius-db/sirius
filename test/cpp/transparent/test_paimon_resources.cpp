@@ -36,6 +36,29 @@
 namespace {
 using namespace sirius::transparent::paimon_policy_test;
 
+TEST_CASE("Paimon sort capacity counts only its own final HOST reservation",
+          "[transparent][policy][paimon_sql_policy]")
+{
+  using namespace cucascade::memory;
+  using sirius::planner::paimon_sort_capacity;
+  gpu_memory_space_config gpu;
+  gpu.memory_capacity = 600;
+  host_memory_space_config host;
+  host.memory_capacity = 1000;
+  std::vector<memory_space_config> spaces{host, gpu};
+  CHECK(paimon_sort_capacity(spaces, 100) == 1500);
+  CHECK(paimon_sort_capacity(spaces, 500) == 1100);
+  CHECK(paimon_sort_capacity(spaces, 0) == 0);
+  CHECK(paimon_sort_capacity(spaces, 1001) == 0);
+  spaces.emplace_back(disk_memory_space_config{});
+  CHECK(paimon_sort_capacity(spaces, 100) == 0);
+  spaces.back() = gpu;
+  CHECK(paimon_sort_capacity(spaces, 100) == 0);
+  gpu.memory_capacity = UINT64_MAX;
+  spaces              = {gpu, host};
+  CHECK(paimon_sort_capacity(spaces, 100) == 0);
+}
+
 TEST_CASE("Paimon shares effective space limits once and keeps physical group capacity",
           "[transparent][policy][paimon_sql_policy]")
 {
