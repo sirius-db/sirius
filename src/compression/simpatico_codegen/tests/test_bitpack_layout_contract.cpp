@@ -223,13 +223,21 @@ void test_compact_persistence_and_decode()
   }
   expect(packed_ref->alloc_bytes == expected_allocation,
          "reconstructed packed allocation includes allocator alignment padding");
+  // Each buffer starts at a multiple of payload_buffer_alignment, right after the one before.
+  expect(std::all_of(
+           payload_refs.begin(),
+           payload_refs.end(),
+           [](auto const& ref) { return ref.offset % simpatico::payload_buffer_alignment == 0; }),
+         "a payload buffer does not start at the payload alignment");
   expect(payload_bytes == std::accumulate(payload_refs.begin(),
                                           payload_refs.end(),
                                           std::uint64_t{0},
                                           [](std::uint64_t total, auto const& ref) {
-                                            return total + ref.size_bytes;
+                                            return total + rmm::align_up(
+                                                             ref.size_bytes,
+                                                             simpatico::payload_buffer_alignment);
                                           }),
-         "payload byte count is not the sum of logical buffer sizes");
+         "payload byte count is not the sum of aligned buffer sizes");
 
   std::vector<std::uint8_t> payload(static_cast<std::size_t>(payload_bytes));
   for (auto const& ref : payload_refs) {

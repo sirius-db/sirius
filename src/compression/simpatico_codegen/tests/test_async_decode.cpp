@@ -1455,6 +1455,53 @@ void test_dictionary_unsigned_indices(::cuda::mr::device_resource_ref mr)
          "loader changed unsigned dictionary indices");
 }
 
+// OnPair and ALP-RD rebuild from their stored channels and header record without reading a value
+// back, so a rebuild on a held stream returns before the stream runs.
+void test_rebuild_reads_nothing_back(::cuda::mr::device_resource_ref mr)
+{
+  rmm::cuda_stream stream(rmm::cuda_stream::flags::non_blocking);
+  auto const numbers = make_f64_table(1, 4096, 37);
+  auto const words   = make_string_table(20000, stream);
+  struct fixture {
+    char const* op;
+    cudf::table_view input;
+    char const* plan;
+  };
+  fixture const fixtures[] = {
+    {"alp_rd", numbers->view(), "input -> alp_rd\n"},
+    {"onpair", words->view(), "input -> str_split -> offsets, chars\nstr_split.chars -> onpair\n"},
+  };
+  for (auto const& f : fixtures) {
+    auto const label  = std::string(f.op) + " rebuild";
+    auto const ct     = simpatico::compress_with_plan(f.input, f.plan, stream, mr);
+    auto const& nodes = ct.columns.front().plan_tree->nodes;
+    auto const node   = std::find_if(
+      nodes.begin(), nodes.end(), [&](auto const& n) { return n.op == f.op && n.rep; });
+    expect(node != nodes.end(), (label + ": the plan has a self-stored leaf").c_str());
+    std::vector<std::string> names;
+    std::vector<std::unique_ptr<cudf::column>> channels;
+    for (auto const& channel : node->rep->named_channels(stream)) {
+      names.push_back(channel.name);
+      channels.push_back(std::make_unique<cudf::column>(channel.view, stream, mr));
+    }
+    stream.synchronize();
+    std::unique_ptr<simpatico::compressed_representation> rebuilt;
+    {
+      stream_gate gate(stream);
+      std::string error;
+      rebuilt = simpatico::reconstruct_representation(
+        f.op, names, std::move(channels), stream, mr, &error, node->rep->describe_meta());
+      gate.expect_not_released((label + " waited for the stream").c_str());
+      expect(rebuilt != nullptr && error.empty(), (label + " failed: " + error).c_str());
+    }
+    auto const expected = decode_completed(*node->rep, stream, mr);
+    auto const actual   = decode_completed(*rebuilt, stream, mr);
+    stream.synchronize();
+    expect(columns_equal_completed(expected->view(), actual->view()),
+           (label + " decodes differently").c_str());
+  }
+}
+
 void test_dictionary_width_sliced_input(::cuda::mr::device_resource_ref mr)
 {
   rmm::cuda_stream stream(rmm::cuda_stream::flags::non_blocking);
@@ -1580,7 +1627,8 @@ void test_dictionary_width_failures(::cuda::mr::device_resource_ref upstream)
   }
   resource.check();
   auto const allocation_count = resource.observations->attempts.size();
-  expect(allocation_count == 1, "dictionary observation did not use one device scratch allocation");
+  // The key width, longest key and decoded chars each reduce with device scratch.
+  expect(allocation_count >= 1, "dictionary observation used no device scratch");
   expect(default_resource.observations->attempts.empty(),
          "dictionary observation bypassed supplied resource");
   for (std::size_t fail_at = 0; fail_at < allocation_count; ++fail_at) {
@@ -1641,9 +1689,9 @@ void test_dictionary_width_failures(::cuda::mr::device_resource_ref upstream)
   default_resource.check();
 }
 
-// Publication measures the key width on whichever stream it is given, with one device allocation
-// for the result and its scratch and none for an empty key set, and returns only after that stream
-// completes.
+// Publication measures the key width, longest key and decoded chars on whichever stream it is
+// given, with device scratch for a nonempty key set and none for an empty one, and returns only
+// after that stream completes.
 void test_dictionary_width_across_streams(::cuda::mr::device_resource_ref upstream)
 {
   simpatico::stream_pool pool;
@@ -1672,7 +1720,7 @@ void test_dictionary_width_across_streams(::cuda::mr::device_resource_ref upstre
         std::move(copied), stream, device);
       gate.expect_completed("dictionary publication returned before its stream completed");
       expect(prepared->constant_key_width == widths[i], "dictionary published a wrong key width");
-      expect(device.observations->attempts.size() - device_attempts == (i < 3 ? 1U : 0U),
+      expect((device.observations->attempts.size() > device_attempts) == (i < 3),
              "dictionary empty/nonempty measurement allocation count mismatch");
       device.check();
       gate.expect_not_timed_out("dictionary width watchdog expired");
@@ -2156,15 +2204,15 @@ void test_host_uploads_survive_until_completion(::cuda::mr::device_resource_ref 
   {
     simpatico::decode_session session(streams, upstream);
     session.append(value_request(compressed.columns[0]));
-    // One block holds the compressed sizes, compressed and output pointers, and output sizes.
-    expect(simpatico::decode_session_test_access::host_uploads(session) == 1,
-           "an nvCOMP leaf did not keep its chunk tables until the session drains");
+    // A kernel builds the chunk tables from the frame header on the device: nothing to upload.
+    expect(simpatico::decode_session_test_access::host_uploads(session) == 0,
+           "an nvCOMP leaf uploaded its chunk tables from the host");
     outputs = session.finish();
     expect(simpatico::decode_session_test_access::host_uploads(session) == 0,
            "a finished session kept host uploads");
   }
   expect(columns_equal_completed(input->view().column(0), outputs.front()->view()),
-         "nvCOMP decode with retained uploads mismatch");
+         "nvCOMP decode with device-built chunk tables mismatch");
 }
 
 // Host observations stage through the thread's pinned slab below its cap and copy straight into
@@ -2262,11 +2310,12 @@ void test_temporaries_released_at_submission(::cuda::mr::device_resource_ref ups
      true,
      true,
      true},
+    // A rebuilt str_split moves its decoded channels into the strings column it returns.
     {"input -> str_split -> offsets, chars\nstr_split.offsets -> delta -> differences\n"
      "str_split.offsets.differences -> bitpack\n",
      true,
      true,
-     true},
+     false},
     // ANS, like LZ4, exercises nvCOMP's metadata and scratch uploads; nvCOMP's LZ4 path also tries
     // a hardware decompression call that compute-sanitizer reports independently of this code.
     {"input -> ans\n", false, true, true},
@@ -2934,6 +2983,7 @@ int main()
     test_dictionary_rebuild_keeps_indices(upstream);
     test_dictionary_unsigned_indices(upstream);
     test_dictionary_width_sliced_input(upstream);
+    test_rebuild_reads_nothing_back(upstream);
     test_dictionary_width_large_keys(upstream);
     test_dictionary_width_failures(upstream);
     test_dictionary_width_across_streams(upstream);

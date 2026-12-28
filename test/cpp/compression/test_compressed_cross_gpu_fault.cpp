@@ -401,7 +401,8 @@ TEST_CASE("a compressed decode whose kernel launch finds the device full is an a
 namespace {
 
 /// A string column of three two-byte keys, dictionary-encoded with its key offsets stored as they
-/// are. Reading such a table back derives the key width from a host readback of those offsets.
+/// are and no key width in its header, as an older writer left it. Reading such a table back
+/// derives the key width from a host readback of those offsets.
 simpatico::compressed_table compress_string_keys(::cuda::stream_ref stream,
                                                  ::cuda::mr::device_resource_ref mr)
 {
@@ -434,6 +435,9 @@ simpatico::compressed_table compress_string_keys(::cuda::stream_ref stream,
                                   stream,
                                   mr);
   stream.sync();
+  for (auto& node : table.columns.front().plan_tree->nodes) {
+    if (node.op == "dictionary") { node.dictionary_key_width_hint = -1; }
+  }
   return table;
 }
 
@@ -458,7 +462,8 @@ TEST_CASE("a table read whose key width readback finds the device full is an all
   simpatico::payload_fetch_fn const fetch =
     [&](std::uint64_t offset, std::size_t size, void* destination, ::cuda::stream_ref s) {
       for (auto const& buffer : buffers) {
-        if (buffer.offset != offset) { continue; }
+        // An empty buffer shares its offset with the next one.
+        if (buffer.offset != offset || buffer.size_bytes != size) { continue; }
         REQUIRE(cudaMemcpyAsync(
                   destination, buffer.device_ptr, size, cudaMemcpyDeviceToDevice, s.get()) ==
                 cudaSuccess);

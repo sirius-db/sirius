@@ -4,6 +4,8 @@
 #include <cuda/stream>
 
 #include <cstddef>
+#include <cstdint>
+#include <memory>
 #include <span>
 
 namespace simpatico {
@@ -45,5 +47,14 @@ struct device_read {
  * them all with one wait.
  */
 void read_device_bytes_completed(std::span<device_read const> reads, ::cuda::stream_ref stream);
+
+/**
+ * @brief Pinned host storage for one value a decode_frame::check_on_completion() check reads.
+ *
+ * Pinned, so a copy into it stays asynchronous and a kernel can write it in place. The slot returns
+ * to a pool once its last owner releases it, and the pool is never freed, since freeing pinned
+ * memory waits for the device.
+ */
+std::shared_ptr<std::uint64_t> pinned_completion_slot();
 
 }  // namespace simpatico

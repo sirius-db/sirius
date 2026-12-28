@@ -23,9 +23,11 @@
 #include "data/sirius_converter_registry.hpp"
 #include "data/spill_io_stats.hpp"
 #include "log/logging.hpp"
+#include "telemetry/data_batch_events.hpp"
 
 #include <cuda/stream>
 
+#include <absl/cleanup/cleanup.h>
 #include <cucascade/cuda/event.hpp>
 #include <cucascade/cudf/gpu_data_representation.hpp>
 #include <cucascade/cudf/host_data_representation.hpp>
@@ -42,6 +44,7 @@
 #include <chrono>
 #include <cstddef>
 #include <memory>
+#include <new>
 #include <optional>
 #include <stdexcept>
 #include <vector>
@@ -160,7 +163,7 @@ class convertible_data_batch : public convertible_data {
       // synchronizes `stream` after the D2H copy and before destroying the source
       // representation, so the free is correctly ordered. No-op for non-GPU-table sources.
       if (cur_space != nullptr && cur_space->get_tier() == cucascade::memory::Tier::GPU) {
-        mut.rebind_stream(stream);
+        rebind_or_mark_lost(mut, stream);
       }
 
       auto& converter_registry = sirius::converter_registry::get();
@@ -248,13 +251,49 @@ class convertible_data_batch : public convertible_data {
 
  private:
   /**
+   * @brief Rebind the buffers of the batch @p mut holds to @p stream.
+   *
+   * @throws std::exception when the rebind fails. Rebinding takes a table's columns out before it
+   *         builds their new table, so a failure part way through loses them: the batch then
+   *         holds a compression::lost_spill_representation rather than a table missing columns.
+   */
+  static void rebind_or_mark_lost(cucascade::mutable_data_batch& mut, ::cuda::stream_ref stream)
+  {
+    auto* const table = dynamic_cast<cucascade::gpu_table_representation*>(mut.get_data());
+    if (table == nullptr) {
+      mut.rebind_stream(stream);
+      return;
+    }
+    auto const columns = table->get_table_view().num_columns();
+    // Allocated up front: once the rebind has taken the columns, failing to allocate it would
+    // leave the batch holding a table without them.
+    auto lost = std::make_unique<compression::lost_spill_representation>(table->get_memory_space());
+    try {
+      mut.rebind_stream(stream);
+    } catch (std::exception const& e) {
+      if (table->get_table_view().num_columns() != columns) {
+        auto& installed = *lost;
+        mut.set_data(std::move(lost));
+        SIRIUS_LOG_ERROR("[spill] batch lost rebinding it to the spill stream: {}", e.what());
+        try {
+          installed.set_what(e.what());
+        } catch (std::bad_alloc const&) {
+        }
+      }
+      throw;
+    }
+  }
+
+  /**
    * @brief Spill a GPU batch in its Simpatico-compressed form, when spill compression
    *        applies to it.
    *
    * @return true when the batch now holds a @p Compressed representation; false when
    *         it was not a candidate, the encode declined, or the encode or the store of the
-   *         compressed form failed, in which case the batch is unchanged and the caller
-   *         spills it uncompressed.
+   *         compressed form failed, in which case the batch holds its table, as before or
+   *         rebuilt by a spill that had freed it, and the caller spills it uncompressed.
+   * @throws std::exception when a spill that had freed the batch's columns failed and could not
+   *         rebuild them; the batch then holds a compression::lost_spill_representation.
    */
   template <typename Compressed>
   static bool try_spill_compressed(cucascade::mutable_data_batch& mut,
@@ -268,20 +307,60 @@ class convertible_data_batch : public convertible_data {
     }
     auto const bytes   = data->get_size_in_bytes();
     auto const started = std::chrono::steady_clock::now();
-    try {
-      mut.convert_to<Compressed>(sirius::converter_registry::get(), reservation, stream);
-      return true;
-    } catch (compression::spill_compression_declined const& e) {
-      SIRIUS_LOG_DEBUG("[spill_compression] spilling uncompressed: {}", e.what());
+    auto& space        = data->get_memory_space();
+    // Made before the spill may free the batch's columns: every way out after that installs a
+    // readable representation, this one when nothing else got installed.
+    auto lost = std::make_unique<compression::lost_spill_representation>(space);
+    telemetry::batch_in_transit(mut.get_batch_id(), *data, reservation.get_memory_space());
+    // Holding the batch exclusively, the spill may free its columns as they encode. So the
+    // result is installed here: until then the batch may hold nothing that convert_to's
+    // completion probe could read.
+    return compression::scoped_spill_release::run(mut, [&](auto& release) -> bool {
+      absl::Cleanup const keep_readable = [&] {
+        if (release.released() && lost) { release.set_data(std::move(lost)); }
+      };
+      try {
+        auto converted =
+          sirius::converter_registry::get().convert<Compressed>(*data, reservation, stream);
+        stream.sync();
+        release.set_data(std::move(converted));
+        lost.reset();
+        return true;
+      } catch (std::exception const& e) {
+        if (!release.released()) {
+          SIRIUS_LOG_DEBUG("[spill_compression] spilling uncompressed: {}", e.what());
+          telemetry::batch_stationary(release.batch_id(), *data);
+          record_uncompressed_fallback(e, bytes, started);
+          return false;
+        }
+        if (auto table = release.restored()) {
+          SIRIUS_LOG_WARN("[spill_compression] {}; spilling the restored batch uncompressed",
+                          e.what());
+          release.set_data(
+            std::make_unique<cucascade::gpu_table_representation>(std::move(table), space, stream));
+          lost.reset();
+          record_uncompressed_fallback(e, bytes, started);
+          return false;
+        }
+        SIRIUS_LOG_ERROR("[spill_compression] batch lost: {}", e.what());
+        lost->set_what(e.what());
+        throw;
+      }
+    });
+  }
+
+  /// Counts a batch spilled uncompressed after its compressed spill gave up with @p e. A decline
+  /// is counted with its reason; the converter counted a failure where it happened.
+  static void record_uncompressed_fallback(std::exception const& e,
+                                           std::size_t bytes,
+                                           std::chrono::steady_clock::time_point started)
+  {
+    if (auto const* declined = dynamic_cast<compression::spill_compression_declined const*>(&e)) {
       spill::io_stats::get().record_uncompressed_fallback(
-        e.outcome(), bytes, spill::micros_since(started));
-    } catch (std::exception const& e) {
-      // The converter counted the failure where it happened: in the encoder or in the store.
-      SIRIUS_LOG_DEBUG("[spill_compression] compressed spill failed, spilling uncompressed: {}",
-                       e.what());
+        declined->outcome(), bytes, spill::micros_since(started));
+    } else {
       spill::io_stats::get().record_uncompressed_fallback(bytes, spill::micros_since(started));
     }
-    return false;
   }
 
   std::shared_ptr<cucascade::data_batch> _batch;

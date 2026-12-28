@@ -22,6 +22,8 @@
 #include <cuda_runtime.h>
 
 #include <cctype>
+#include <cstddef>
+#include <cstdint>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -242,6 +244,15 @@ struct dictionary_compressed_representation : standalone_compressed_representati
   // Set before publication: positive uniform key byte-width, 0 for variable/empty keys, or -1 when
   // unknown. Decode observes unknown widths locally without modifying the representation.
   std::int64_t constant_key_width = -1;
+  // Set when constant_key_width was read rather than measured, so a decode that addresses the keys
+  // with it checks it against their offsets.
+  bool constant_key_width_read = false;
+  // The longest key in bytes and the chars a full decode writes, -1 when unknown.
+  std::int32_t max_key_bytes = -1;
+  std::int64_t decoded_chars = -1;
+  // Set when the indices are a subset of the encoded rows, so decoded_chars only bounds their
+  // chars.
+  bool decoded_chars_bound_only = false;
 
   /**
    * @brief Take ownership of an encoded dictionary and prepare its key-width metadata.
@@ -385,6 +396,10 @@ struct str_split_compressed_representation : standalone_compressed_representatio
   }
 
   [[nodiscard]] std::unique_ptr<cudf::column> decompress(decode_frame& frame) const override;
+
+  /// decompress() for a rep nothing else reads: moves the channels into the strings column
+  /// instead of copying them, leaving channels_ empty.
+  [[nodiscard]] std::unique_ptr<cudf::column> release_strings(decode_frame& frame);
 
   OpId kind() const override { return OpId::StrSplit; }
 };
@@ -817,6 +832,14 @@ struct bitextract_compressor : compressor {
 // Storage-only: reconstruction goes through the PlanTree decode bridge.
 // -----------------------------------------------------------------------------
 
+// Zeroed uint32 words after every dense bitpack `packed` buffer. simpatico_bitunpack_one loads
+// three consecutive words (w0/w1/w2) and its 128-bit counterpart five (a 128-bit value at an
+// arbitrary bit offset spans ceil((128+31)/32) = 5 words), so five keep the last element's
+// gather in-bounds for either. They travel as part of the stored payload, so num_rows already
+// accounts for them; sizing them unconditionally costs 20 bytes per bitpack buffer and keeps
+// one layout for every width.
+inline constexpr std::size_t kBitpackGuardWords = 5;
+
 // Holds a codegen-fused subtree node (Delta, Rle, Bitpack, ...). Buffers are
 // tagged with their manifest field name ("delta_first", "rle_runs_offsets", ...),
 // which differs from the registry's logical channel names — so this rep keeps its
@@ -829,9 +852,12 @@ struct codegen_fused_representation : compressed_representation {
   std::vector<std::pair<std::string, std::unique_ptr<cudf::column>>> buffers;
 
   // A Bitpack rep's per-chunk word offsets (int32[num_chunks + 1]) as the encoder computed them,
-  // ready when the rep is published. Not stored on the wire, so a deserialized rep has none and
-  // each decode derives them from chunk_count and chunk_bits instead.
+  // ready when the rep is published. A rep without them, such as one read from a header that does
+  // not store them, has each decode derive them from chunk_count and chunk_bits instead.
   rmm::device_buffer word_offsets;
+  // For word_offsets read from a header: one device uint64, nonzero once the read's check found
+  // that they are not the offsets chunk_count and chunk_bits give. A decode using them then fails.
+  rmm::device_buffer word_offsets_mismatch;
 
   codegen_fused_representation(OpId id, cudf::data_type type, cudf::size_type n_rows)
     : compressed_representation(type, n_rows), op_id_(id)

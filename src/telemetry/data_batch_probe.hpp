@@ -23,11 +23,20 @@
 
 #include <cucascade/data/data_batch.hpp>
 
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <optional>
 
 namespace sirius::telemetry {
+
+class quent_data_batch_probe;
+
+namespace detail {
+/// Lets the spill find the probe of the batch it holds (see data_batch_events.hpp).
+void register_batch_probe(uint64_t batch_id, quent_data_batch_probe* probe) noexcept;
+void unregister_batch_probe(uint64_t batch_id, quent_data_batch_probe const* probe) noexcept;
+}  // namespace detail
 
 //! Telemetry attribution for a newly-created data_batch: the telemetry context
 //! to emit events into and the pipeline that produced the batch. Passed to the
@@ -79,6 +88,7 @@ class quent_data_batch_probe : public cucascade::idata_batch_probe {
 
   ~quent_data_batch_probe() override
   {
+    detail::unregister_batch_probe(batch_id_, this);
     try {
       handle_.destructed();
     } catch (...) {
@@ -222,12 +232,15 @@ class quent_data_batch_probe : public cucascade::idata_batch_probe {
                   .producer_pipeline_id = quent::operator_::OperatorId(producer_pipeline_uuid),
                 })
                 .into_dynamic()),
-      memory_context_(ctx.get_memory_context())
+      memory_context_(ctx.get_memory_context()),
+      batch_id_(batch_id)
   {
+    detail::register_batch_probe(batch_id_, this);
   }
 
   quent::DynamicFsmHandle<quent::DataBatch> handle_;
   std::shared_ptr<const memory_context> memory_context_;
+  uint64_t batch_id_;
 };
 
 }  // namespace sirius::telemetry

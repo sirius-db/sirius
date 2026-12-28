@@ -57,6 +57,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -116,10 +117,58 @@ std::string build_compressed_table_header(compressed_table const& table,
                                           std::uint64_t& out_payload_bytes,
                                           ::cuda::stream_ref stream = cudf::get_default_stream());
 
+/// One column's record of an .hpln header, built while the column's buffers are alive so that
+/// they can be staged out and released before the header is assembled.
+struct compressed_column_record {
+  std::vector<std::uint8_t> bytes;
+  /// Positions in @c bytes of the payload offsets, which count from the column's first buffer.
+  std::vector<std::size_t> offset_fields;
+  /// The column's payload buffers, at offsets counted from its first; column_index is unset.
+  std::vector<payload_buffer_ref> buffers;
+  std::uint64_t payload_bytes = 0;
+};
+
+/// Whether an .hpln header can record a column of @p type.
+[[nodiscard]] bool has_serialization_tag(cudf::data_type type) noexcept;
+
+/// Build @p column's header record into @p out. Returns an empty string on success.
+std::string build_compressed_column_record(compressed_column const& column,
+                                           compressed_column_record& out,
+                                           ::cuda::stream_ref stream = cudf::get_default_stream());
+
+/// The .hpln header of a table whose columns, in order, have @p records, with the columns'
+/// payloads laid out one after another: what build_compressed_table_header builds for the
+/// table. With @p column_offsets, column i's payload starts at column_offsets[i] instead.
+/// @p out_buffers receives every buffer at its offset in that layout, and
+/// @p out_payload_bytes the end of the payload's last byte. Reads no device memory.
+std::vector<std::uint8_t> assemble_compressed_table_header(
+  std::span<compressed_column_record const> records,
+  std::vector<payload_buffer_ref>& out_buffers,
+  std::uint64_t& out_payload_bytes,
+  std::span<std::uint64_t const> column_offsets = {});
+
 /// Copies @p size bytes of the external payload at logical @p offset into the
 /// pre-allocated device buffer @p dst_device, enqueued on @p stream.
 using payload_fetch_fn = std::function<void(
   std::uint64_t offset, std::size_t size, void* dst_device, ::cuda::stream_ref stream)>;
+
+/// Submits the copies a payload_fetch_fn deferred instead of enqueuing them when called. The
+/// reader calls it before any work it enqueues on @p stream reads a fetched buffer, and before
+/// it returns.
+using payload_flush_fn = std::function<void(::cuda::stream_ref stream)>;
+
+/// The writer starts every payload buffer at a multiple of this, and pads each column's payload
+/// to one.
+inline constexpr std::size_t payload_buffer_alignment = 16;
+
+/// The whole payload already in device memory, each byte at its logical offset. A reader given
+/// one builds every leaf whose bytes it holds over them in place, without allocating or fetching;
+/// only the others go through the payload_fetch_fn. The bytes must outlive every leaf of the
+/// table read from them, and a leaf may read past its own bytes up to its allocation size.
+struct resident_payload {
+  void* data       = nullptr;
+  std::size_t size = 0;
+};
 
 /// Reconstruct a compressed_table from a header produced by
 /// build_compressed_table_header plus a payload accessor. Re-parses the plan
@@ -137,10 +186,12 @@ compressed_table read_compressed_table_from_memory(
   ::cuda::stream_ref stream          = cudf::get_default_stream(),
   ::cuda::mr::device_resource_ref mr = rmm::mr::get_current_device_resource_ref(),
   std::string* error_out             = nullptr,
-  std::optional<::cuda::mr::device_resource_ref> leaf_mr = std::nullopt);
+  std::optional<::cuda::mr::device_resource_ref> leaf_mr = std::nullopt,
+  payload_flush_fn const& flush                          = {},
+  resident_payload resident                              = {});
 
 /// Give every Bitpack rep of @p table that owns its chunk_count and chunk_bits the per-chunk word
-/// offsets the encoder computed but the header does not store, so each later decode skips its
+/// offsets the encoder computed but the header did not store, so each later decode skips its
 /// offsets scan. For a reconstructed table that is decoded many times, such as a pinned chunk;
 /// allocates from @p mr. Returns the bytes kept per column, which the caller's size accounting
 /// must add to the table's payload.
@@ -154,12 +205,15 @@ std::vector<std::size_t> keep_bitpack_word_offsets(
 /// order the caller wants them). Only those columns' payload buffers are fetched,
 /// so serving a projection of a wide pin does not pull every column to the GPU.
 /// Out-of-range indices write an error to @p error_out and return an empty table.
+/// @p leaf_mr places the fetched leaf buffers as in @ref read_compressed_table_from_memory.
 compressed_table read_compressed_table_subset_from_memory(
   std::span<const std::uint8_t> header,
   payload_fetch_fn const& fetch,
   std::span<const std::size_t> selected_columns,
   ::cuda::stream_ref stream          = cudf::get_default_stream(),
   ::cuda::mr::device_resource_ref mr = rmm::mr::get_current_device_resource_ref(),
-  std::string* error_out             = nullptr);
+  std::string* error_out             = nullptr,
+  payload_flush_fn const& flush      = {},
+  std::optional<::cuda::mr::device_resource_ref> leaf_mr = std::nullopt);
 
 }  // namespace simpatico

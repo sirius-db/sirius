@@ -1210,6 +1210,32 @@ int main()
 #endif
     }
 
+    {
+      // store_column adopts a column's buffers when it can, and decodes back to it either way.
+      auto stream = cudf::get_default_stream();
+      auto mr     = rmm::mr::get_current_device_resource_ref();
+      auto check  = [&](std::unique_ptr<cudf::column> column, bool adopted, char const* name) {
+        auto const expected = std::make_unique<cudf::column>(column->view(), stream, mr);
+        compressed_table ct;
+        ct.columns.push_back(simpatico::store_column(column, stream, mr));
+        expect((column == nullptr) == adopted, (std::string(name) + ": adoption").c_str());
+        auto decoded = decompress(ct, stream, mr);
+        expect(columns_equal_any(expected->view(), decoded->view().column(0), stream),
+               (std::string(name) + ": round trip").c_str());
+      };
+      check(std::move(make_int64_table(1, 4096, 3)->release()[0]), true, "store_int64");
+      std::vector<std::string> values;
+      std::vector<bool> valid;
+      for (int i = 0; i < 256; ++i) {
+        values.push_back(i % 5 == 0 ? "" : "value" + std::to_string(i));
+        valid.push_back(i % 7 != 0);
+      }
+      check(std::move(make_strings_table(values, valid, stream)->release()[0]),
+            true,
+            "store_strings_nulls");
+      check(std::move(make_strings_table({}, {}, stream)->release()[0]), false, "store_empty");
+    }
+
     test_async_mr_free_safety();
 
     std::printf("test_compress_with_plan_roundtrip: PASS\n");

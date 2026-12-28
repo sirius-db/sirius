@@ -132,6 +132,16 @@ compressed_table compress_with_plan(
   ::cuda::mr::device_resource_ref mr    = rmm::mr::get_current_device_resource_ref(),
   std::vector<std::string> column_names = {});
 
+/// The column compress_with_plan makes of @p column under ``input -> identity``, which takes over
+/// @p column's buffers instead of copying them when it can, leaving @p column null: then it
+/// allocates only for a copy of the null mask. Otherwise, and on failure, @p column is left as it
+/// was. Returns after the work on @p stream completes.
+/// @throws std::runtime_error  GPU error.
+compressed_column store_column(
+  std::unique_ptr<cudf::column>& column,
+  ::cuda::stream_ref stream          = cudf::get_default_stream(),
+  ::cuda::mr::device_resource_ref mr = rmm::mr::get_current_device_resource_ref());
+
 // ── Decompression ─────────────────────────────────────────────────────────────
 
 /// Decompress all columns of @p table sequentially on a single CUDA stream.

@@ -8,6 +8,8 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstring>
+#include <mutex>
+#include <vector>
 
 namespace simpatico {
 
@@ -97,6 +99,38 @@ void read_device_bytes_completed(std::span<device_read const> reads, ::cuda::str
     (void)cudaStreamSynchronize(stream.get());
     throw;
   }
+}
+
+std::shared_ptr<std::uint64_t> pinned_completion_slot()
+{
+  struct pool {
+    std::mutex mu;
+    std::vector<std::uint64_t*> free;  // Holds room for every slot, so a release never allocates.
+    std::size_t slots = 0;
+  };
+  static auto* const slots = new pool;
+  std::uint64_t* slot      = nullptr;
+  {
+    std::lock_guard lock(slots->mu);
+    if (slots->free.empty()) {
+      constexpr std::size_t kSlabSlots = 512;
+      slots->free.reserve(slots->slots + kSlabSlots);
+      void* slab = nullptr;
+      throw_if_cuda_error(
+        cudaHostAlloc(&slab, kSlabSlots * sizeof(std::uint64_t), cudaHostAllocPortable),
+        "pinned completion slot allocation");
+      slots->slots += kSlabSlots;
+      for (std::size_t i = 0; i < kSlabSlots; ++i)
+        slots->free.push_back(static_cast<std::uint64_t*>(slab) + i);
+    }
+    slot = slots->free.back();
+    slots->free.pop_back();
+  }
+  // Unlocked: if the control block cannot be allocated, the deleter returns the slot.
+  return {slot, [](std::uint64_t* released) {
+            std::lock_guard lock(slots->mu);
+            slots->free.push_back(released);
+          }};
 }
 
 }  // namespace simpatico
