@@ -136,18 +136,33 @@ class CompareParquetTest(unittest.TestCase):
             "t.parquet", "(7, 600000.0, 'a'), (32903638691, 503732.3318, 'x')"
         )
         self.assertIsNotNone(self.compare(tie, want))
-        self.assertIsNone(self.compare(tie, want, ties=ties))
+        self.assertIsNone(self.compare(tie, want, ties=ties, limit=2))
         before = self.parquet(
             "b.parquet", "(8, 600000.0, 'a'), (15723769511, 503732.3318, 'x')"
         )
         self.assertEqual(
-            self.compare(before, want, ties=ties),
+            self.compare(before, want, ties=ties, limit=2),
             "rows before the tie at the LIMIT: 1 of 1 rows differ, the first at sorted row 1",
         )
         lower = self.parquet(
             "l.parquet", "(7, 600000.0, 'a'), (15723769511, 503000.0, 'x')"
         )
-        self.assertIsNotNone(self.compare(lower, want, ties=ties))
+        self.assertIsNotNone(self.compare(lower, want, ties=ties, limit=2))
+        with self.assertRaises(ValueError):
+            self.compare(tie, want, ties=ties)
+
+    def test_an_answer_shorter_than_the_limit_is_compared_in_full(self):
+        # Nothing was cut, so a different last row is wrong, not a tie.
+        ties = [("v", "DESC"), ("s", "ASC")]
+        want = self.parquet(
+            "e.parquet", "(7, 600000.0, 'a'), (2995076, 503732.3318, 'x')"
+        )
+        last = self.parquet("t.parquet", "(7, 600000.0, 'a'), (-1, 503732.3318, 'x')")
+        self.assertEqual(
+            self.compare(last, want, ties=ties, limit=100),
+            "1 of 2 rows differ, the first at sorted row 1",
+        )
+        self.assertIsNone(self.compare(want, want, ties=ties, limit=100))
 
     def test_nulls_match_nulls(self):
         want = self.parquet("e.parquet", "(1, NULL, NULL)")

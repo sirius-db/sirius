@@ -93,7 +93,9 @@ def _decimal_scale(type_name):
     return int(found.group(1)) if found else 0
 
 
-def compare_parquet(con, got, expected, ties=None, rel_tol=1e-6, abs_tol=1e-9):
+def compare_parquet(
+    con, got, expected, ties=None, limit=None, rel_tol=1e-6, abs_tol=1e-9
+):
     """None when the rows of two Parquet answers match, else what differs.
 
     Columns pair by position, so the names may differ. Rows pair after a sort on every compared
@@ -101,8 +103,10 @@ def compare_parquet(con, got, expected, ties=None, rel_tol=1e-6, abs_tol=1e-9):
     within rel_tol of the larger one (GPU sums differ in the last digits), when either file has a
     float in that column; infinity and NaN only match themselves. DECIMAL values match exactly,
     at the larger of the two scales; the others as text. ties is the ORDER BY of a query with a
-    LIMIT, as [(column, "ASC" or "DESC"), ...] on the expected answer's columns: correct answers can hold different rows among those tied with
-    the last row on these keys, so those rows are compared on the keys only, the others in full.
+    LIMIT, as [(column, "ASC" or "DESC"), ...] on the expected answer's columns, and limit that
+    LIMIT. When the expected answer has limit rows, the LIMIT may have cut rows tied with the last
+    one on these keys, so correct answers can hold different ones among them: those rows are
+    compared on the keys only, the others in full. An answer of fewer rows is compared in full.
     It runs in DuckDB, so an answer of 100 million rows does not go through Python.
     """
     columns = con.execute(
@@ -142,6 +146,14 @@ def compare_parquet(con, got, expected, ties=None, rel_tol=1e-6, abs_tol=1e-9):
             )
         return f"{a}.c{i} IS NOT DISTINCT FROM {b}.c{i}"
 
+    if ties and limit is None:
+        raise ValueError("ties needs the LIMIT")
+    if ties:
+        (want_rows,) = con.execute(
+            f"SELECT count(*) FROM read_parquet({_literal(expected)})"
+        ).fetchone()
+        if want_rows != limit:
+            ties = None
     parts = [("", "true", every)]
     if ties:
         keys = [names.index(name) + 1 for name, _ in ties]
@@ -183,12 +195,20 @@ def compare_parquet(con, got, expected, ties=None, rel_tol=1e-6, abs_tol=1e-9):
 # TPC-H expected answers as distributed/bench.py reference writes them: q01.parquet to q22.parquet,
 # one per query, and a manifest whose fingerprint is tpch_fingerprint().
 
-# The ORDER BY of the queries whose correct answers can hold different rows among those tied with
-# the last row at the LIMIT: those rows are compared on these sort keys only.
+# The LIMIT and ORDER BY of the queries whose correct answers can hold different rows among those
+# tied with the last row at the LIMIT: those rows are compared on these sort keys only.
 TPCH_LIMIT_TIES = {
-    "Q3": [("revenue", "DESC"), ("o_orderdate", "ASC")],
-    "Q18": [("o_totalprice", "DESC"), ("o_orderdate", "ASC")],
+    "Q3": (10, [("revenue", "DESC"), ("o_orderdate", "ASC")]),
+    "Q18": (100, [("o_totalprice", "DESC"), ("o_orderdate", "ASC")]),
 }
+
+
+def tpch_limit_rule(query):
+    """compare_parquet()'s ties and limit for a TPC-H query such as "Q3"; {} for the others."""
+    if query not in TPCH_LIMIT_TIES:
+        return {}
+    limit, ties = TPCH_LIMIT_TIES[query]
+    return {"ties": ties, "limit": limit}
 
 
 def tpch_answer_file(ref_dir, n):
@@ -197,12 +217,15 @@ def tpch_answer_file(ref_dir, n):
 
 def tpch_fingerprint(sf, texts):
     """The identity of a TPC-H reference: its scale factor and the 22 query texts, {n: the text
-    of q<n>.sql} (Q11 as for SF1; its fraction follows from the scale factor)."""
+    of q<n>.sql} (Q11 as for SF1; its fraction follows from the scale factor). Only whole scale
+    factors: Q11's fraction differs between SF1 and SF1.5."""
+    if float(sf) != int(float(sf)):
+        raise ValueError(f"scale factor {sf} is not whole")
     pairs = [[n, texts[n]] for n in range(1, 23)]
     return {
         "format": FORMAT,
         "benchmark": "tpch",
-        "sf": int(sf),
+        "sf": int(float(sf)),
         "queries_sha256": hashlib.sha256(json.dumps(pairs).encode()).hexdigest(),
     }
 

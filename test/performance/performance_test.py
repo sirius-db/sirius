@@ -2501,6 +2501,8 @@ def parse_args():
         ),
     )
     args = p.parse_args()
+    if args.expected is not None and not args.expected.strip():
+        p.error("--expected: the path is empty; leave the option out to not use it")
     if args.expected and args.result_format is None:
         args.result_format = "parquet"
     if args.result_format is None:
@@ -2526,6 +2528,9 @@ def expected_problems(args, workload, queries):
         return ["the concurrent runner validates its own way"]
     if args.result_format != "parquet":
         return ["the answers are compared as Parquet: use --result-format parquet"]
+    sf = scale_factor_metadata_value(args.scale_factor)
+    if not isinstance(sf, int):
+        return [f"expected answers are made for whole scale factors (got: {sf})"]
     if not os.path.isdir(args.expected):
         return [f"{args.expected} is not a folder"]
     missing = [
@@ -2540,45 +2545,55 @@ def expected_problems(args, workload, queries):
     return expected_answers.tpch_reference_problems(
         args.expected,
         text,
-        scale_factor_metadata_value(args.scale_factor),
+        sf,
         {n: QUERIES[f"q{n}"] + ";\n" for n in range(1, 23)},
         "distributed/bench.py reference --expected <folder> --sf <scale factor>",
     )
 
 
-def validate_expected(sirius_dir, expected_dir, queries):
-    """{qnum: {"status", "detail"}} for each query's Parquet answers, every iteration, against
-    <expected_dir>/q<NN>.parquet, with expected_answers.compare_parquet as distributed/bench.py
-    compares them. A query whose run wrote no answer is an error. What is wrong with a query is
-    also written to <sirius_dir>/q<N>/validation.txt."""
+def validate_expected(sirius_dir, expected_dir, queries, iterations):
+    """{qnum: {"status", "detail"}} for each query's Parquet answers of iterations 0 ..
+    iterations - 1 against <expected_dir>/q<NN>.parquet, with expected_answers.compare_parquet as
+    distributed/bench.py compares them. A query is an error when a run of it failed (error.txt),
+    an iteration wrote no answer, or an answer could not be read; a validation failure when an
+    answer differs. What is wrong with a query is also written to <sirius_dir>/q<N>/validation.txt.
+    """
     results = {}
     with duckdb.connect() as con:
         con.execute("SET enable_progress_bar = false")
         for qnum in queries:
             query_dir = Path(sirius_dir, query_name(qnum))
-            runs = [
-                run
-                for run in sorted(query_dir.glob("parquet_iter*"))
-                if run.is_dir() and any(run.glob("*.parquet"))
-            ]
             want = expected_answers.tpch_answer_file(expected_dir, qnum)
-            ties = expected_answers.TPCH_LIMIT_TIES.get(f"Q{qnum}")
-            differ = [
-                f"{run.name}: {problem}"
-                for run in runs
-                if (
-                    problem := expected_answers.compare_parquet(
-                        con, str(run / "*.parquet"), want, ties
+            limit_rule = expected_answers.tpch_limit_rule(f"Q{qnum}")
+            errors, differ = [], []
+            if (query_dir / "error.txt").exists():
+                errors.append("a run failed (see error.txt)")
+            for iteration in range(iterations):
+                run = query_dir / f"parquet_iter{iteration}"
+                if not any(run.glob("*.parquet")):
+                    errors.append(f"{run.name}: no Parquet answer")
+                    continue
+                try:
+                    problem = expected_answers.compare_parquet(
+                        con, str(run / "*.parquet"), want, **limit_rule
                     )
-                )
-            ]
-            if not runs:
-                results[qnum] = {"status": "error", "detail": "no Parquet answer"}
+                except (
+                    Exception
+                ) as exc:  # unreadable Parquet; the other queries still count
+                    errors.append(f"{run.name}: could not compare with {want}: {exc}")
+                    continue
+                if problem:
+                    differ.append(f"{run.name}: {problem}")
+            if errors:
+                results[qnum] = {
+                    "status": "error",
+                    "detail": "\n".join(errors + differ),
+                }
             elif differ:
                 results[qnum] = {"status": "validation", "detail": "\n".join(differ)}
             else:
                 results[qnum] = {"status": "success", "detail": None}
-                print(f"✓ {query_name(qnum)}: {len(runs)} answer(s) match {want}")
+                print(f"✓ {query_name(qnum)}: {iterations} answer(s) match {want}")
                 continue
             detail = results[qnum]["detail"]
             query_dir.mkdir(parents=True, exist_ok=True)
@@ -3031,7 +3046,10 @@ def _main(args, workload=None):
         )
         if args.expected:
             results = validate_expected(
-                os.path.join(benchmark_dir, "sirius"), args.expected, queries
+                os.path.join(benchmark_dir, "sirius"),
+                args.expected,
+                queries,
+                args.iterations,
             )
         elif args.result_format == "parquet":
             results = {}
@@ -3073,7 +3091,7 @@ def _main(args, workload=None):
         )
     if (
         do_validate
-        and workload is not None
+        and (workload is not None or args.expected)
         and any(r["status"] != "success" for r in results.values())
     ):
         raise SystemExit(

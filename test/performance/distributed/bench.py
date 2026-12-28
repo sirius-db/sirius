@@ -937,7 +937,7 @@ def compare_answers(answers, expected):
         want = Path(expected) / f"q{int(match.group(1)):02d}.parquet"
         found[f"{qid}-run{int(match.group(2))}"] = (
             expected_answers.compare_parquet(
-                con, path, want, expected_answers.TPCH_LIMIT_TIES.get(qid)
+                con, path, want, **expected_answers.tpch_limit_rule(qid)
             )
             if want.is_file()
             else f"{NO_EXPECTED_ANSWER} {want.name}"

@@ -230,17 +230,6 @@ Fingerprints are not content hashes. Keep inputs unchanged; remote S3 object con
 verified by this local manifest. S3 retains the existing GPU-only/no-pinning restrictions and
 needs externally supplied matching references for validation.
 
-TPC-H runs can instead validate against stored expected answers, the folder the distributed runs
-use (`q01.parquet` to `q22.parquet` with a `manifest.json`, see
-[distributed/README.md](distributed/README.md)): `--engine gpu --expected <REF>` writes the
-answers as Parquet and compares every iteration with `expected_answers.compare_parquet()`, as
-`distributed/bench.py` does: columns by position, floats within a relative 1e-6, rows tied at
-Q3's and Q18's `LIMIT` on their sort keys. The manifest must name the run's `--scale-factor` and
-query set; the run stops before the first query otherwise. What differs is written to
-`sirius/q<N>/validation.txt`. No DuckDB reference runs, so this is
-how scale factors too large for a CPU run are validated. It cannot be combined with
-`--duckdb-results` or the concurrent runner.
-
 CPU runs first under `--engine both` and can warm the OS cache. The initial best-effort cache
 drop occurs once before the phases, with no resets during overlap. Use a GPU-only run with
 reused references when you want to avoid running a CPU baseline immediately before measurement.
@@ -337,6 +326,30 @@ Each run creates a directory under `runs/<timestamp>_sf<SF>_2iter/` containing:
 - `timings.csv` — long-format iteration runtimes (engine,query,iteration,runtime_s)
 
 **Note:** Both engines use `sirius-duckdb/build/release/duckdb`. The Sirius runner loads the extension explicitly; the DuckDB baseline leaves it unloaded and runs on CPU.
+
+### Validating against stored TPC-H answers
+
+TPC-H runs can validate against stored expected answers instead of a DuckDB run: the folder the
+distributed runs use (`q01.parquet` to `q22.parquet` with a `manifest.json`, see
+[distributed/README.md](distributed/README.md)). That is how scale factors too large for a CPU run
+are validated.
+
+```bash
+python test/performance/performance_test.py --engine gpu --input <dataset> --scale-factor 10000 \
+  --config <sirius.yaml> --expected <REF>
+```
+
+The answers are written as Parquet, and every iteration is compared with
+`expected_answers.compare_parquet()`, as `distributed/bench.py` does: columns by position, floats
+within a relative 1e-6. When Q3's or Q18's expected answer fills its `LIMIT`, rows tied with the
+last one are compared on the sort keys only; shorter answers are compared in full.
+
+- The manifest must name the run's `--scale-factor`, a whole number, and query set; the run stops
+  before the first query otherwise.
+- A query is an `error` in `validation.csv` when a run of it failed (`--keep-going`), an iteration
+  wrote no answer, or an answer could not be read; `validation` when an answer differs. What is
+  wrong is written to `sirius/q<N>/validation.txt`, and the run exits nonzero.
+- It cannot be combined with `--duckdb-results` or the concurrent runner.
 
 ### Running individual queries
 
