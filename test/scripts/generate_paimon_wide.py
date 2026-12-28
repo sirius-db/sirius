@@ -10,6 +10,7 @@ From the repository root with sirius_unittest built and PyArrow with Zstd:
     export CUDA_VISIBLE_DEVICES="$GPU_UUID"
     mib=$(nvidia-smi -i "$GPU_UUID" --query-gpu=memory.total --format=csv,noheader,nounits)
     work=$(mktemp -d)
+    work=$(cd "$work" && pwd -P)
     pixi run python test/scripts/generate_paimon_wide.py "$work/input" --physical-mib "$mib"
     export SIRIUS_TEST_PAIMON_WIDE_FILE="$work/input/wide.parquet"
     pixi run build/release/test/cpp/sirius_unittest '[paimon_append_over_vram]' -s
