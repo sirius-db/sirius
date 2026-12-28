@@ -207,7 +207,9 @@ TEST_CASE("Paimon trims only unreachable HOST credit after the final binding",
   budget::notify_started(first);
   CHECK(query.available(0).host_bytes == (proven ? 13 : 60));
   // A packed group larger than a singleton may borrow the shared device balance.
-  auto packed = query.reserve_group(0, 11, 22);
+  // With proven ratios, 4 HOST bytes remain against a recomputed need of 3.
+  // Only the live-group guard prevents a second trim before retirement.
+  auto packed = query.reserve_group(0, 9, 22);
   REQUIRE(packed);
   auto peer = query.reserve_group(1, 2, 9, {}, 5);
   REQUIRE(peer);
