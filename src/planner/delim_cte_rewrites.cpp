@@ -231,77 +231,6 @@ void commit(exists_edit& edit) noexcept
 }
 
 /**
- * @brief Determine whether any operator expression in the flattenable subtree @p op can still raise
- *        a runtime error after @c duckdb::ExpressionRewriter runs under @p context.
- *
- * Inspects every operator's own unflattened expressions (matching the operators flattened by
- * @c flat::flatten) before @c flat::flatten substitutes lower projections into upper operators, so
- * a constant defined in a lower projection cannot make an upper throwing expression appear
- * simplifiable when @c duckdb::ExpressionRewriter will not substitute across the projection.
- *
- * @param op              Root of the pre-optimizer logical subtree to inspect.
- * @param context         DuckDB client context used by @c flat::can_throw_after_expression_rewrite.
- * @param dedup_cte_index Optional dedup CTE table index identifying the key-restriction `SEMI`
- *                        join, or @c std::nullopt when no key source is expected.
- * @return @c true if any expression in @p op can still throw after @c duckdb::ExpressionRewriter
- *         runs; @c false otherwise.
- */
-[[nodiscard]] bool subtree_can_throw_after_expression_rewrite(
-  LogicalOperator const& op,
-  duckdb::ClientContext& context,
-  std::optional<duckdb::TableIndex> dedup_cte_index = std::nullopt)
-{
-  auto const expr_throws = [&](unique_ptr<Expression> const& expression) {
-    return flat::can_throw_after_expression_rewrite(*expression, context);
-  };
-  switch (op.type) {
-    case LogicalOperatorType::LOGICAL_GET: {
-      auto const& get = op.Cast<duckdb::LogicalGet>();
-      if (!get.children.empty() || get.table_filters.HasMultiColumnFilters()) { return false; }
-      for (auto const& entry : get.table_filters) {
-        auto const base = flat::base_column(get, entry.GetIndex().GetIndex());
-        if (!base) { return false; }
-        auto const tested = flat::column(get.returned_types[*base], flat::canonical(0, *base));
-        auto const filter = entry.Filter().ToExpression(*tested);
-        // DuckDB's ExpressionRewriter does not visit LogicalGet::table_filters, so check them as
-        // written without simulating expression rewrites.
-        if (flat::can_throw(*filter)) { return true; }
-      }
-      return false;
-    }
-    case LogicalOperatorType::LOGICAL_PROJECTION:
-    case LogicalOperatorType::LOGICAL_FILTER:
-      return std::ranges::any_of(op.expressions, expr_throws) ||
-             subtree_can_throw_after_expression_rewrite(*op.children[0], context, dedup_cte_index);
-    case LogicalOperatorType::LOGICAL_CROSS_PRODUCT:
-      return subtree_can_throw_after_expression_rewrite(
-               *op.children[0], context, dedup_cte_index) ||
-             subtree_can_throw_after_expression_rewrite(*op.children[1], context, dedup_cte_index);
-    case LogicalOperatorType::LOGICAL_COMPARISON_JOIN: {
-      auto const& join = op.Cast<duckdb::LogicalComparisonJoin>();
-      bool const is_dedup_semi =
-        dedup_cte_index && join.join_type == JoinType::SEMI &&
-        join.children[1]->type == LogicalOperatorType::LOGICAL_CTE_REF &&
-        join.children[1]->Cast<duckdb::LogicalCTERef>().cte_index == *dedup_cte_index;
-      if (join.join_type != JoinType::INNER && !is_dedup_semi) { return false; }
-      for (auto const& condition : join.conditions) {
-        if (!condition.IsComparison()) { continue; }
-        if (flat::can_throw_after_expression_rewrite(condition.GetLHS(), context) ||
-            flat::can_throw_after_expression_rewrite(condition.GetRHS(), context)) {
-          return true;
-        }
-      }
-      if (subtree_can_throw_after_expression_rewrite(*join.children[0], context, dedup_cte_index)) {
-        return true;
-      }
-      return !is_dedup_semi && subtree_can_throw_after_expression_rewrite(
-                                 *join.children[1], context, dedup_cte_index);
-    }
-    default: return false;
-  }
-}
-
-/**
  * @brief Decide whether the `EXISTS` filter inside delim CTE @p cte is answered by its twin
  *        grouped aggregate subquery over the same rows.
  *
@@ -309,19 +238,11 @@ void commit(exists_edit& edit) noexcept
  * `MARK` join, whose join-back is a `LEFT` or `INNER` join onto an aggregate grouped by the same
  * correlation keys, whose outer CTE projection contains no throwing expressions
  * (@c flat::can_throw_after_expression_rewrite, since removing the `EXISTS` filter exposes it to
- * rejected rows), and whose `EXISTS` and aggregate subtrees flatten to the same scans, key columns,
- * covered optional filters (@c flat::optional_filters_covered), and equal predicate sets
- * (@c flat::match_predicates) without throwing predicates, projections, or optional filters
- * (@c subtree_can_throw_after_expression_rewrite). Also checks that NULL keys are handled
- * identically and that the unfiltered outer side remains small relative to the subquery's largest
- * scan.
- *
- * @param context DuckDB client context used to compare scan sources, built-in comparisons, and row
- *                estimates.
- * @param root    Root of the logical plan, searched to verify CTE reference counts.
- * @param cte     Materialized delim CTE candidate to inspect.
- * @return A fully prepared @c exists_edit for @c commit, or @c std::nullopt when the rewrite does
- *         not apply.
+ * rejected rows), and whose `EXISTS` and aggregate subtrees flatten under
+ * @c flat::throw_policy::reject_after_rewrite to the same scans, key columns, covered optional
+ * filters (@c flat::optional_filters_covered), and equal predicate sets
+ * (@c flat::same_predicates). Also checks that NULL keys are handled identically and that the
+ * unfiltered outer side remains small relative to the subquery's largest scan.
  */
 std::optional<exists_edit> match_exists_twin(duckdb::ClientContext& context,
                                              LogicalOperator& root,
@@ -362,16 +283,59 @@ std::optional<exists_edit> match_exists_twin(duckdb::ClientContext& context,
     return std::nullopt;
   }
 
+  // Check the CTE body / filter / MARK join shape before flattening or running expression rewrites
+  // so delim CTEs with no EXISTS twin decline cheaply.
+  if (cte.children[0]->type != LogicalOperatorType::LOGICAL_PROJECTION ||
+      cte.children[0]->children.size() != 1 ||
+      cte.children[0]->children[0]->type != LogicalOperatorType::LOGICAL_FILTER) {
+    return std::nullopt;
+  }
+  auto& body   = cte.children[0]->Cast<duckdb::LogicalProjection>();
+  auto& filter = body.children[0]->Cast<duckdb::LogicalFilter>();
+  if (filter.expressions.size() != 1 || !filter.projection_map.empty() ||
+      filter.children.size() != 1 ||
+      filter.children[0]->type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
+    return std::nullopt;
+  }
+  auto& mark = filter.children[0]->Cast<duckdb::LogicalComparisonJoin>();
+  if (mark.join_type != JoinType::MARK || mark.children.size() != 2 ||
+      mark.conditions.size() != keys || !mark.left_projection_map.empty() ||
+      !mark.right_projection_map.empty()) {
+    return std::nullopt;
+  }
+  ColumnBinding const mark_column(mark.mark_index, ProjectionIndex(0));
+  if (!is_column(*filter.expressions[0]) || !(binding_of(*filter.expressions[0]) == mark_column)) {
+    return std::nullopt;
+  }
+
+  exists_edit edit;
+  edit.body      = &body;
+  edit.mark      = &mark;
+  edit.join_back = &join_back;
+  // Every row the filter keeps has a TRUE mark, so the constant stands in for the column.
+  // Removing the EXISTS filter exposes `body.expressions` to outer rows where EXISTS was false, so
+  // decline if any projection expression can throw.
+  for (std::size_t i = 0; i < body.expressions.size(); ++i) {
+    auto const& expression = *body.expressions[i];
+    if (is_column(expression) && binding_of(expression) == mark_column) {
+      edit.constants.emplace_back(
+        i, duckdb::make_uniq<duckdb::BoundConstantExpression>(duckdb::Value::BOOLEAN(true)));
+    } else if (std::ranges::any_of(flat::columns_read(expression),
+                                   [&](ColumnBinding read) { return read == mark_column; })) {
+      return std::nullopt;
+    }
+    if (flat::can_throw_after_expression_rewrite(expression, context)) { return std::nullopt; }
+  }
+
   // The aggregate's input, restricted to the keys by one `column = key` per key.
+  auto const policy = flat::throw_policy::reject_after_rewrite(context);
   flat::key_source source;
   source.dedup_ref = true;
   source.cte_index = parts->dedup->table_index;
-  if (subtree_can_throw_after_expression_rewrite(
-        *aggregate.children[0], context, parts->dedup->table_index)) {
+  flat::flat_tree sub;
+  if (!flat::flatten(*aggregate.children[0], sub, &source, policy) || !source.leaf) {
     return std::nullopt;
   }
-  flat::flat_tree sub;
-  if (!flat::flatten(*aggregate.children[0], sub, &source) || !source.leaf) { return std::nullopt; }
   auto const keys_leaf  = *source.leaf;
   auto const reads_keys = [&](Expression const& expression) {
     return std::ranges::any_of(flat::columns_read(expression), [&](ColumnBinding binding) {
@@ -428,55 +392,9 @@ std::optional<exists_edit> match_exists_twin(duckdb::ClientContext& context,
     joined[k] = true;
   }
 
-  // The CTE's rows: a projection of exactly the rows the EXISTS keeps.
-  if (cte.children[0]->type != LogicalOperatorType::LOGICAL_PROJECTION ||
-      cte.children[0]->children.size() != 1 ||
-      cte.children[0]->children[0]->type != LogicalOperatorType::LOGICAL_FILTER) {
-    return std::nullopt;
-  }
-  auto& body   = cte.children[0]->Cast<duckdb::LogicalProjection>();
-  auto& filter = body.children[0]->Cast<duckdb::LogicalFilter>();
-  if (filter.expressions.size() != 1 || !filter.projection_map.empty() ||
-      filter.children.size() != 1 ||
-      filter.children[0]->type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
-    return std::nullopt;
-  }
-  auto& mark = filter.children[0]->Cast<duckdb::LogicalComparisonJoin>();
-  if (mark.join_type != JoinType::MARK || mark.children.size() != 2 ||
-      mark.conditions.size() != keys || !mark.left_projection_map.empty() ||
-      !mark.right_projection_map.empty()) {
-    return std::nullopt;
-  }
-  ColumnBinding const mark_column(mark.mark_index, ProjectionIndex(0));
-  if (!is_column(*filter.expressions[0]) || !(binding_of(*filter.expressions[0]) == mark_column)) {
-    return std::nullopt;
-  }
-
-  exists_edit edit;
-  edit.body      = &body;
-  edit.mark      = &mark;
-  edit.join_back = &join_back;
-  // Every row the filter keeps has a TRUE mark, so the constant stands in for the column.
-  // Removing the EXISTS filter exposes `body.expressions` to outer rows where EXISTS was false, so
-  // decline if any projection expression can throw.
-  for (std::size_t i = 0; i < body.expressions.size(); ++i) {
-    auto const& expression = *body.expressions[i];
-    if (flat::can_throw_after_expression_rewrite(expression, context)) { return std::nullopt; }
-    if (is_column(expression) && binding_of(expression) == mark_column) {
-      edit.constants.emplace_back(
-        i, duckdb::make_uniq<duckdb::BoundConstantExpression>(duckdb::Value::BOOLEAN(true)));
-    } else if (std::ranges::any_of(flat::columns_read(expression),
-                                   [&](ColumnBinding read) { return read == mark_column; })) {
-      return std::nullopt;
-    }
-  }
-
   // The EXISTS correlates each key's column of the outer rows with one column of its own side.
-  if (subtree_can_throw_after_expression_rewrite(*mark.children[1], context)) {
-    return std::nullopt;
-  }
   flat::flat_tree exists;
-  if (!flat::flatten(*mark.children[1], exists, nullptr)) { return std::nullopt; }
+  if (!flat::flatten(*mark.children[1], exists, nullptr, policy)) { return std::nullopt; }
   std::vector<std::optional<ColumnBinding>> exists_key(keys);
   std::vector<bool> null_safe(keys, false);
   for (auto const& condition : mark.conditions) {
@@ -548,10 +466,7 @@ std::optional<exists_edit> match_exists_twin(duckdb::ClientContext& context,
     if (tested && key_of(*tested)) { continue; }
     sub_predicates.push_back(std::move(mapped));
   }
-  auto const matched = flat::match_predicates(context, exists_predicates, sub_predicates);
-  if (!matched || !std::ranges::all_of(*matched, [](auto const& m) { return m.has_value(); })) {
-    return std::nullopt;
-  }
+  if (!flat::same_predicates(context, exists_predicates, sub_predicates)) { return std::nullopt; }
   // The subquery matches keys with `=`, which no NULL satisfies. A null-safe EXISTS agrees only
   // when its own side has no NULL key to match a NULL outer key with.
   for (std::size_t k = 0; k < keys; ++k) {
@@ -561,7 +476,8 @@ std::optional<exists_edit> match_exists_twin(duckdb::ClientContext& context,
   // Without the EXISTS the CTE holds all of the outer side, so that side must still select rows
   // and, at the most rows its joins can produce, be small next to the subquery.
   flat::flat_tree outer;
-  if (!flat::flatten(*mark.children[0], outer, nullptr) || !has_selection(outer)) {
+  if (!flat::flatten(*mark.children[0], outer, nullptr, flat::throw_policy::ignore()) ||
+      !has_selection(outer)) {
     return std::nullopt;
   }
   auto const outer_rows = most_rows(outer, context);

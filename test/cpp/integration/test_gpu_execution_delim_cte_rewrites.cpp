@@ -17,6 +17,8 @@
 #include <absl/cleanup/cleanup.h>
 #include <catch.hpp>
 #include <duckdb.hpp>
+#include <duckdb/parser/parsed_data/create_scalar_function_info.hpp>
+#include <duckdb/planner/expression/bound_cast_expression.hpp>
 #include <unistd.h>
 #include <utils/gpu_execution_fixture.hpp>
 #include <utils/scoped_sirius_setting.hpp>
@@ -264,4 +266,90 @@ TEST_CASE_METHOD(sirius::test::GpuExecutionFixture,
   run_ok("EXPLAIN " + twin + ";");
   run_ok("CREATE TABLE totals_copy AS " + twin + ";");
   CHECK(replans() == before);
+}
+
+namespace {
+
+struct custom_cast_local_state final : duckdb::FunctionLocalState {
+  explicit custom_cast_local_state(int tag_p) : tag(tag_p) {}
+  int tag;
+};
+
+template <int Tag>
+duckdb::unique_ptr<duckdb::FunctionLocalState> init_custom_cast_state(
+  duckdb::CastLocalStateParameters&)
+{
+  return duckdb::make_uniq<custom_cast_local_state>(Tag);
+}
+
+bool execute_custom_cast(duckdb::Vector&,
+                         duckdb::Vector& result,
+                         duckdb::idx_t count,
+                         duckdb::CastParameters& params)
+{
+  auto const text = std::to_string(params.local_state->Cast<custom_cast_local_state>().tag);
+  for (duckdb::idx_t i = 0; i < count; ++i) {
+    result.SetValue(i, duckdb::Value(text));
+  }
+  return true;
+}
+
+template <int Tag>
+void register_stateful_cast_function(duckdb::ClientContext& context, char const* name)
+{
+  duckdb::ScalarFunction fn(
+    duckdb::Identifier(name), {duckdb::LogicalType::DOUBLE}, duckdb::LogicalType::VARCHAR, nullptr);
+  fn.SetBindExpressionCallback([](duckdb::FunctionBindExpressionInput& input) {
+    duckdb::BoundCastInfo cast_info(execute_custom_cast, nullptr, init_custom_cast_state<Tag>);
+    cast_info.SetStability(duckdb::FunctionStability::CONSISTENT);
+    return duckdb::BoundCastExpression::Create(
+      std::move(input.children[0]), duckdb::LogicalType::VARCHAR, std::move(cast_info));
+  });
+  duckdb::CreateScalarFunctionInfo info(std::move(fn));
+  context.RegisterFunction(info);
+}
+
+}  // namespace
+
+// Two custom casts sharing an execution callback with null cast data but distinct local-state
+// initializers must not compare equal and eliminate a distinguishing EXISTS predicate.
+TEST_CASE_METHOD(sirius::test::GpuExecutionFixture,
+                 "gpu_execution - custom casts with distinct local-state initializers preserve "
+                 "EXISTS",
+                 "[integration][gpu_execution][delim_cte_rewrites]")
+{
+  {
+    scoped_sirius_setting cpu_only(*con, "gpu_execution", false);
+    run_ok("SET delim_join_as_cte = true;");
+    run_ok("CREATE TABLE sm AS SELECT 1::INTEGER AS k, 5::INTEGER AS z;");
+    run_ok("CREATE TABLE bg AS SELECT 1::INTEGER AS k, 1::INTEGER AS v FROM range(100);");
+    run_ok("CHECKPOINT;");
+  }
+
+  register_stateful_cast_function<1>(*con->context, "format_one");
+  register_stateful_cast_function<2>(*con->context, "format_two");
+
+  std::string const query =
+    "SELECT s.k, "
+    "(SELECT max(b.v) FROM bg b WHERE b.k = s.k AND format_one(0.0e0) = '1') "
+    "FROM sm s "
+    "WHERE s.z = 5 "
+    "AND EXISTS (SELECT 1 FROM bg b WHERE b.k = s.k AND format_two(0.0e0) = '1')";
+
+  auto const expected = cpu_rows(*con, query);
+  REQUIRE(expected.empty());
+
+  scoped_sirius_setting gpu(*con, "gpu_execution", true);
+  for (bool const enabled : {false, true}) {
+    CAPTURE(enabled);
+    scoped_sirius_setting rule(*con, "enable_exists_from_aggregate", enabled);
+    auto const before = sirius::test::get_transparent_execution_stats(*con);
+    auto const result = con->Query(query);
+    REQUIRE(result);
+    if (result->HasError()) { UNSCOPED_INFO("query failed: " << result->GetError()); }
+    REQUIRE_FALSE(result->HasError());
+    sirius::test::require_transparent_execution_delta(
+      before, sirius::test::get_transparent_execution_stats(*con), 1, 0, 1);
+    CHECK(sirius::test::collect_rows(*result) == expected);
+  }
 }

@@ -89,8 +89,8 @@ unique_ptr<LogicalOperator>* region_root(unique_ptr<LogicalOperator>& child)
  * @brief Flatten the join region owned by @p owner when it is eligible for equal join sharing.
  *
  * Requires @p owner (from @c region_root) to join at least two @c flat::leaf_kind::scan leaves
- * whose predicates and columns @c flat::flatten expresses over leaf columns and where
- * @c flat::can_throw is @c false.
+ * whose predicates and columns @c flat::flatten expresses over leaf columns without throwing
+ * expressions (@c flat::throw_policy::reject).
  *
  * @param owner Pointer to the owning slot of the candidate join region root.
  * @return The flattened @c region, or @c std::nullopt if the join region is ineligible.
@@ -102,11 +102,11 @@ std::optional<region> region_at(unique_ptr<LogicalOperator>* owner)
   // kept region's evaluation. The other region may evaluate the same expression at another point
   // relative to a join that removes rows, such as after it, where a row that makes it throw (a
   // cast, a division) never reaches it
-  if (!flat::flatten(**owner, found.tree, nullptr) || found.tree.leaves.size() < 2 ||
-      !std::ranges::all_of(
-        found.tree.leaves,
-        [](flat::leaf const& leaf) { return leaf.kind == flat::leaf_kind::scan; }) ||
-      flat::can_throw(found.tree)) {
+  if (!flat::flatten(**owner, found.tree, nullptr, flat::throw_policy::reject()) ||
+      found.tree.leaves.size() < 2 ||
+      !std::ranges::all_of(found.tree.leaves, [](flat::leaf const& leaf) {
+        return leaf.kind == flat::leaf_kind::scan;
+      })) {
     return std::nullopt;
   }
   return found;

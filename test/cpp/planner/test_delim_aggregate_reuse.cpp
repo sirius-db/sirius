@@ -849,34 +849,25 @@ TEST_CASE_METHOD(delim_reuse_fixture,
   }
 
   // `1.0 / s.k = p.d` separates `+0.0` from `-0.0` even though `p.k = s.k` equates them, so
-  // reusing the outer rows would lose the `-0.0` group member. Both divisor `0.0` and `1.0` must
-  // decline.
-  for (char const* divisor : {"CAST('0.0' AS DOUBLE)", "1.0"}) {
-    CAPTURE(divisor);
-    std::string const query =
-      "SELECT s.k, s.x, "
-      "(SELECT max(t.x) FROM signed_s t WHERE t.k = p.k AND t.v / " +
-      std::string(divisor) +
-      " > 0) AS mx "
-      "FROM signed_s s, signed_p p "
-      "WHERE p.k = s.k AND p.f = 0 AND 1.0 / s.k = p.d AND s.v / " +
-      std::string(divisor) + " > 0";
-    check_rewrites(query, 0);
-  }
-
-  // Positive control: a plain equality on the DOUBLE key preserves uniform repetition per group.
-  for (char const* divisor : {"CAST('0.0' AS DOUBLE)", "1.0"}) {
-    CAPTURE(divisor);
-    std::string const query =
-      "SELECT s.k, s.x, "
-      "(SELECT max(t.x) FROM signed_s t WHERE t.k = p.k AND t.v / " +
-      std::string(divisor) +
-      " > 0) AS mx "
-      "FROM signed_s s, signed_p p "
-      "WHERE p.k = s.k AND p.f = 0 AND s.v / " +
-      std::string(divisor) + " > 0";
-    check_rewrites(query, 1);
-  }
+  // reusing the outer rows would lose the `-0.0` group member (0 rewrites). Without that
+  // nontrivial cross predicate, plain equality on the DOUBLE key preserves uniform repetition (1).
+  auto const [extra_predicate, divisor, expected] =
+    GENERATE(table<char const*, char const*, std::size_t>({
+      {"AND 1.0 / s.k = p.d ", "CAST('0.0' AS DOUBLE)", 0},
+      {"AND 1.0 / s.k = p.d ", "1.0", 0},
+      {"", "CAST('0.0' AS DOUBLE)", 1},
+      {"", "1.0", 1},
+    }));
+  CAPTURE(extra_predicate, divisor);
+  std::string const query =
+    "SELECT s.k, s.x, "
+    "(SELECT max(t.x) FROM signed_s t WHERE t.k = p.k AND t.v / " +
+    std::string(divisor) +
+    " > 0) AS mx "
+    "FROM signed_s s, signed_p p "
+    "WHERE p.k = s.k AND p.f = 0 " +
+    std::string(extra_predicate) + "AND s.v / " + std::string(divisor) + " > 0";
+  check_rewrites(query, expected);
 
   // Identity-preserving keys (BIGINT) still allow non-throwing nontrivial cross predicates over
   // the key (unlike DOUBLE, where a cross inequality or function over the key declines).

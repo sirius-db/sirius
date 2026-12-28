@@ -1055,3 +1055,58 @@ TEST_CASE_METHOD(scan_sharing_fixture,
     CHECK(sampled.read_view_captures == 0);
   }
 }
+
+TEST_CASE_METHOD(scan_sharing_fixture,
+                 "scan sharing charges hidden optional IN filter children against the budget",
+                 "[scan_sharing][plan]")
+{
+  // Both scans carry an optional IN hint whose inner predicate lives in bind data. Three deep
+  // copies (two scan filter conversions plus optional_filters_covered) fit at 100 values and
+  // exceed the 4,096-node budget at 1,500 and 2,100 values.
+  for (int const width : {100, 1500, 2100}) {
+    CAPTURE(width);
+    std::string list = "c_custkey IN (1";
+    for (int i = 1; i < width; ++i) {
+      list += "," + std::to_string(2 * i + 1);
+    }
+    list += ")";
+    auto const sql = "SELECT c_custkey, (SELECT max(c_custkey) FROM customer WHERE " + list +
+                     ") FROM customer WHERE " + list;
+    auto const plain = inspect(sql, false);
+    REQUIRE(plain.hinted_scans == 2);
+    auto const plan = inspect(sql);
+    CHECK(plan.rewrites == (width == 100 ? 1 : 0));
+  }
+}
+
+TEST_CASE_METHOD(scan_sharing_fixture,
+                 "scan sharing declines selective subqueries that add a variable-width scan "
+                 "column",
+                 "[scan_sharing][plan]")
+{
+  // Selective subquery over a VARCHAR column (c_phone) that the outer scan does not read: decline
+  // so the subquery keeps its own pruned scan instead of widening the full outer scan.
+  {
+    std::string const sql =
+      "SELECT c_custkey FROM customer WHERE c_acctbal > "
+      "(SELECT avg(length(c_phone)) FROM customer WHERE c_nationkey < 5)";
+    auto const plain = inspect(sql, false);
+    auto const plan  = inspect(sql);
+    CHECK(plan.rewrites == 0);
+    CHECK(plan.text == plain.text);
+  }
+
+  // Controls that still share:
+  // 1. No added condition (both scans already read all rows of c_phone).
+  CHECK(inspect("SELECT c_custkey FROM customer WHERE c_acctbal > "
+                "(SELECT avg(length(c_phone)) FROM customer)")
+          .rewrites == 1);
+  // 2. Outer scan already reads c_phone.
+  CHECK(inspect("SELECT c_custkey, c_phone FROM customer WHERE c_acctbal > "
+                "(SELECT avg(length(c_phone)) FROM customer WHERE c_nationkey < 5)")
+          .rewrites == 1);
+  // 3. Selective subquery over a fixed-width column only.
+  CHECK(inspect("SELECT c_custkey FROM customer WHERE c_acctbal > "
+                "(SELECT avg(c_acctbal) FROM customer WHERE c_nationkey < 5)")
+          .rewrites == 1);
+}

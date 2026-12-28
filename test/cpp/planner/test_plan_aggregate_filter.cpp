@@ -192,6 +192,14 @@ void visit_aggregates(LogicalOperator& op,
   }
 }
 
+uint32_t aggregate_argument_slot(sirius::ast::node const& node)
+{
+  return node.get<sirius::ast::aggregate>()
+    .arguments()[0]
+    ->get<sirius::ast::reference>()
+    .column_index;
+}
+
 duckdb::unique_ptr<Expression> synthetic_abs(duckdb::unique_ptr<Expression> child,
                                              FunctionStability stability,
                                              bool ordered)
@@ -476,10 +484,7 @@ TEST_CASE_METHOD(plan_aggregate_filter_fixture,
   auto const& aggs = aggregate->Cast<sirius::op::sirius_physical_ungrouped_aggregate>().aggregates;
   std::vector<uint32_t> indices;
   for (auto const& agg : aggs) {
-    indices.push_back(agg->get<sirius::ast::aggregate>()
-                        .arguments()[0]
-                        ->get<sirius::ast::reference>()
-                        .column_index);
+    indices.push_back(aggregate_argument_slot(*agg));
   }
   CHECK(indices == std::vector<uint32_t>{0, 1, 2, 3, 3, 4});
 }
@@ -502,17 +507,7 @@ TEST_CASE_METHOD(plan_aggregate_filter_fixture,
   CHECK(count_case_entries(projection->Cast<sirius::op::sirius_physical_projection>()) == 2);
   auto const& aggs = aggregate->Cast<sirius::op::sirius_physical_ungrouped_aggregate>().aggregates;
   REQUIRE(aggs.size() == 2);
-  auto const first_slot = aggs[0]
-                            ->get<sirius::ast::aggregate>()
-                            .arguments()[0]
-                            ->get<sirius::ast::reference>()
-                            .column_index;
-  auto const second_slot = aggs[1]
-                             ->get<sirius::ast::aggregate>()
-                             .arguments()[0]
-                             ->get<sirius::ast::reference>()
-                             .column_index;
-  CHECK(first_slot != second_slot);
+  CHECK(aggregate_argument_slot(*aggs[0]) != aggregate_argument_slot(*aggs[1]));
 
   auto predicates_plan = generate_sirius_plan(
     *con,
@@ -555,15 +550,7 @@ TEST_CASE_METHOD(plan_aggregate_filter_fixture,
 
   auto const& aggs = aggregate->Cast<sirius::op::sirius_physical_ungrouped_aggregate>().aggregates;
   REQUIRE(aggs.size() == 2);
-  CHECK(aggs[0]
-          ->get<sirius::ast::aggregate>()
-          .arguments()[0]
-          ->get<sirius::ast::reference>()
-          .column_index != aggs[1]
-                             ->get<sirius::ast::aggregate>()
-                             .arguments()[0]
-                             ->get<sirius::ast::reference>()
-                             .column_index);
+  CHECK(aggregate_argument_slot(*aggs[0]) != aggregate_argument_slot(*aggs[1]));
 }
 
 TEST_CASE_METHOD(plan_aggregate_filter_fixture,
@@ -630,11 +617,7 @@ TEST_CASE_METHOD(plan_aggregate_filter_fixture,
         aggregate->Cast<sirius::op::sirius_physical_ungrouped_aggregate>().aggregates;
       REQUIRE(aggs.size() == 8);
       for (std::size_t i = 0; i < aggs.size(); ++i) {
-        CHECK(aggs[i]
-                ->get<sirius::ast::aggregate>()
-                .arguments()[0]
-                ->get<sirius::ast::reference>()
-                .column_index == i);
+        CHECK(aggregate_argument_slot(*aggs[i]) == i);
       }
       CHECK(aggs[2]->get<sirius::ast::aggregate>().function() == sirius::aggregate_id::count);
     }
@@ -778,15 +761,7 @@ TEST_CASE_METHOD(plan_aggregate_filter_fixture,
       auto const& aggs =
         aggregate->Cast<sirius::op::sirius_physical_ungrouped_aggregate>().aggregates;
       REQUIRE(aggs.size() == 2);
-      CHECK(aggs[0]
-              ->get<sirius::ast::aggregate>()
-              .arguments()[0]
-              ->get<sirius::ast::reference>()
-              .column_index != aggs[1]
-                                 ->get<sirius::ast::aggregate>()
-                                 .arguments()[0]
-                                 ->get<sirius::ast::reference>()
-                                 .column_index);
+      CHECK(aggregate_argument_slot(*aggs[0]) != aggregate_argument_slot(*aggs[1]));
     }
   }
 }
@@ -813,15 +788,7 @@ TEST_CASE_METHOD(plan_aggregate_filter_fixture,
     auto const& aggs =
       aggregate->Cast<sirius::op::sirius_physical_ungrouped_aggregate>().aggregates;
     REQUIRE(aggs.size() == 2);
-    CHECK(aggs[0]
-            ->get<sirius::ast::aggregate>()
-            .arguments()[0]
-            ->get<sirius::ast::reference>()
-            .column_index == aggs[1]
-                               ->get<sirius::ast::aggregate>()
-                               .arguments()[0]
-                               ->get<sirius::ast::reference>()
-                               .column_index);
+    CHECK(aggregate_argument_slot(*aggs[0]) == aggregate_argument_slot(*aggs[1]));
   }
 }
 
@@ -879,10 +846,7 @@ TEST_CASE_METHOD(plan_aggregate_filter_fixture,
   REQUIRE(aggs.size() == 2);
   for (auto const& agg : aggs) {
     CHECK(agg->get<sirius::ast::aggregate>().function() == sirius::aggregate_id::count);
-    CHECK(agg->get<sirius::ast::aggregate>()
-            .arguments()[0]
-            ->get<sirius::ast::reference>()
-            .column_index == 0);
+    CHECK(aggregate_argument_slot(*agg) == 0);
   }
 }
 
@@ -927,4 +891,86 @@ TEST_CASE_METHOD(
                                          "SELECT val, first(id ORDER BY random()), "
                                          "first(val ORDER BY random()) FROM events GROUP BY val"),
                     duckdb::NotImplementedException);
+}
+
+TEST_CASE_METHOD(
+  plan_aggregate_filter_fixture,
+  "aggregate filter - wide distinct and repeated FILTER masks preserve exact deduplication",
+  "[aggregate_filter][isolated_context]")
+{
+  auto make_wide_sql = [](std::size_t width) {
+    std::string sql = "SELECT ";
+    for (std::size_t i = 0; i < width; ++i) {
+      if (i > 0) { sql += ", "; }
+      sql += "count(*) FILTER (WHERE id = " + std::to_string(i) + ")";
+    }
+    sql += " FROM events";
+    return sql;
+  };
+
+  for (std::size_t const width : {std::size_t{64}, std::size_t{256}}) {
+    CAPTURE(width);
+    auto const sql     = make_wide_sql(width);
+    auto distinct_plan = generate_sirius_plan(*con, sql);
+    auto* distinct_agg =
+      find_first(distinct_plan.get(), SiriusPhysicalOperatorType::UNGROUPED_AGGREGATE);
+    REQUIRE(distinct_agg != nullptr);
+    auto const& distinct_aggs =
+      distinct_agg->Cast<sirius::op::sirius_physical_ungrouped_aggregate>().aggregates;
+    REQUIRE(distinct_aggs.size() == width);
+    auto* distinct_proj = find_first(distinct_agg, SiriusPhysicalOperatorType::PROJECTION);
+    REQUIRE(distinct_proj != nullptr);
+    CHECK(count_case_entries(distinct_proj->Cast<sirius::op::sirius_physical_projection>()) ==
+          width);
+
+    // Keep all width binder slots via distinct constants, then copy the first filter across them
+    // at the Sirius extraction boundary so DuckDB's binder does not intern them into one slot.
+    auto repeated_plan = generate_sirius_plan(*con, sql, [](LogicalOperator& root) {
+      duckdb::unique_ptr<Expression> filter;
+      visit_aggregates(root, [&](BoundAggregateExpression& agg) {
+        REQUIRE(agg.GetChildren().empty());
+        REQUIRE(agg.GetFilter());
+        if (!filter) { filter = agg.GetFilter()->Copy(); }
+        agg.GetFilterMutable() = filter->Copy();
+      });
+    });
+    auto* repeated_agg =
+      find_first(repeated_plan.get(), SiriusPhysicalOperatorType::UNGROUPED_AGGREGATE);
+    REQUIRE(repeated_agg != nullptr);
+    auto const& repeated_aggs =
+      repeated_agg->Cast<sirius::op::sirius_physical_ungrouped_aggregate>().aggregates;
+    REQUIRE(repeated_aggs.size() == width);
+    for (auto const& agg : repeated_aggs) {
+      CHECK(agg->get<sirius::ast::aggregate>().function() == sirius::aggregate_id::count);
+      CHECK(aggregate_argument_slot(*agg) == 0);
+    }
+    auto* repeated_proj = find_first(repeated_agg, SiriusPhysicalOperatorType::PROJECTION);
+    REQUIRE(repeated_proj != nullptr);
+    CHECK(count_case_entries(repeated_proj->Cast<sirius::op::sirius_physical_projection>()) == 1);
+  }
+
+  // Ambiguous constants (+0.0 vs -0.0) in FILTER predicates must not be merged into one mask (use
+  // distinct aggregates so DuckDB's binder retains both filter expressions into Sirius's table).
+  auto ambiguous_zero_plan =
+    generate_sirius_plan(*con,
+                         "SELECT sum(val) FILTER (WHERE id::DOUBLE / '0.0'::DOUBLE > 0), "
+                         "max(val) FILTER (WHERE id::DOUBLE / '-0.0'::DOUBLE > 0) FROM events");
+  auto* zero_agg =
+    find_first(ambiguous_zero_plan.get(), SiriusPhysicalOperatorType::UNGROUPED_AGGREGATE);
+  REQUIRE(zero_agg != nullptr);
+  auto* zero_proj = find_first(zero_agg, SiriusPhysicalOperatorType::PROJECTION);
+  REQUIRE(zero_proj != nullptr);
+  CHECK(count_case_entries(zero_proj->Cast<sirius::op::sirius_physical_projection>()) == 2);
+
+  // Identical +0.0 FILTER masks across two aggregates still share one CASE entry.
+  auto same_zero_plan =
+    generate_sirius_plan(*con,
+                         "SELECT sum(val) FILTER (WHERE id::DOUBLE / '0.0'::DOUBLE > 0), "
+                         "max(val) FILTER (WHERE id::DOUBLE / '0.0'::DOUBLE > 0) FROM events");
+  auto* same_agg =
+    find_first(same_zero_plan.get(), SiriusPhysicalOperatorType::UNGROUPED_AGGREGATE);
+  REQUIRE(same_agg != nullptr);
+  auto* same_proj = find_first(same_agg, SiriusPhysicalOperatorType::PROJECTION);
+  REQUIRE(same_proj != nullptr);
+  CHECK(count_case_entries(same_proj->Cast<sirius::op::sirius_physical_projection>()) == 1);
 }

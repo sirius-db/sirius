@@ -389,11 +389,11 @@ struct same_rows_proof {
                                                              LogicalOperator& t)
 {
   same_rows_proof proof;
-  if (!flat::flatten(l, proof.l, nullptr) || !flat::flatten(t, proof.t, nullptr)) {
+  // Removing L must preserve errors from its projections and predicates; T stays in place.
+  if (!flat::flatten(l, proof.l, nullptr, flat::throw_policy::reject()) ||
+      !flat::flatten(t, proof.t, nullptr, flat::throw_policy::ignore())) {
     return std::nullopt;
   }
-  // Removing L must preserve errors from its projections and predicates.
-  if (flat::can_throw(proof.l)) { return std::nullopt; }
   auto leaf_of = flat::same_relation(context, proof.t, proof.l);
   if (!leaf_of) { return std::nullopt; }
   proof.t_leaf_of = std::move(*leaf_of);

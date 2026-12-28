@@ -492,3 +492,82 @@ TEST_CASE_METHOD(
   CHECK(cpu_rows(query) == std::vector<std::vector<std::string>>{{"1", "true"}, {"2", "true"}});
   compare_shared_and_not(query, sirius::test::scan_sharing_expectation::not_shared);
 }
+
+TEST_CASE_METHOD(ScanSharingFixture,
+                 "gpu_execution scan sharing declines filtered checked arithmetic that would "
+                 "overflow on outer rows",
+                 "[integration][gpu_execution][scan_sharing]")
+{
+  // Row (9223372036854775807) is filtered out by `x < 100` in the subquery; sharing the scan with
+  // an eager aggregate FILTER mask over `x + 1` or `x * 2` would raise INT64 overflow on that row.
+  run_ok("CREATE TABLE t (x BIGINT)");
+  run_ok("INSERT INTO t VALUES (1), (2), (9223372036854775807)");
+  run_ok("CHECKPOINT");
+
+  std::string const add_query =
+    "SELECT x, (SELECT max(x + 1) FROM t WHERE x < 100) AS m FROM t ORDER BY x";
+  CHECK(cpu_rows(add_query) == std::vector<std::vector<std::string>>{
+                                 {"1", "3"}, {"2", "3"}, {"9223372036854775807", "3"}});
+  compare_shared_and_not(add_query, sirius::test::scan_sharing_expectation::not_shared);
+
+  std::string const mul_query =
+    "SELECT x, (SELECT max(x * 2) FROM t WHERE x < 100) AS m FROM t ORDER BY x";
+  CHECK(cpu_rows(mul_query) == std::vector<std::vector<std::string>>{
+                                 {"1", "4"}, {"2", "4"}, {"9223372036854775807", "4"}});
+  compare_shared_and_not(mul_query, sirius::test::scan_sharing_expectation::not_shared);
+}
+
+TEST_CASE_METHOD(ScanSharingFixture,
+                 "gpu_execution scan sharing preserves overflow in projected ABS under CASE",
+                 "[integration][gpu_execution][scan_sharing]")
+{
+  run_ok("CREATE TABLE t (k INTEGER, v INTEGER)");
+  run_ok("INSERT INTO t VALUES (1, 7), (2, -2147483648), (3, -3)");
+  run_ok("CHECKPOINT");
+
+  // Projected `abs(v)` evaluates eagerly before CASE and must raise INT32 overflow on row 2
+  // rather than being inlined inside CASE (which would skip row 2 and return 10).
+  std::string const projected =
+    "SELECT k, (SELECT sum(CASE WHEN k <> 2 THEN mag ELSE 0 END) "
+    "FROM (SELECT k, abs(v) AS mag FROM t) p) FROM t";
+  auto const before = shares();
+  for (bool const fallback_enabled : {false, true}) {
+    sirius::test::scoped_sirius_setting fallback{*con, "enable_duckdb_fallback", fallback_enabled};
+    for (bool const sharing_enabled : {false, true}) {
+      CAPTURE(fallback_enabled, sharing_enabled);
+      sirius::test::scoped_sirius_setting sharing{
+        *con, "enable_scalar_subquery_scan_sharing", sharing_enabled};
+      auto result = con->Query(projected);
+      REQUIRE(result);
+      REQUIRE(result->HasError());
+      CHECK(shares() == before);
+    }
+  }
+
+  // Writing `abs(v)` directly inside CASE skips row 2 and produces 10 for every row.
+  std::string const inline_case =
+    "SELECT k, (SELECT sum(CASE WHEN k <> 2 THEN abs(v) ELSE 0 END) FROM t) FROM t ORDER BY k";
+  CHECK(cpu_rows(inline_case) ==
+        std::vector<std::vector<std::string>>{{"1", "10"}, {"2", "10"}, {"3", "10"}});
+  compare_shared_and_not(inline_case, sirius::test::scan_sharing_expectation::shared);
+}
+
+TEST_CASE_METHOD(
+  ScanSharingFixture,
+  "gpu_execution scan sharing preserves distinct signed-zero literal aggregate inputs",
+  "[integration][gpu_execution][scan_sharing]")
+{
+  run_ok("CREATE TABLE z (k INTEGER, x INTEGER)");
+  run_ok("INSERT INTO z VALUES (1, -1), (2, 0), (3, 1), (4, 2), (5, 3)");
+  run_ok("CHECKPOINT");
+
+  // `1e0 / min(0e0) = 1e0 / max('-0'::DOUBLE)` evaluates `+inf = -inf` (false); generated FILTER
+  // masks on `x > 0` must not merge `+0.0` and `-0.0` into one projected CASE column.
+  std::string const query =
+    "SELECT k, (SELECT 1e0 / min(0e0) = 1e0 / max('-0'::DOUBLE) FROM z WHERE x > 0) "
+    "FROM z ORDER BY k";
+  CHECK(cpu_rows(query) ==
+        std::vector<std::vector<std::string>>{
+          {"1", "false"}, {"2", "false"}, {"3", "false"}, {"4", "false"}, {"5", "false"}});
+  compare_shared_and_not(query, sirius::test::scan_sharing_expectation::shared);
+}

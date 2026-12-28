@@ -17,18 +17,15 @@
 #include "planner/sirius_plan_flat_tree.hpp"
 
 #include "duckdb/common/enums/optimizer_type.hpp"
-#include "duckdb/function/lambda_functions.hpp"
 #include "duckdb/main/client_context.hpp"
-#include "duckdb/main/config.hpp"
-#include "duckdb/main/settings.hpp"
 #include "duckdb/optimizer/expression_rewriter.hpp"
+#include "duckdb/optimizer/optimizer.hpp"
 #include "duckdb/optimizer/rule/comparison_simplification.hpp"
 #include "duckdb/optimizer/rule/constant_folding.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression/bound_comparison_expression.hpp"
 #include "duckdb/planner/expression/bound_conjunction_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
-#include "duckdb/planner/expression/bound_lambda_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/filter/expression_filter.hpp"
 #include "duckdb/planner/operator/logical_aggregate.hpp"
@@ -59,6 +56,24 @@ using duckdb::LogicalType;
 using duckdb::ProjectionIndex;
 using duckdb::TableIndex;
 using duckdb::unique_ptr;
+
+bool throw_policy::rejects(Expression const& expression) const
+{
+  switch (mode_) {
+    case mode::ignore: return false;
+    case mode::reject: return can_throw(expression);
+    case mode::reject_after_rewrite:
+      return can_throw_after_expression_rewrite(expression, *context_);
+  }
+  return true;
+}
+
+bool throw_policy::rejects_scan_filter(Expression const& filter) const
+{
+  // DuckDB's ExpressionRewriter does not visit LogicalGet::table_filters, so check them as written
+  // under both rejecting modes.
+  return mode_ != mode::ignore && can_throw(filter);
+}
 
 unique_ptr<Expression> column(LogicalType const& type, ColumnBinding binding)
 {
@@ -142,26 +157,37 @@ void add_terms(unique_ptr<Expression> filter,
   }
 }
 
+enum class scan_result : std::uint8_t { added, opaque, rejected };
+
 /// A scan as a leaf, its pushed-down filters as predicates and its optional filters on the leaf.
-/// False when a column or filter is not a plain base column, leaving the scan to be an opaque leaf.
-bool add_scan(duckdb::LogicalGet& get, flat_tree& tree)
+/// Returns `opaque` when a column or filter is not a plain base column, leaving the scan to be an
+/// opaque leaf, and `rejected` when a flattenable scan carries a filter rejected by @p policy.
+scan_result add_scan(duckdb::LogicalGet& get, flat_tree& tree, throw_policy policy)
 {
-  if (!get.children.empty() || get.table_filters.HasMultiColumnFilters()) { return false; }
+  if (!get.children.empty() || get.table_filters.HasMultiColumnFilters()) {
+    return scan_result::opaque;
+  }
   auto const id       = tree.leaves.size();
   auto const bindings = get.GetColumnBindings();
   std::vector<std::pair<ColumnBinding, unique_ptr<Expression>>> columns;
   for (auto const& binding : bindings) {
     auto const base = base_column(get, binding.column_index);
-    if (!base) { return false; }
+    if (!base) { return scan_result::opaque; }
     columns.emplace_back(binding, column(get.returned_types[*base], canonical(id, *base)));
+  }
+  std::vector<std::pair<duckdb::idx_t, duckdb::TableFilter const*>> table_filters;
+  for (auto const& entry : get.table_filters) {
+    auto const base = base_column(get, entry.GetIndex().GetIndex());
+    if (!base) { return scan_result::opaque; }
+    table_filters.emplace_back(*base, &entry.Filter());
   }
   std::vector<unique_ptr<Expression>> filters;
   std::vector<unique_ptr<Expression>> optional_filters;
-  for (auto const& entry : get.table_filters) {
-    auto const base = base_column(get, entry.GetIndex().GetIndex());
-    if (!base) { return false; }
-    auto const tested = column(get.returned_types[*base], canonical(id, *base));
-    add_terms(entry.Filter().ToExpression(*tested), filters, optional_filters);
+  for (auto const& [base, table_filter] : table_filters) {
+    auto const tested = column(get.returned_types[base], canonical(id, base));
+    auto filter       = table_filter->ToExpression(*tested);
+    if (policy.rejects_scan_filter(*filter)) { return scan_result::rejected; }
+    add_terms(std::move(filter), filters, optional_filters);
   }
   tree.leaves.push_back({leaf_kind::scan, &get, std::move(optional_filters)});
   for (auto& [binding, value] : columns) {
@@ -170,7 +196,7 @@ bool add_scan(duckdb::LogicalGet& get, flat_tree& tree)
   for (auto& filter : filters) {
     tree.predicates.push_back(std::move(filter));
   }
-  return true;
+  return scan_result::added;
 }
 
 /// A scan of a materialized CTE as a leaf: every scan of one CTE reads the same rows.
@@ -186,10 +212,11 @@ bool add_cte_ref(duckdb::LogicalCTERef& ref, flat_tree& tree)
   return true;
 }
 
-bool add_conditions(duckdb::LogicalComparisonJoin const& join, flat_tree& tree)
+bool add_conditions(duckdb::LogicalComparisonJoin const& join, flat_tree& tree, throw_policy policy)
 {
   for (auto const& condition : join.conditions) {
     if (!condition.IsComparison()) { return false; }
+    if (policy.rejects(condition.GetLHS()) || policy.rejects(condition.GetRHS())) { return false; }
     auto lhs = resolve(condition.GetLHS(), tree);
     auto rhs = resolve(condition.GetRHS(), tree);
     if (!lhs || !rhs) { return false; }
@@ -267,19 +294,25 @@ std::size_t add_keys(flat_tree& tree, key_source& keys, LogicalOperator& op)
 
 }  // namespace
 
-/// Flatten @p op into @p tree. Operators other than inner joins, cross products, filters,
-/// projections, scans and (with @p keys) the key source become opaque leaves. False when a
-/// predicate or column cannot be expressed over the leaves.
-bool flatten(LogicalOperator& op, flat_tree& tree, key_source* keys)
+bool flatten(LogicalOperator& op, flat_tree& tree, key_source* keys, throw_policy policy)
 {
   switch (op.type) {
     case LogicalOperatorType::LOGICAL_GET:
-      return add_scan(op.Cast<duckdb::LogicalGet>(), tree) || add_opaque(op, tree);
+      switch (add_scan(op.Cast<duckdb::LogicalGet>(), tree, policy)) {
+        case scan_result::added: return true;
+        case scan_result::opaque: return add_opaque(op, tree);
+        case scan_result::rejected: return false;
+      }
+      return false;
     case LogicalOperatorType::LOGICAL_CTE_REF:
       return add_cte_ref(op.Cast<duckdb::LogicalCTERef>(), tree) || add_opaque(op, tree);
     case LogicalOperatorType::LOGICAL_PROJECTION: {
-      if (!flatten(*op.children[0], tree, keys)) { return false; }
       auto const& projection = op.Cast<duckdb::LogicalProjection>();
+      if (std::ranges::any_of(projection.expressions,
+                              [&](auto const& expr) { return policy.rejects(*expr); })) {
+        return false;
+      }
+      if (!flatten(*op.children[0], tree, keys, policy)) { return false; }
       for (std::size_t i = 0; i < projection.expressions.size(); ++i) {
         auto value = resolve(*projection.expressions[i], tree);
         if (!value) { return false; }
@@ -288,7 +321,11 @@ bool flatten(LogicalOperator& op, flat_tree& tree, key_source* keys)
       return true;
     }
     case LogicalOperatorType::LOGICAL_FILTER: {
-      if (!flatten(*op.children[0], tree, keys)) { return false; }
+      if (std::ranges::any_of(op.expressions,
+                              [&](auto const& expr) { return policy.rejects(*expr); })) {
+        return false;
+      }
+      if (!flatten(*op.children[0], tree, keys, policy)) { return false; }
       for (auto const& expression : op.expressions) {
         auto predicate = resolve(*expression, tree);
         if (!predicate) { return false; }
@@ -297,7 +334,8 @@ bool flatten(LogicalOperator& op, flat_tree& tree, key_source* keys)
       return true;
     }
     case LogicalOperatorType::LOGICAL_CROSS_PRODUCT:
-      return flatten(*op.children[0], tree, keys) && flatten(*op.children[1], tree, keys);
+      return flatten(*op.children[0], tree, keys, policy) &&
+             flatten(*op.children[1], tree, keys, policy);
     case LogicalOperatorType::LOGICAL_COMPARISON_JOIN: {
       auto& join = op.Cast<duckdb::LogicalComparisonJoin>();
       if (keys && keys->cte &&
@@ -305,14 +343,15 @@ bool flatten(LogicalOperator& op, flat_tree& tree, key_source* keys)
            join.join_type == duckdb::JoinType::RIGHT_SEMI)) {
         auto const key_child = join.join_type == duckdb::JoinType::SEMI ? 1 : 0;
         if (auto distinct = match_distinct_cte_column(*join.children[key_child])) {
-          if (keys->leaf || !flatten(*join.children[1 - key_child], tree, keys) || keys->leaf) {
+          if (keys->leaf || !flatten(*join.children[1 - key_child], tree, keys, policy) ||
+              keys->leaf) {
             return false;
           }
           auto const id                  = add_keys(tree, *keys, *join.children[key_child]);
           keys->cte_index                = distinct->cte;
           keys->cte_column               = distinct->column;
           tree.columns[distinct->output] = column(distinct->type, canonical(id, 0));
-          return add_conditions(join, tree);
+          return add_conditions(join, tree, policy);
         }
       }
       if (keys && keys->dedup_ref && join.join_type == duckdb::JoinType::SEMI &&
@@ -320,18 +359,20 @@ bool flatten(LogicalOperator& op, flat_tree& tree, key_source* keys)
         auto const& ref = join.children[1]->Cast<duckdb::LogicalCTERef>();
         if (keys->cte_index && ref.cte_index == *keys->cte_index && !ref.is_recurring &&
             ref.correlated_columns == 0) {
-          if (keys->leaf || !flatten(*join.children[0], tree, keys) || keys->leaf) { return false; }
+          if (keys->leaf || !flatten(*join.children[0], tree, keys, policy) || keys->leaf) {
+            return false;
+          }
           auto const id = add_keys(tree, *keys, *join.children[1]);
           for (std::size_t i = 0; i < ref.chunk_types.size(); ++i) {
             tree.columns[ColumnBinding(ref.table_index, ProjectionIndex(i))] =
               column(ref.chunk_types[i], canonical(id, i));
           }
-          return add_conditions(join, tree);
+          return add_conditions(join, tree, policy);
         }
       }
       if (join.join_type != duckdb::JoinType::INNER) { return add_opaque(op, tree); }
-      return flatten(*op.children[0], tree, keys) && flatten(*op.children[1], tree, keys) &&
-             add_conditions(join, tree);
+      return flatten(*op.children[0], tree, keys, policy) &&
+             flatten(*op.children[1], tree, keys, policy) && add_conditions(join, tree, policy);
     }
     default: return add_opaque(op, tree);
   }
@@ -416,35 +457,6 @@ std::vector<ColumnBinding> columns_read(Expression const& expression)
       read.push_back(binding_of(ref));
     });
   return read;
-}
-
-bool visit_lambda_children(Expression const& expression,
-                           absl::FunctionRef<bool(Expression const&)> visit)
-{
-  switch (expression.GetExpressionClass()) {
-    case ExpressionClass::BOUND_LAMBDA: {
-      // DuckDB's expression iterator does not enter a lambda, though equality and copy traverse
-      // both its body and its captures.
-      auto const& lambda = expression.Cast<duckdb::BoundLambdaExpression>();
-      return visit(*lambda.LambdaExpr()) &&
-             std::ranges::all_of(lambda.Captures(),
-                                 [&](auto const& capture) { return visit(*capture); });
-    }
-    case ExpressionClass::BOUND_FUNCTION: {
-      // A lambda function also keeps its body in its bind data. In this DuckDB the function's
-      // `BoundLambdaExpression` child holds the same body, so this is a defensive fallback for a
-      // plan whose lambda lives only in bind data.
-      auto const& function = expression.Cast<duckdb::BoundFunctionExpression>();
-      auto const* lambda =
-        dynamic_cast<duckdb::LambdaFunctionData const*>(function.BindInfo().get());
-      if (lambda != nullptr) {
-        auto const body = lambda->GetLambdaExpression();
-        if (body && !visit(*body)) { return false; }
-      }
-      return true;
-    }
-    default: return true;
-  }
 }
 
 std::optional<column_equality_match> column_equality(Expression const& predicate)
@@ -536,25 +548,6 @@ equality_classes classes_of(std::span<std::pair<ColumnBinding, ColumnBinding> co
   return classes;
 }
 
-/**
- * @brief Determine whether @p a and @p b pair up one to one under @c same_predicate.
- *
- * A predicate repeated in one list must appear at least as often in the other, which is stricter
- * than set equivalence but always sound. Delegates pairing to @c match_predicates.
- *
- * @param context DuckDB client context whose host system catalog validates built-in comparisons.
- * @param a       First list of borrowed predicate expressions.
- * @param b       Second list of borrowed predicate expressions.
- * @return @c true if @p a and @p b have the same length and pair up one to one under
- *         @c same_predicate; @c false otherwise.
- */
-bool same_multiset(duckdb::ClientContext& context,
-                   std::span<Expression const* const> a,
-                   std::span<Expression const* const> b)
-{
-  return a.size() == b.size() && match_predicates(context, a, b).has_value();
-}
-
 /// For each leaf of @p b, the one leaf of @p a reading the same rows, when that is a bijection of
 /// scans.
 std::optional<std::vector<std::size_t>> match_leaves(duckdb::ClientContext& context,
@@ -605,7 +598,7 @@ std::optional<std::vector<std::size_t>> same_relation(duckdb::ClientContext& con
   auto classes_a     = classes_of(split_a.equalities);
   auto classes_b     = classes_of(split_b.equalities);
   if (!implied_by(split_a.equalities, classes_b) || !implied_by(split_b.equalities, classes_a) ||
-      !same_multiset(context, split_a.others, split_b.others)) {
+      !same_predicates(context, split_a.others, split_b.others)) {
     return std::nullopt;
   }
   return leaf_of;
@@ -653,49 +646,8 @@ bool optional_filters_covered(duckdb::ClientContext& context,
 namespace {
 
 /**
- * @brief Visit every child expression that @c duckdb::ExpressionIterator::EnumerateChildren skips.
- *
- * Traverses lambda bodies and captures via @c visit_lambda_children as well as the inner condition
- * held in an optional scan filter via @c duckdb::ExpressionFilter::GetOptionalFilterChild.
- *
- * @param expression Bound expression to inspect for hidden children.
- * @param visit      Callback invoked on each hidden child; returning @c false stops traversal.
- * @return @c true if every visited hidden child returned @c true; @c false if @p visit stopped
- *         early.
- */
-[[nodiscard]] bool visit_hidden_children(Expression const& expression,
-                                         absl::FunctionRef<bool(Expression const&)> visit)
-{
-  if (!visit_lambda_children(expression, visit)) { return false; }
-  // An optional filter keeps its condition in bind data.
-  if (auto const optional_child = duckdb::ExpressionFilter::GetOptionalFilterChild(expression);
-      optional_child && !visit(*optional_child)) {
-    return false;
-  }
-  return true;
-}
-
-/**
- * @brief Determine whether @c duckdb::OptimizerType::EXPRESSION_REWRITER is enabled for @p context.
- *
- * @param context DuckDB client context to query.
- * @return @c true if @c duckdb::EnableOptimizerSetting and
- *         @c duckdb::OptimizerType::EXPRESSION_REWRITER are both enabled; @c false otherwise.
- */
-[[nodiscard]] bool expression_rewriter_enabled(duckdb::ClientContext const& context)
-{
-  auto const& disabled = duckdb::DBConfig::GetConfig(context).options.disabled_optimizers;
-  return duckdb::Settings::Get<duckdb::EnableOptimizerSetting>(context) &&
-         !disabled.contains(duckdb::OptimizerType::EXPRESSION_REWRITER);
-}
-
-/**
  * @brief Simplify a copy of @p expression inside a throwaway @c duckdb::LogicalProjection using
  *        @c duckdb::ConstantFoldingRule and @c duckdb::ComparisonSimplificationRule.
- *
- * @param expression Bound expression to simplify on a copy.
- * @param context    DuckDB client context used by the rewrite rules.
- * @return Simplified copy of @p expression.
  */
 [[nodiscard]] unique_ptr<Expression> simplify_copy(Expression const& expression,
                                                    duckdb::ClientContext& context)
@@ -712,47 +664,13 @@ namespace {
 
 }  // namespace
 
-bool can_throw(Expression const& expression)
-{
-  // Call Expression::CanThrow once per root rather than on every enumerated child (which would be
-  // O(N^2) because Expression::CanThrow already walks EnumerateChildren), then scan for hidden
-  // subtrees it skips.
-  if (expression.CanThrow()) { return true; }
-  bool found       = false;
-  auto const check = [&](Expression const& child) {
-    if (can_throw(child)) {
-      found = true;
-      return false;
-    }
-    return true;
-  };
-  auto const walk = [&](auto const& self, Expression const& node) -> void {
-    if (found || !visit_hidden_children(node, check)) { return; }
-    duckdb::ExpressionIterator::EnumerateChildren(
-      node, [&](Expression const& child) { self(self, child); });
-  };
-  walk(walk, expression);
-  return found;
-}
-
-bool can_throw(flat_tree const& tree)
-{
-  auto const throws = [](unique_ptr<Expression> const& expression) {
-    return can_throw(*expression);
-  };
-  return std::ranges::any_of(tree.predicates, throws) ||
-         std::ranges::any_of(tree.columns,
-                             [&](auto const& column) { return throws(column.second); }) ||
-         std::ranges::any_of(tree.leaves, [&](leaf const& l) {
-           return std::ranges::any_of(l.optional_filters, throws);
-         });
-}
-
 bool can_throw_after_expression_rewrite(Expression const& expression,
                                         duckdb::ClientContext& context)
 {
   if (!can_throw(expression)) { return false; }
-  if (!expression_rewriter_enabled(context)) { return true; }
+  if (duckdb::Optimizer::OptimizerDisabled(context, duckdb::OptimizerType::EXPRESSION_REWRITER)) {
+    return true;
+  }
   // DuckDB's ExpressionRewriter only descends via EnumerateChildren and does not rewrite hidden
   // FunctionData children, so check the simplified expression conservatively with can_throw.
   return can_throw(*simplify_copy(expression, context));

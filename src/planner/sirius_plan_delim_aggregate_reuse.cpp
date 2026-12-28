@@ -103,9 +103,10 @@ struct reuse {
  *  - no leaf of `S'` carries an optional filter that its paired leaf in `S` lacks
  *    (@c flat::optional_filters_covered),
  *  - neither @p sub nor @p outer contains a throwing predicate, projection, or optional filter
- *    (@c flat::can_throw), because flattening discards operator boundaries and evaluation order,
+ *    (@c flat::throw_policy::reject), because flattening discards operator boundaries and
+ *    evaluation order,
  *  - the predicates over `S'` alone pair one to one with `S`'s predicates under
- *    @c flat::match_predicates, so `S'` and `S` hold the same rows,
+ *    @c flat::same_predicates, so `S'` and `S` hold the same rows,
  *  - every predicate across `S'` and `P` reads `S'` only through `a'` (the image of `a`), and any
  *    such predicate other than a plain same-type column equality with `a'` requires
  *    @c flat::equality_is_identity on `a'`'s type so equal keys (such as `+0.0` and `-0.0`) cannot
@@ -141,10 +142,10 @@ std::optional<reuse> match_aggregate(duckdb::ClientContext& context,
       })) {
     return std::nullopt;
   }
-  if (!keys.leaf || can_throw(sub)) { return std::nullopt; }
+  if (!keys.leaf) { return std::nullopt; }
   auto const key_column = keys.cte_column;
   flat_tree rows;
-  if (!flatten(outer, rows, nullptr) || can_throw(rows)) { return std::nullopt; }
+  if (!flatten(outer, rows, nullptr, throw_policy::reject())) { return std::nullopt; }
 
   // Each subquery scan to the one scan of its source among the outer rows.
   std::vector<std::optional<std::size_t>> image(sub.leaves.size());
@@ -229,10 +230,7 @@ std::optional<reuse> match_aggregate(duckdb::ClientContext& context,
     }
     subquery_leaf_predicates.push_back(std::move(predicate));
   }
-  auto const matched = match_predicates(context, subquery_leaf_predicates, sub_predicates);
-  if (!matched || !std::ranges::all_of(*matched, [](auto const& m) { return m.has_value(); })) {
-    return std::nullopt;
-  }
+  if (!same_predicates(context, subquery_leaf_predicates, sub_predicates)) { return std::nullopt; }
 
   // The outer rows' key column is a', or a column of P equated with it.
   auto const outputs = outer.GetColumnBindings();
@@ -330,7 +328,9 @@ struct rewriter {
     if (ctes.empty() || aggregate.children.size() != 1) { return; }
     key_source keys{.cte = true};
     flat_tree sub;
-    if (!flatten(*aggregate.children[0], sub, &keys) || !keys.cte_index) { return; }
+    if (!flatten(*aggregate.children[0], sub, &keys, throw_policy::reject()) || !keys.cte_index) {
+      return;
+    }
     auto const cte = std::ranges::find_if(
       ctes, [&](auto const* candidate) { return candidate->table_index == *keys.cte_index; });
     if (cte == ctes.end()) { return; }
