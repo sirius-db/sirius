@@ -18,7 +18,7 @@
 #include "utils/gpu_execution_fixture.hpp"
 #include "utils/scoped_temp_directory.hpp"
 
-#ifdef SIRIUS_PAIMON_DV
+#if defined(SIRIUS_PAIMON_DV) || defined(SIRIUS_PAIMON_NATIVE_SCAN)
 #include <cucascade/utils/cleanup_utils.hpp>
 #endif
 #include <duckdb/main/client_config.hpp>
@@ -1494,6 +1494,60 @@ TEST_CASE("Paimon HOST admission waits outside the execution slot", "[.][paimon_
     };
     run(action::available);
     if (impossible) continue;
+    // One block of repeated BIGINTs gives the signed reader a compressible
+    // input with a real, measurable surplus after binding.
+    auto warehouse = std::filesystem::path(temp.directory) / "warehouse";
+    auto rows      = provider.allocation_granularity(host.get_id()) / sizeof(int64_t);
+    fixture.run_ok("SET gpu_execution=false");
+    fixture.run_ok("ATTACH " + duckdb::Value(warehouse.string()).ToSQLString() +
+                   " AS pm (TYPE paimon)");
+    fixture.run_ok("CREATE SCHEMA pm.d");
+    fixture.run_ok("CREATE TABLE pm.d.repeated (v BIGINT)");
+    fixture.run_ok("INSERT INTO pm.d.repeated SELECT 1::BIGINT FROM range(" + std::to_string(rows) +
+                   ")");
+    fixture.run_ok("DETACH pm");
+    fixture.run_ok("SET gpu_execution=true");
+    auto scan = "SELECT sum(v) FROM paimon_scan(" +
+                duckdb::Value((warehouse / "d.db/repeated").string()).ToSQLString() + ")";
+    fixture.run_ok(scan);
+    for (bool busy : {true, false}) {
+      CAPTURE(busy);
+      auto trace = (warehouse / (busy ? "busy.trace" : "idle.trace")).string();
+      sirius::util::env_guard const capture("SIRIUS_PAIMON_TRACE", trace);
+      auto before = ctx->get_transparent_execution_stats();
+      sirius::exec::query_admission::permit peer;
+      uint64_t initial = 0, final_grant = 0;
+      sirius::planner::testing::scoped_paimon_prepare_hooks hooks(
+        *con.context, {}, {}, [&](size_t) {
+          initial = capacity - host.get_available_memory();
+          if (busy) peer = ctx->try_paimon_grant();
+        });
+      cucascade::utils::on_scope_exit reset{
+        [&]() noexcept { ctx->window_repository_hook_for_testing = {}; }};
+      ctx->window_repository_hook_for_testing = [&](auto) {
+        final_grant = capacity - host.get_available_memory();
+      };
+      auto result = con.Query(scan);
+      REQUIRE_FALSE(result->HasError());
+      CHECK(fixture.collect_rows(*result, false) ==
+            std::vector<std::vector<std::string>>{{std::to_string(rows)}});
+      REQUIRE(bool(peer) == busy);
+      REQUIRE(final_grant > 0);
+      CHECK((busy ? final_grant == initial : final_grant < initial));
+      std::ifstream input(trace);
+      std::string bind;
+      REQUIRE(std::getline(input, bind).good());
+      CHECK(bind.find("\"host_granted\":" + std::to_string(initial) + ",") != std::string::npos);
+      CHECK(bind.find("\"host_after_bind\":" + std::to_string(final_grant) + ",") !=
+            std::string::npos);
+      auto after = ctx->get_transparent_execution_stats();
+      CHECK(after.executions == before.executions + 1);
+      CHECK(after.fallbacks == before.fallbacks);
+      CHECK(after.fallback_replans == before.fallback_replans);
+      CHECK(after.runtime_fallbacks == before.runtime_fallbacks);
+      CHECK(host.get_available_memory() == capacity);
+      CHECK(host.get_active_reservation_count() == reservations);
+    }
     run(action::release);
     run(action::exhaust);
     run(action::deadline);
