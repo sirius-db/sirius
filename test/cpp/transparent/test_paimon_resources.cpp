@@ -36,6 +36,33 @@
 namespace {
 using namespace sirius::transparent::paimon_policy_test;
 
+TEST_CASE("Paimon HOST replacement cannot overlap a peer's snapshot and grant check",
+          "[transparent][policy][paimon_sql_policy]")
+{
+  using queue = sirius::exec::query_admission;
+  queue grants;
+  grants.configure(1);
+  auto planning = grants.acquire(queue::access::planning, [] {});
+  auto peer     = grants.acquire(queue::access::query, [] {});
+  sirius::planner::paimon_host_guard guard{0, 40};
+  // The peer has exactly its protected remainder. Even a temporary
+  // replacement of five blocks would fail its post-reservation check.
+  auto replacement = grants.try_acquire_query();
+  CHECK_NOTHROW(guard.check(0, replacement ? 35 : 40));
+  REQUIRE_FALSE(replacement);
+  CHECK(grants.snapshot().queued_queries == 0);
+  peer.reset();
+  replacement = grants.try_acquire_query();
+  REQUIRE(replacement);
+  CHECK_FALSE(grants.try_acquire_query());
+  replacement.reset();
+  auto next = grants.acquire(queue::access::query, [] {});
+  REQUIRE(next);
+  next.reset();
+  grants.close();
+  CHECK_FALSE(grants.try_acquire_query());
+}
+
 TEST_CASE("Paimon sort capacity counts only its own final HOST reservation",
           "[transparent][policy][paimon_sql_policy]")
 {

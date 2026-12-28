@@ -720,9 +720,15 @@ std::optional<sm::preparation_request> prepare(op::sirius_physical_table_scan& s
       uint64_t final_grant = 0;
       auto settle_host     = [&] {
         auto target = data.budget->tighten_host_after_bind();
-        if (target || data.scans == 1)
-          final_grant = admission->try_trim_retained(
-            data.host_retained, target.value_or(data.host_retained), data.protected_host);
+        if (!target && data.scans != 1) return;
+        // A second reservation must not consume another planner's headroom
+        // between its snapshot and grant check. Keep the old grant on contention.
+        exec::query_admission::permit replacement;
+        if (target && *target &&
+            (*target - 1) / data.host_block < (data.host_retained - 1) / data.host_block)
+          replacement = runtime->try_paimon_grant();
+        final_grant = admission->try_trim_retained(
+          data.host_retained, replacement ? *target : data.host_retained, data.protected_host);
       };
       // Exact DuckDB output types are in physical projection order, including filter-only fields.
       if (types.size() != plan->fields.size())

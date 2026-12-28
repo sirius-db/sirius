@@ -61,11 +61,8 @@ class host_backing final : public reservation_backing {
     auto const available = space_.get_available_memory();
     if (target && target < reservation_->size() && available >= protected_host &&
         target <= available - protected_host) {
-      try {
-        spare = space_.make_reservation_or_null(target);
-      } catch (std::bad_alloc const&) {
-        return reservation_->size();
-      }
+      // A null grant is ordinary contention. Allocator exceptions are not.
+      spare = space_.make_reservation_or_null(target);
       if (spare && spare->size() == target && space_.get_available_memory() >= protected_host)
         reservation_.swap(spare);
     }
