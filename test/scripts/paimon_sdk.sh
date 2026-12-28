@@ -209,15 +209,16 @@ elif [[ "$phase" == build ]]; then
   git -C "$sdk_source" fetch --depth=1 https://github.com/apache/paimon-cpp.git "$PAIMON_REVISION"
   git -C "$sdk_source" checkout --detach FETCH_HEAD
   test "$(git -C "$sdk_source" rev-parse HEAD)" = "$PAIMON_REVISION"
-  arrow=17.0.0
+  grep -Fx 'PAIMON_ARROW_BUILD_VERSION=26.0.1' "$sdk_source/third_party/versions.txt"
   features=()
+  # The planner probes descriptor headers even without native SQL routing.
+  if [[ -n "$native" ]]; then
+    features+=(-DSIRIUS_PAIMON_ARROW_INCLUDE_DIR="$sdk_build/arrow_ep-install/include")
+  fi
   if [[ ${PAIMON_NATIVE:-0} == 1 ]]; then
     test -n "$native" && test -n "$session" || exit 1
-    arrow=26.0.1
-    features=(-DSIRIUS_PAIMON_NATIVE_SCAN=ON -DSIRIUS_PAIMON_DV=ON -DSIRIUS_PAIMON_MOR=ON
-              -DSIRIUS_PAIMON_ARROW_INCLUDE_DIR="$sdk_build/arrow_ep-install/include")
+    features+=(-DSIRIUS_PAIMON_NATIVE_SCAN=ON -DSIRIUS_PAIMON_DV=ON -DSIRIUS_PAIMON_MOR=ON)
   fi
-  grep -Fx "PAIMON_ARROW_BUILD_VERSION=$arrow" "$sdk_source/third_party/versions.txt"
   cp "$sdk_source/third_party/versions.txt" "$REPORT_DIR/sdk-versions.txt"
   # Allow the pinned pre-CMake-4 dependency recipes to configure under Pixi's CMake.
   export CMAKE_POLICY_VERSION_MINIMUM=3.5

@@ -42,7 +42,7 @@ on:
   workflow_dispatch:
     inputs:
       native:
-        description: Require descriptor SDK, native scan, DV, MOR and signed SQL
+        description: Require native scan, DV, MOR and signed SQL
         type: boolean
         default: false
 
@@ -59,8 +59,7 @@ concurrency:
 
 env:
   FORCE_PAIMON_NATIVE: ${{ inputs.native && '1' || '0' }}
-  PAIMON_NATIVE_REVISION: f26b102348443166e36a94386874a5b8edb7e99f
-  PAIMON_STOCK_REVISION: 9520864cb8b222a671eda24cf6c56b48231d63e5
+  PAIMON_REVISION: cf6f98e9de90ba34e56d8e52c5bd1f0401b9659a
   GIT_LFS_SKIP_SMUDGE: "1"
 
 jobs:
@@ -71,7 +70,6 @@ jobs:
     outputs:
       runtime-sha: ${{ steps.package.outputs.paimon_sha }}
       paimon-native: ${{ steps.paths.outputs.paimon_native }}
-      paimon-revision: ${{ steps.paths.outputs.paimon_revision }}
     name: Build SDK-on (Linux x64, CUDA 13)
     runs-on: [self-hosted, ubuntu-24.04, "${{ github.event_name == 'pull_request' && 'pr-cpu-xl' || 'cpu-xl' }}"]
     timeout-minutes: 90
@@ -111,21 +109,15 @@ jobs:
           )
           if [[ "$FORCE_PAIMON_NATIVE" == 1 ]] || git ls-files --error-unmatch -- "${native_stack[@]}" >/dev/null 2>&1; then
             PAIMON_NATIVE=1
-            PAIMON_REVISION="$PAIMON_NATIVE_REVISION"
           else
             PAIMON_NATIVE=0
-            PAIMON_REVISION="$PAIMON_STOCK_REVISION"
           fi
           ci_root=$(realpath "$(mktemp -d "$RUNNER_TEMP/paimon-sdk.XXXXXXXX")")
           REPORT_DIR="$ci_root/results"
           mkdir "$REPORT_DIR"
-          {
-            echo "paimon_native=$PAIMON_NATIVE"
-            echo "paimon_revision=$PAIMON_REVISION"
-          } >> "$GITHUB_OUTPUT"
+          echo "paimon_native=$PAIMON_NATIVE" >> "$GITHUB_OUTPUT"
           {
             echo "PAIMON_NATIVE=$PAIMON_NATIVE"
-            echo "PAIMON_REVISION=$PAIMON_REVISION"
             echo "PAIMON_CI_ROOT=$ci_root"
             echo "REPORT_DIR=$REPORT_DIR"
           } >> "$GITHUB_ENV"
@@ -191,7 +183,6 @@ jobs:
     env:
       SIRIUS_TEST_SINGLE_GPU: "1"
       PAIMON_NATIVE: ${{ needs.build.outputs.paimon-native }}
-      PAIMON_REVISION: ${{ needs.build.outputs.paimon-revision }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

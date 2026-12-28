@@ -150,8 +150,9 @@ forced-CPU rejection, GPU pair, historical GPU case and direct decode
 
 The [Integration workflow](../../../../../.github/workflows/integration.yml)
 uses the repository Pixi lock and runs alongside Test on relevant pull requests,
-weekly and on manual dispatch. The build job selects a pinned SDK from the
-checkout and builds `sirius_unittest` with `SIRIUS_ENABLE_PAIMON_SDK=ON`.
+weekly and on manual dispatch. Both profiles build `sirius_unittest` with
+`SIRIUS_ENABLE_PAIMON_SDK=ON` and the same upstream Apache Paimon C++ SDK
+commit pinned by `PAIMON_REVISION` in the workflow.
 The GPU job verifies the archive, revisions and fixtures before discovery.
 For the bound-scan veto it runs the policy and signed SQL groups. Session
 routing adds checks for provider authentication, predicate safety and
@@ -257,7 +258,7 @@ generated case list qualifies a GPU route.
 ### Direct SQL and forced-CPU pair
 
 On pull requests, scheduled runs and manual dispatch, Integration automatically
-selects the shared descriptor SDK when Git tracks every path in the workflow's
+enables native SQL routing when Git tracks every path in the workflow's
 `native_stack` list (append planner, decoder, deletion vectors, deduplication
 and SQL routing). This profile runs the hidden pair and history groups.
 Otherwise the stock profile discovers both groups and reports their execution
