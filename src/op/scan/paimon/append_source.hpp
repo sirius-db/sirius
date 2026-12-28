@@ -36,12 +36,12 @@ bool append_input_consumed(operator_data const* input) noexcept;
 
 struct packed_bounds {
   uint64_t device_per_host{};
-  uint64_t unfiltered_rows{};
+  uint64_t sort_live_rows{};
 
   // Zero capacity means the caller cannot certify a closed set of tiers.
   bool exceeds_sort_capacity(size_t columns, uint64_t capacity) const noexcept
   {
-    return capacity && columns && unfiltered_rows > capacity / sizeof(int64_t) / columns;
+    return capacity && columns && sort_live_rows > capacity / sizeof(int64_t) / columns;
   }
 };
 

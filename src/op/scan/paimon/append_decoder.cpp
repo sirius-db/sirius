@@ -1005,6 +1005,7 @@ static gpu_ingestible::preparation_source make_source(
       auto const columns = s.projection().size();
       bool complete      = route == append_split::eligibility::independent_append && !hooks.range;
       bounds.device_per_host = UINT64_MAX;
+      uint64_t min_file_rows = UINT64_MAX;
       uint64_t sum  = 0;
       for (auto const& f : s.files) {
         total.add(f, route == append_split::eligibility::raw_dv);
@@ -1019,12 +1020,17 @@ static gpu_ingestible::preparation_source make_source(
         // sum by g.device_bytes, including when a later claim is shortened.
         auto const linear      = g.compressed_bytes + 2 * sizeof(int64_t) * columns * g.rows;
         bounds.device_per_host = std::min(bounds.device_per_host, linear / g.host_bytes);
+        min_file_rows          = std::min(min_file_rows, g.rows);
         complete &= !f.pushdown_filter;
         sum += std::min(g.host_bytes, UINT64_MAX - sum);
         host   = std::max(host, g.host_bytes);
         device = std::max(device, g.device_bytes);
       }
-      if (complete) bounds.unfiltered_rows = total.rows;
+      // At the last gather all sorted values coexist with its still-owned
+      // input. Packing can shorten only at file boundaries, and any group
+      // may finish last. Count just the smallest file, once.
+      if (complete)
+        bounds.sort_live_rows = total.rows + std::min(min_file_rows, UINT64_MAX - total.rows);
       auto places =
         limits.execution_slots +
         std::min<uint64_t>(limits.preparation_depth, UINT64_MAX - limits.execution_slots);
