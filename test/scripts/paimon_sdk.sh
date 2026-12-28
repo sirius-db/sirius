@@ -232,6 +232,10 @@ elif [[ "$phase" == build ]]; then
   grep -Fx 'PAIMON_USE_CXX11_ABI:BOOL=ON' "$sdk_build/CMakeCache.txt"
   cmake --build "$sdk_build" 2>&1 | tee "$REPORT_DIR/sdk-build.log"
   cmake --install "$sdk_build" 2>&1 | tee "$REPORT_DIR/sdk-install.log"
+  if [[ -n "$native" ]]; then
+    # The pinned SDK must provide the descriptor API even for planner-only builds.
+    probe_descriptor_sdk "$sdk_prefix/include" "$sdk_build/arrow_ep-install/include"
+  fi
   sha256sum "$sdk_prefix/lib/"{libpaimon,libpaimon_local_file_system,libpaimon_avro_file_format,libpaimon_parquet_file_format}.so \
     "$sdk_build/arrow_ep-install/include/arrow/c/abi.h" | tee "$REPORT_DIR/sdk.sha256"
   export LD_LIBRARY_PATH="$sdk_prefix/lib:$CONDA_PREFIX/lib:$CONDA_PREFIX/targets/x86_64-linux/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
@@ -255,18 +259,12 @@ elif [[ "$phase" == build ]]; then
     cd "$runtime"
     git -C "$GITHUB_WORKSPACE" rev-parse HEAD > sirius-revision.txt
     printf '%s\n' "$PAIMON_REVISION" > paimon-revision.txt
-    descriptor_header="$sdk_prefix/include/paimon/table/source/split_read_descriptor.h"
-    if [[ -n "$native" && -f "$descriptor_header" ]]; then
-      # An incompatible split_read_descriptor.h fails closed, matching CMake configure.
-      probe_descriptor_sdk "$sdk_prefix/include" "$sdk_build/arrow_ep-install/include"
-      touch physical-read-plan
-    fi
     sha256sum bin/sirius_unittest lib/*.so sirius-revision.txt paimon-revision.txt > runtime.sha256
-    if [[ -f physical-read-plan ]]; then
+    if [[ -n "$native" ]]; then
+      touch physical-read-plan
       sha256sum physical-read-plan >> runtime.sha256
     fi
     if [[ ${PAIMON_NATIVE:-0} == 1 ]]; then
-      test -f physical-read-plan
       test -f "$REPORT_DIR/build-revisions.txt"
       cp "$REPORT_DIR/build-revisions.txt" build-revisions.txt
       for flag in NATIVE_SCAN DV MOR; do
@@ -369,7 +367,8 @@ elif [[ "$phase" == test ]]; then
     if [[ -f "$runtime/build-revisions.txt" ]]; then
       args+=(--ci-build-revisions "$runtime/build-revisions.txt")
     fi
-  elif [[ -f "$runtime/physical-read-plan" ]]; then
+  elif [[ -n "$native" ]]; then
+    test -f "$runtime/physical-read-plan"
     args+=(--planner-read-plan)
   fi
   # These component tests also build before native SQL is available.

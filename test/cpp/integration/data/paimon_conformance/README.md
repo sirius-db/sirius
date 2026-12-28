@@ -180,9 +180,9 @@ available. CI chooses from the source tree before inspecting test reports.
 
 The stock command checks copied append rows and a known PK filtering discrepancy against
 the committed answers, plus the shared Arrow driver suite. Neither control
-qualifies a SQL GPU route. Omit `--stock-controls` on a checkout with the
-native planner to require the planning tests as well. The CI script chooses
-this mode from the source tree, independently of binary discovery. For a
+qualifies a SQL GPU route. For a planner-only build with the pinned SDK,
+replace `--stock-controls` with `--planner-read-plan` to require descriptor
+planning tests. CI selects the profile from the source tree before discovery. For a
 relocated build, set `SIRIUS_TEST_PROJECT_ROOT` and
 `SIRIUS_TEST_PAIMON_SDK_LIB_DIR` to the absolute checkout and SDK library
 directories on the test machine.
@@ -302,7 +302,9 @@ adjacent `.sdk` reader counters at normal exit.
 Enable `SIRIUS_PAIMON_NATIVE_SCAN`, `SIRIUS_PAIMON_DV`, and `SIRIUS_PAIMON_MOR`
 for this command. It requires physical planning, file mapping and merge
 tests and runs both hidden groups. It fails on missing trace data.
-Use `--planner-read-plan` in place of `--read-plan` for planner-only builds.
+For planner-only builds, use the stock command above with `--planner-read-plan`
+instead of `--stock-controls`. Omit `--descriptor-revisions` and add
+`--sql-policy session` only if session routing is present.
 For standalone components, add `--component append`, `--component dv` or
 `--component mor` for each linked suite. These run without native SQL.
 The CI wrapper selects them from the checkout. The full `--read-plan` profile

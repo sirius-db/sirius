@@ -335,12 +335,11 @@ class FixtureTests(unittest.TestCase):
                 commit()
                 check()  # The prior inventory omits the new table.
                 inventory.write_bytes(manifest())
-            check([])
+            check()  # A planner build must prove the pinned descriptor API was present.
             marker = package / "physical-read-plan"
             marker.touch()
             check(["--planner-read-plan"])
             check(native=True)  # Missing SQL routing must not select planner-only.
-            marker.unlink()
             # A corrupt checkout and a matching bad inventory must still fail.
             write(fixtures[-1], "wrong")
             inventory.write_bytes(manifest())
@@ -360,7 +359,17 @@ class FixtureTests(unittest.TestCase):
                 write(f"src/op/scan/paimon/{name}.cpp")
             commit()
             inventory.write_bytes(manifest())
-            check(["--component", "append", "--component", "dv", "--component", "mor"])
+            check(
+                [
+                    "--planner-read-plan",
+                    "--component",
+                    "append",
+                    "--component",
+                    "dv",
+                    "--component",
+                    "mor",
+                ]
+            )
 
             # Give the child two byte-identical databases. A result-only check
             # cannot distinguish the unverified override from the CI checkout.
@@ -381,7 +390,6 @@ class FixtureTests(unittest.TestCase):
                 write("src/planner/paimon_sql." + ext)
             commit()
             inventory.write_bytes(manifest())
-            marker.touch()
             # Replace only the remote Community installation and its pinned hash.
             installer = root / "timeout"
             installer.write_text(
