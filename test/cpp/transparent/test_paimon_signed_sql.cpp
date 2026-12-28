@@ -35,6 +35,7 @@
 #include <fstream>
 #include <future>
 #include <iterator>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <stop_token>
@@ -1171,16 +1172,29 @@ TEST_CASE("Paimon planning and device waits honor query deadlines", "[.][paimon_
   auto& host        = *hosts.front();
   auto capacity     = host.get_available_memory();
   auto reservations = host.get_active_reservation_count();
-  duckdb::Connection outer(*fixture.db);
+  std::optional<duckdb::Connection> outer(std::in_place, *fixture.db);
   REQUIRE_FALSE(con.context->base_context);
-  enum class stage { sdk, first_error, device, outer_device, cancel, ready };
+  enum class stage { sdk, first_error, device, outer_device, cancel, ready, close };
   for (auto phase : {stage::sdk,
                      stage::first_error,
                      stage::device,
                      stage::outer_device,
                      stage::cancel,
-                     stage::ready}) {
+                     stage::ready,
+                     stage::close}) {
     CAPTURE(static_cast<int>(phase));
+    bool const closing = phase == stage::close;
+    bool const cancel  = phase == stage::cancel || closing;
+    std::optional<duckdb::Connection> victim;
+    if (closing) {
+      victim.emplace(*fixture.db);
+      for (auto setting : {"SET gpu_execution=true",
+                           "SET enable_paimon_gpu=true",
+                           "SET enable_duckdb_fallback=true"})
+        REQUIRE_FALSE(victim->Query(setting)->HasError());
+    }
+    auto& client = closing ? *victim : con;
+    std::shared_ptr<void const> consumer;
     bool read = false, advanced = false, polled = false, worker_clear = false;
     auto device = phase != stage::sdk && phase != stage::first_error;
     if (device) fixture.run_ok("SET enable_duckdb_fallback=true");
@@ -1194,7 +1208,7 @@ TEST_CASE("Paimon planning and device waits honor query deadlines", "[.][paimon_
     std::promise<void> injected;
     std::atomic<bool> missed_poll{false};
     REQUIRE(ctx->get_scan_manager().num_active_queries() == 0);
-    if (phase == stage::outer_device) con.context->base_context = outer.context;
+    if (phase == stage::outer_device) con.context->base_context = outer->context;
     if (device) {
       // The scan enters the registry after the startup checks and before
       // the owner polls in await_query_completion.
@@ -1215,13 +1229,18 @@ TEST_CASE("Paimon planning and device waits honor query deadlines", "[.][paimon_
           }
           if (!polled && ctx->get_scan_manager().num_active_queries()) {
             polled = true;
-            if (phase == stage::cancel) {
-              con.Interrupt();
+            if (cancel) {
+              client.Interrupt();
             } else {
-              auto& target                   = phase == stage::outer_device ? outer : con;
+              auto& target                   = phase == stage::outer_device ? *outer : con;
               target.context->query_deadline = 1;
             }
-            worker_clear = !std::async(std::launch::async, check).get();
+            // Close only the idle peer while the interrupted scan is registered.
+            // The query thread still owns the executing connection.
+            worker_clear = !std::async(std::launch::async, [&] {
+                              if (closing) outer.reset();
+                              return check();
+                            }).get();
             injected.set_value();
           }
           // Simulate expiry after the last poll. Let the real future finish
@@ -1232,7 +1251,7 @@ TEST_CASE("Paimon planning and device waits honor query deadlines", "[.][paimon_
     }
     auto result = [&] {
       sirius::planner::testing::scoped_paimon_prepare_hooks hooks(
-        *con.context,
+        *client.context,
         {},
         [&](size_t, uint64_t&, uint64_t&) {
           advanced = true;
@@ -1244,21 +1263,22 @@ TEST_CASE("Paimon planning and device waits honor query deadlines", "[.][paimon_
         {},
         UINT64_MAX,
         {},
-        [&](auto const&, auto const&) {
+        [&](auto const&, auto const& plan) {
+          if (closing) consumer = plan.owner;
           read = true;
           if (phase == stage::sdk) std::this_thread::sleep_for(budget);
         });
-      return con.Query(sql);
+      return client.Query(sql);
     }();
     ctx->window_repository_hook_for_testing = {};
     con.context->base_context.reset();
-    outer.context->query_deadline.SetInvalid();
+    if (phase == stage::outer_device) outer->context->query_deadline.SetInvalid();
     if (phase == stage::sdk) fixture.run_ok("RESET max_execution_time");
     CHECK(read);
     CHECK(advanced == (phase != stage::sdk));
     CHECK(polled == device);
     CHECK_FALSE(missed_poll.load());
-    CHECK(worker_clear == (device && phase != stage::cancel));
+    CHECK(worker_clear == (device && !cancel));
     CHECK(execution_stop.stop_requested() == (device && phase != stage::ready));
     REQUIRE(result->HasError());
     INFO(result->GetError());
@@ -1269,7 +1289,7 @@ TEST_CASE("Paimon planning and device waits honor query deadlines", "[.][paimon_
     } else {
       CHECK(result->GetErrorType() == duckdb::ExceptionType::INTERRUPT);
       CHECK((result->GetError().find("Query exceeded maximum execution time") !=
-             std::string::npos) == (phase != stage::cancel));
+             std::string::npos) == (!cancel));
     }
     result.reset();
     auto after = ctx->get_transparent_execution_stats();
@@ -1280,6 +1300,18 @@ TEST_CASE("Paimon planning and device waits honor query deadlines", "[.][paimon_
     CHECK(ctx->admission_counts().active_queries == 0);
     CHECK(ctx->admission_counts().queued_queries == 0);
     CHECK(ctx->get_scan_manager().num_active_queries() == 0);
+    if (closing) {
+      REQUIRE_FALSE(outer);
+      REQUIRE(consumer);
+      // Query, hooks and result have all retired. The SDK plan owner alone
+      // must keep the statement reservation across the connection close.
+      victim.reset();
+      CHECK(host.get_active_reservation_count() > reservations);
+      CHECK(host.get_available_memory() < capacity);
+      std::weak_ptr<void const> owner = consumer;
+      consumer.reset();
+      CHECK(owner.expired());
+    }
     CHECK(host.get_available_memory() == capacity);
     CHECK(host.get_active_reservation_count() == reservations);
     auto next = con.Query(sql);
