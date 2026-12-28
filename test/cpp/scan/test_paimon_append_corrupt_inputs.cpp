@@ -422,10 +422,17 @@ TEST_CASE("Paimon preserves corrupt input failures through later refusals and re
       std::string data{std::istreambuf_iterator<char>(in), {}};
       REQUIRE(data.find("\x28\xb5\x2f\xfd\x00", 0, 5) != std::string::npos);
     }
+    // A refused plan must not retire an earlier scan still held by a consumer.
+    auto peer       = p.run();
+    auto observe    = peer->pool_observer();
+    auto const live = observe();
+    REQUIRE(live.peak_bytes > 0);
     constexpr uint64_t bound                          = 128 * 1024;
     streaming.env.limits.max_block_decompressed_bytes = bound - 1;
-    refuses(paimon_refusal::limit, [&] { streaming.run({0}); });
+    refuses(paimon_refusal::limit, [&] { streaming.run({0}); }, "max_block_decompressed_bytes");
     REQUIRE(streaming.retained.expired());
+    REQUIRE_FALSE(p.retained.expired());
+    CHECK(observe().current_bytes == live.current_bytes);
     streaming.env.limits.max_block_decompressed_bytes = bound;
     {
       auto plan = streaming.run({0});
@@ -439,6 +446,10 @@ TEST_CASE("Paimon preserves corrupt input failures through later refusals and re
       CHECK(fs::file_size(file.path) == uint64_t(file.file_size));
     }
     CHECK(streaming.retained.expired());
+    CHECK_FALSE(p.retained.expired());
+    peer.reset();
+    CHECK(p.retained.expired());
+    CHECK(observe().current_bytes == 0);
   }
   SECTION("a renamed list still consumes the list allowance")
   {
