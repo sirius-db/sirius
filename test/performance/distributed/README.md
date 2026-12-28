@@ -35,6 +35,8 @@ does not count. Float values match within a relative 1e-6: GPU sums differ from 
 in the last digits. DECIMAL values match exactly. In Q3 and Q18, the rows tied with the last row on the sort keys
 (`revenue, o_orderdate` and `o_totalprice, o_orderdate`) are compared on those keys only, and the
 other rows in full: among rows tied at the `LIMIT` boundary, correct runs return different ones.
+That holds only when the expected answer fills the `LIMIT` (10 and 100 rows); a shorter one is
+compared in full, since the `LIMIT` cut nothing.
 `preflight` stops before any query if `REF` lacks the file of a query of the run, if `REF`'s
 `manifest.json` names another scale factor or other query texts, or if `DATA`'s `supplier` table
 does not have 10,000 rows per unit of the scale factor. A wrong answer fails the run, and
@@ -44,6 +46,9 @@ machine that mounts it:
 ```bash
 pixi run python test/performance/distributed/bench.py reference --expected <REF> --sf <SF>
 ```
+
+A single-process run of `performance_test.py` validates against the same folder with
+`--engine gpu --expected <REF>`.
 
 ## Engine settings
 

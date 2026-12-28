@@ -520,30 +520,25 @@ class CompareAnswersTest(unittest.TestCase):
                     f"COPY (SELECT * FROM (VALUES {rows}) t(l_orderkey, revenue, o_orderdate)) TO '{path}'"
                 )
 
-            # Q3: another order among those tied with the last row on (revenue, o_orderdate) is
-            # a correct answer; a wrong order in a row before the tie is not.
-            write(
-                expected / "q03.parquet",
-                "(7, 600000.0, DATE '1995-01-01'), "
-                "(15723769511, 503732.3318, DATE '1995-02-25')",
-            )
-            write(
-                answers / "Q3-run1.parquet",
-                "(7, 600000.0, DATE '1995-01-01'), "
-                "(32903638691, 503732.3318, DATE '1995-02-25')",
-            )
-            write(
-                answers / "Q3-run2.parquet",
-                "(8, 600000.0, DATE '1995-01-01'), "
-                "(15723769511, 503732.3318, DATE '1995-02-25')",
-            )
+            # Q3 fills its LIMIT 10: another order among those tied with the last row on
+            # (revenue, o_orderdate) is a correct answer; a wrong order in a row before the tie
+            # is not.
+            def q3(first, last):
+                head = [f"({first}, 600000.0, DATE '1995-01-01')"] + [
+                    f"({k}, {600000.0 - k}, DATE '1995-01-01')" for k in range(1, 9)
+                ]
+                return ", ".join(head + [f"({last}, 503732.3318, DATE '1995-02-25')"])
+
+            write(expected / "q03.parquet", q3(100, 15723769511))
+            write(answers / "Q3-run1.parquet", q3(100, 32903638691))
+            write(answers / "Q3-run2.parquet", q3(101, 15723769511))
             # Q5 has no tie rule: a different key is a wrong answer.
             write(expected / "q05.parquet", "(1, 2.0, DATE '1995-02-25')")
             write(answers / "Q5-run1.parquet", "(2, 2.0, DATE '1995-02-25')")
             write(answers / "Q7-run1.parquet", "(1, 2.0, DATE '1995-02-25')")
             found = bench.compare_answers(answers, expected)
             self.assertIsNone(found["Q3-run1"])
-            self.assertIn("1 of 1 rows differ", found["Q3-run2"])
+            self.assertIn("1 of 9 rows differ", found["Q3-run2"])
             self.assertIn("1 of 1 rows differ", found["Q5-run1"])
             self.assertEqual(found["Q7-run1"], "no expected answer q07.parquet")
 

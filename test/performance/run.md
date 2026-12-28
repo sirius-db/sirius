@@ -327,6 +327,30 @@ Each run creates a directory under `runs/<timestamp>_sf<SF>_2iter/` containing:
 
 **Note:** Both engines use `sirius-duckdb/build/release/duckdb`. The Sirius runner loads the extension explicitly; the DuckDB baseline leaves it unloaded and runs on CPU.
 
+### Validating against stored TPC-H answers
+
+TPC-H runs can validate against stored expected answers instead of a DuckDB run: the folder the
+distributed runs use (`q01.parquet` to `q22.parquet` with a `manifest.json`, see
+[distributed/README.md](distributed/README.md)). That is how scale factors too large for a CPU run
+are validated.
+
+```bash
+python test/performance/performance_test.py --engine gpu --input <dataset> --scale-factor 10000 \
+  --config <sirius.yaml> --expected <REF>
+```
+
+The answers are written as Parquet, and every iteration is compared with
+`expected_answers.compare_parquet()`, as `distributed/bench.py` does: columns by position, floats
+within a relative 1e-6. When Q3's or Q18's expected answer fills its `LIMIT`, rows tied with the
+last one are compared on the sort keys only; shorter answers are compared in full.
+
+- The manifest must name the run's `--scale-factor`, a whole number, and query set; the run stops
+  before the first query otherwise.
+- A query is an `error` in `validation.csv` when a run of it failed (`--keep-going`), an iteration
+  wrote no answer, or an answer could not be read; `validation` when an answer differs. What is
+  wrong is written to `sirius/q<N>/validation.txt`, and the run exits nonzero.
+- It cannot be combined with `--duckdb-results` or the concurrent runner.
+
 ### Running individual queries
 
 `run_tpch_parquet.sh` is the legacy TPC-H shell runner used by

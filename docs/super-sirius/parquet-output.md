@@ -184,7 +184,9 @@ parts, bytes, and requested codec; generated COPY SQL is retained. Python
 `--validation` and the shell comparison validate Parquet schemas and exact row
 multisets, including multiplicity, for all iterations; equal COPY counts alone do
 not constitute validation. This exact comparison does not use the text validator's
-floating-point tolerance. Reusing `--duckdb-results` is currently text-only.
+floating-point tolerance. Reusing `--duckdb-results` is currently text-only; for TPC-H,
+`--expected <REF>` compares the Parquet answers with stored expected answers instead
+(see `test/performance/run.md`).
 
 CPU/GPU file counts and sizes may differ because the engines batch differently.
 Parquet result mode currently requires the serial benchmark runner
