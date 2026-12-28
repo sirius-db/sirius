@@ -875,6 +875,13 @@ class SiriusContext : public ClientContextState {
   std::optional<AdmittedQuery> prepare_paimon(
     ExecutionContext& execution, const sirius::transparent::PhysicalSiriusExecution& op);
 
+  // During binding, serialize a short HOST reservation replacement with
+  // snapshot-to-grant checks. Never wait for another planner here.
+  sirius::exec::query_admission::permit try_paimon_grant()
+  {
+    return paimon_grant_->try_acquire_query();
+  }
+
   /// Owns a registered execution until finish or the noexcept unwind backstop. Workers can
   /// call query_id and report_failure concurrently while ownership is stable. Synchronize
   /// handoff to a new owner and join those callers before moving, finishing or destroying it.
