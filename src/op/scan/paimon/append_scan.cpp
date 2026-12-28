@@ -476,6 +476,7 @@ class append_source final : public gpu_ingestible {
                 reserve_group reserve,
                 uint64_t scan_id,
                 std::function<void(scan_manager::preparation_wakeup)> bind_wakeup,
+                register_append_bounds register_bounds,
                 group_hooks hooks)
     : plan_(std::move(plan)), limits_(limits), scan_id_(scan_id)
   {
@@ -488,7 +489,7 @@ class append_source final : public gpu_ingestible {
     if (merge) throw std::invalid_argument("Native Paimon MOR disabled");
 #endif
     bool const empty = plan_ && plan_->admission == paimon_append_plan::decision::empty;
-    if (!scan_id_ || !contract || !reserve || !bind_wakeup || !hooks.register_bounds || !plan_ ||
+    if (!scan_id_ || !contract || !reserve || !bind_wakeup || !register_bounds || !plan_ ||
         !plan_->owner ||
         (!empty && !dv && !merge && plan_->admission != paimon_append_plan::decision::raw) ||
         !plan_->snapshot_id || *plan_->snapshot_id <= 0 || plan_->fields.empty() ||
@@ -644,7 +645,6 @@ class append_source final : public gpu_ingestible {
         layout_ = std::move(layout);
       }
     }
-    auto register_bounds  = std::move(hooks.register_bounds);
     hooks.register_bounds =
       [&](uint64_t host, uint64_t device, uint64_t window, uint64_t layouts, packed_bounds bounds) {
         if (resident.bytes > peak.bytes)
@@ -972,8 +972,9 @@ std::shared_ptr<gpu_ingestible> make_append_scan(
                                          std::move(reserve),
                                          scan_id,
                                          std::move(bind_wakeup),
+                                         std::move(register_bounds),
                                          group_hooks{window,
-                                                     std::move(register_bounds),
+                                                     {},
                                                      std::move(start_group),
                                                      std::move(finish_group),
                                                      std::move(reserve_resident),
