@@ -94,6 +94,8 @@ a non-blocking filter. Multiple files and row groups only provide opportunities 
 
 ### Evidence boundary
 
+See [local Gather evidence](local-evidence.md) for read-only replay of single-CN archives.
+
 Without `--observer`, concurrent, planning and streaming cases can probe SQL but cannot pass.
 Only the specific `ERROR 1064` for an exchange node without a bound input stream qualifies for
 XFAIL (both clients for a concurrent probe). Sequential `tpch` records that gap per query.
