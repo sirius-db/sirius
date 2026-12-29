@@ -1130,7 +1130,8 @@ void test_dictionary_tile_gather_decode()
   for (auto const& sh : {shape{"300 keys of 21-30 bytes", 300, 21, 30},
                          shape{"40 keys of 40-90 bytes", 40, 40, 90},
                          shape{"3000 keys of 0-70 bytes", 3000, 0, 70},
-                         shape{"500 keys of 61 bytes", 500, 61, 61}}) {
+                         shape{"500 keys of 61 bytes", 500, 61, 61},
+                         shape{"500 keys of 16 bytes", 500, 16, 16}}) {
     bool const tile_gather = sh.min_len != sh.max_len;
     std::vector<std::string> keys(sh.keys);
     for (std::size_t k = 0; k < sh.keys; ++k) {
@@ -1176,8 +1177,22 @@ void test_dictionary_tile_gather_decode()
              }),
              (label + "wrong stored decoded chars fail the decode").c_str());
     }
+    if (tile_gather) {
+      rep->decoded_chars = -1;
+      rep->max_key_bytes = max_key_bytes - 1;
+      expect(throws<std::runtime_error>([&] {
+               (void)simpatico::decompress_standalone_representation(
+                 node->rep.get(), stream, mr, nullptr);
+             }),
+             (label + "wrong stored longest key fails the decode").c_str());
+      rep->max_key_bytes = max_key_bytes;
+    }
     rep->decoded_chars = decoded_chars;
     decodes("decodes again with its real sizes");
+    // Exercise the full plan decode path too (including try_dict_gather_fast_path routing).
+    auto const table = ct.decompress(stream, mr);
+    expect(table != nullptr && strings_equal(input->view(), table->get_column(0).view(), stream),
+           (label + "table decompresses").c_str());
   }
 }
 

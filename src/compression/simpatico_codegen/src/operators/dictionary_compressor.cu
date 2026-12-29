@@ -601,13 +601,14 @@ __global__ void __launch_bounds__(kSmallDictThreads)
 // Blocks that fit on the device at once; the small-dictionary kernels loop over tiles from there.
 // Cached per device, kernel and shared-memory size, which take few distinct values.
 template <typename Kernel>
-int64_t resident_blocks(Kernel kernel, std::size_t dynamic_smem)
+int64_t resident_blocks(Kernel kernel, int block_threads, std::size_t dynamic_smem)
 {
   int device = 0;
   throw_if_cuda_error(cudaGetDevice(&device), "dictionary decode: current device");
-  auto const key = std::tuple{device, reinterpret_cast<void const*>(kernel), dynamic_smem};
+  auto const key =
+    std::tuple{device, reinterpret_cast<void const*>(kernel), block_threads, dynamic_smem};
   static std::mutex mu;
-  static std::map<std::tuple<int, void const*, std::size_t>, int64_t> cache;
+  static std::map<std::tuple<int, void const*, int, std::size_t>, int64_t> cache;
   {
     std::lock_guard lock{mu};
     if (auto it = cache.find(key); it != cache.end()) return it->second;
@@ -616,7 +617,7 @@ int64_t resident_blocks(Kernel kernel, std::size_t dynamic_smem)
   throw_if_cuda_error(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device),
                       "dictionary decode: SM count");
   throw_if_cuda_error(
-    cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, kernel, kSmallDictThreads, dynamic_smem),
+    cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, kernel, block_threads, dynamic_smem),
     "dictionary decode: occupancy");
   auto const blocks = int64_t{sms} * std::max(per_sm, 1);
   std::lock_guard lock{mu};
@@ -664,7 +665,7 @@ std::unique_ptr<cudf::column> try_decode_small_dictionary(cudf::strings_column_v
   rmm::device_uvector<int32_t> tile_base(static_cast<std::size_t>(num_tiles) + 1, stream, mr);
   {
     auto const kernel = vec ? small_dict_tile_bytes<true> : small_dict_tile_bytes<false>;
-    auto const grid   = std::min(num_tiles, resident_blocks(kernel, 0));
+    auto const grid   = std::min(num_tiles, resident_blocks(kernel, kSmallDictThreads, 0));
     kernel<<<static_cast<unsigned>(grid), kSmallDictThreads, 0, stream.get()>>>(
       ix, n_rows, d_key_offsets, num_keys, max_len, num_tiles, tile_base.data());
     throw_if_cuda_error(cudaGetLastError(), "dictionary decode: tile byte counts");
@@ -714,7 +715,7 @@ std::unique_ptr<cudf::column> try_decode_small_dictionary(cudf::strings_column_v
   {
     auto const kernel = vec ? small_dict_gather<true> : small_dict_gather<false>;
     auto const smem   = static_cast<std::size_t>(small_dict_stage_bytes(max_len)) + table_bytes;
-    auto const grid   = std::min(num_tiles, resident_blocks(kernel, smem));
+    auto const grid   = std::min(num_tiles, resident_blocks(kernel, kSmallDictThreads, smem));
     kernel<<<static_cast<unsigned>(grid), kSmallDictThreads, smem, stream.get()>>>(
       ix,
       n_rows,
@@ -750,14 +751,16 @@ __device__ int32_t gather_key_length(int32_t const* key_offsets, int32_t num_key
   return key < 0 || key >= num_keys ? 0 : key_offsets[key + 1] - key_offsets[key];
 }
 
-// If observed is set, block 0 writes the scanned total bytes to it, for the decode to check the
-// stored size against.
+// Block 0 writes the scanned total bytes to the low half of `*observed`. Any block that sees an
+// INT32 offset overflow or a key longer than `max_key_bytes` (when non-negative) sets the high half
+// to 1 and skips corrupt tiles; the decode then fails once its session completes.
 __global__ void __launch_bounds__(kGatherThreads)
   dictionary_tile_gather(int32_t const* __restrict__ ix,
                          cudf::size_type n,
                          int32_t const* __restrict__ key_offsets,
                          char const* __restrict__ key_chars,
                          int32_t num_keys,
+                         int32_t max_key_bytes,
                          int32_t const* __restrict__ out_offsets,
                          char* __restrict__ out,
                          int64_t out_bytes,
@@ -765,9 +768,18 @@ __global__ void __launch_bounds__(kGatherThreads)
 {
   __shared__ int32_t off[kGatherTile + 1];
   __shared__ int32_t src[kGatherTile];
-  int const tid = static_cast<int>(threadIdx.x);
-  if (observed != nullptr && blockIdx.x == 0 && tid == 0) {
-    *observed = static_cast<std::uint32_t>(out_offsets[n]);
+  int const tid     = static_cast<int>(threadIdx.x);
+  auto* const obs32 = reinterpret_cast<std::uint32_t*>(observed);
+  if (obs32 != nullptr && blockIdx.x == 0 && tid == 0) {
+    obs32[0] = static_cast<std::uint32_t>(out_offsets[n]);
+  }
+  if (obs32 != nullptr && max_key_bytes >= 0) {
+    auto const stride = static_cast<int64_t>(gridDim.x) * kGatherThreads;
+    for (int64_t k = static_cast<int64_t>(blockIdx.x) * kGatherThreads + tid; k < num_keys;
+         k += stride) {
+      int32_t const len = key_offsets[k + 1] - key_offsets[k];
+      if (len < 0 || len > max_key_bytes) { obs32[1] = 1u; }
+    }
   }
   int64_t const num_tiles = (static_cast<int64_t>(n) + kGatherTile - 1) / kGatherTile;
   for (int64_t tile = blockIdx.x; tile < num_tiles; tile += gridDim.x) {
@@ -780,7 +792,19 @@ __global__ void __launch_bounds__(kGatherThreads)
       src[j]         = key < 0 || key >= num_keys ? 0 : key_offsets[key];
     }
     __syncthreads();
+    bool bad = false;
+    for (int j = tid; j < rows; j += kGatherThreads) {
+      if (off[j] < 0 || off[j + 1] < off[j]) { bad = true; }
+    }
+    if (__syncthreads_or(bad)) {
+      if (obs32 != nullptr && tid == 0) { obs32[1] = 1u; }
+      continue;
+    }
     int64_t const begin = off[0], end = off[rows];
+    if (begin == end) {
+      __syncthreads();
+      continue;
+    }
     char const* const keys_end = key_chars + key_offsets[num_keys];
     for (int64_t chunk = (begin >> 4) + tid; chunk < (end + 15) >> 4; chunk += kGatherThreads) {
       int64_t const lo = max(chunk * 16, begin), hi = min(chunk * 16 + 16, end);
@@ -797,7 +821,7 @@ __global__ void __launch_bounds__(kGatherThreads)
       std::uint64_t word[2] = {0, 0};
       int r                 = a;
       for (int64_t p = lo; p < hi;) {
-        while (off[r + 1] <= p)
+        while (r + 1 < rows && off[r + 1] <= p)
           ++r;
         int64_t const run_end = min(static_cast<int64_t>(off[r + 1]), hi);
         gather_run(word,
@@ -862,35 +886,48 @@ std::unique_ptr<cudf::column> try_decode_tile_gather(cudf::strings_column_view c
                                    lengths,
                                    int32_t{0},
                                    cuda::std::plus<int32_t>{});
+  // A filtered decode's stored decoded_chars bounds every encoded row, not just the survivors.
+  // Past 64 MiB, read back the scanned total instead of over-allocating for a selective filter.
+  constexpr std::int64_t kMaxBoundOnlyAlloc = std::int64_t{64} << 20;
+  bool const use_stored_chars =
+    stored_chars && (!decoded_chars_bound_only || known_decoded_chars <= kMaxBoundOnlyAlloc);
   int32_t total_bytes = 0;
-  if (stored_chars) {
+  if (use_stored_chars) {
     total_bytes = static_cast<int32_t>(known_decoded_chars);
   } else {
     read_device_bytes_completed(&total_bytes, out_offsets + n_rows, sizeof total_bytes, stream);
+    if (total_bytes < 0) {
+      throw std::runtime_error("dictionary decode: decoded size overflows INT32");
+    }
   }
 
   auto chars = make_column_data_buffer(static_cast<std::size_t>(total_bytes), stream, mr);
   // A stored size below the real one only bounds the gather; the decode then fails once its
   // session completes.
-  std::shared_ptr<std::uint64_t> observed;
-  if (stored_chars) {
-    observed = pinned_completion_slot();
-    frame.check_on_completion([observed, decoded_chars_bound_only, total_bytes] {
+  auto observed = pinned_completion_slot();
+  *observed     = 0;
+  frame.check_on_completion(
+    [observed, stored_chars, decoded_chars_bound_only, known_decoded_chars] {
+      if ((*observed >> 32) != 0) {
+        throw std::runtime_error(
+          "dictionary decode: offsets overflow or exceed the stored longest key");
+      }
       auto const total = static_cast<std::int64_t>(*observed & 0xffffffffu);
-      if (decoded_chars_bound_only ? total > total_bytes : total != total_bytes) {
+      if (stored_chars &&
+          (decoded_chars_bound_only ? total > known_decoded_chars : total != known_decoded_chars)) {
         throw std::runtime_error("dictionary decode: the rows decode to " + std::to_string(total) +
-                                 " bytes, not the stored " + std::to_string(total_bytes));
+                                 " bytes, not the stored " + std::to_string(known_decoded_chars));
       }
     });
-  }
   auto const num_tiles = (static_cast<int64_t>(n_rows) + kGatherTile - 1) / kGatherTile;
-  auto const grid      = std::min(num_tiles, resident_blocks(dictionary_tile_gather, 0));
+  auto const grid = std::min(num_tiles, resident_blocks(dictionary_tile_gather, kGatherThreads, 0));
   dictionary_tile_gather<<<static_cast<unsigned>(grid), kGatherThreads, 0, stream.get()>>>(
     ix,
     n_rows,
     key_offsets,
     keys.chars_begin(stream),
     num_keys,
+    known_max_key_bytes,
     out_offsets,
     reinterpret_cast<char*>(chars.data()),
     static_cast<int64_t>(total_bytes),
