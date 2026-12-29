@@ -42,6 +42,7 @@
 #include <thrust/tabulate.h>
 #include <thrust/transform.h>
 #include <thrust/transform_reduce.h>
+#include <thrust/transform_scan.h>
 
 #include <algorithm>
 #include <cstdio>
@@ -255,6 +256,50 @@ uploaded_needles upload_needles(std::vector<std::string> const& needles, decode_
   return {std::move(storage), view};
 }
 
+// ORs the `left` bytes at `from` into the 16B chunk `word` from byte `at` on, 4B at a time: two
+// aligned words and a funnel shift, or single bytes within 8B of `keys_end`.
+__device__ void gather_run(
+  std::uint64_t (&word)[2], int at, char const* from, int left, char const* keys_end)
+{
+  while (left > 0) {
+    int const take = min(left, 4);
+    auto const aligned =
+      reinterpret_cast<char const*>(reinterpret_cast<std::uintptr_t>(from) & ~std::uintptr_t{3});
+    std::uint32_t v = 0;
+    if (aligned + 8 <= keys_end) {
+      auto const* const w = reinterpret_cast<std::uint32_t const*>(aligned);
+      v                   = __funnelshift_r(w[0], w[1], 8 * static_cast<unsigned>(from - aligned));
+    } else {
+      for (int k = 0; k < take; ++k)
+        v |= static_cast<std::uint32_t>(static_cast<unsigned char>(from[k])) << (8 * k);
+    }
+    if (take < 4) v &= (1u << (8 * take)) - 1;
+    if (at < 8) {
+      word[0] |= static_cast<std::uint64_t>(v) << (8 * at);
+      if (at > 4) word[1] |= static_cast<std::uint64_t>(v) >> (8 * (8 - at));
+    } else {
+      word[1] |= static_cast<std::uint64_t>(v) << (8 * (at - 8));
+    }
+    at += take;
+    from += take;
+    left -= take;
+  }
+}
+
+// Writes the 16B chunk `word` at out + base: one aligned store when `whole`, else its first n
+// bytes one at a time.
+__device__ void store_chunk(
+  std::uint64_t const (&word)[2], char* out, int64_t base, int n, bool whole)
+{
+  if (whole) {
+    *reinterpret_cast<ulonglong2*>(out + base) = make_ulonglong2(word[0], word[1]);
+    return;
+  }
+  for (int i = 0; i < n; ++i)
+    out[base + i] =
+      static_cast<char>((i < 8 ? word[0] >> (8 * i) : word[1] >> (8 * (i - 8))) & 0xff);
+}
+
 // Constant-width null-free decode: analytic offsets + flat byte gather (skips cudf's
 // batched-memcpy gather, offsets scan, and null-mask pass). nullptr = ineligible.
 std::unique_ptr<cudf::column> try_decode_constant_width(cudf::strings_column_view const& keys,
@@ -297,6 +342,7 @@ std::unique_ptr<cudf::column> try_decode_constant_width(cudf::strings_column_vie
   int64_t const nchunks = (nbytes + 15) / 16;
   auto const n_keys     = keys.size();
   bool const big_pool   = static_cast<int64_t>(n_keys) * width > (1 << 20);
+  auto const* keys_end  = kc + static_cast<int64_t>(n_keys) * width;
   if (width <= 16 && big_pool) {
     rmm::device_buffer padded(static_cast<std::size_t>(n_keys) * 16, stream, mr);
     {
@@ -329,35 +375,27 @@ std::unique_ptr<cudf::column> try_decode_constant_width(cudf::strings_column_vie
       case 16: padded_gather_chunks<16>(pool, ix, out, nbytes, frame); break;
     }
   } else {
-    thrust::for_each_n(rmm::exec_policy_nosync(stream, mr),
-                       thrust::counting_iterator<int64_t>(0),
-                       nchunks,
-                       [=] __device__(int64_t t) {
-                         int64_t const base = t * 16;
-                         int const n = nbytes - base < 16 ? static_cast<int>(nbytes - base) : 16;
-                         char b[16];
-                         int64_t row       = base / width;
-                         int64_t row_start = row * width;
-                         for (int i = 0; i < n;) {
-                           auto const key_base = static_cast<int64_t>(ix[row]) * width;
-                           int const in_row    = static_cast<int>(base + i - row_start);
-                           int64_t const left  = width - in_row;
-                           int const take      = left < n - i ? static_cast<int>(left) : n - i;
-                           for (int j = 0; j < take; ++j)
-                             b[i + j] = kc[key_base + in_row + j];
-                           i += take;
-                           row_start += width;
-                           ++row;
-                         }
-                         if (n == 16) {
-                           uint4 v;
-                           memcpy(&v, b, 16);
-                           *reinterpret_cast<uint4*>(out + base) = v;
-                         } else {
-                           for (int i = 0; i < n; ++i)
-                             out[base + i] = b[i];
-                         }
-                       });
+    thrust::for_each_n(
+      rmm::exec_policy_nosync(stream, mr),
+      thrust::counting_iterator<int64_t>(0),
+      nchunks,
+      [=] __device__(int64_t t) {
+        int64_t const base    = t * 16;
+        int const n           = nbytes - base < 16 ? static_cast<int>(nbytes - base) : 16;
+        std::uint64_t word[2] = {0, 0};
+        int64_t row           = base / width;
+        int64_t row_start     = row * width;
+        for (int i = 0; i < n;) {
+          int const in_row   = static_cast<int>(base + i - row_start);
+          int64_t const left = width - in_row;
+          int const take     = left < n - i ? static_cast<int>(left) : n - i;
+          gather_run(word, i, kc + static_cast<int64_t>(ix[row]) * width + in_row, take, keys_end);
+          i += take;
+          row_start += width;
+          ++row;
+        }
+        store_chunk(word, out, base, n, n == 16);
+      });
   }
   return output;
 }
@@ -700,6 +738,172 @@ std::unique_ptr<cudf::column> try_decode_small_dictionary(cudf::strings_column_v
     cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr));
 }
 
+// Any other null-free dictionary: each row's offset is the scan of its key's length, then every
+// tile of kGatherTile rows stages its offsets and key starts in shared memory and writes its chars
+// as aligned 16B chunks, each found by a binary search over the tile's offsets. A code outside the
+// keys decodes to an empty row, in the scan and the gather alike.
+constexpr int kGatherThreads = 256;
+constexpr int kGatherTile    = kGatherThreads * 4;
+
+__device__ int32_t gather_key_length(int32_t const* key_offsets, int32_t num_keys, int32_t key)
+{
+  return key < 0 || key >= num_keys ? 0 : key_offsets[key + 1] - key_offsets[key];
+}
+
+// If observed is set, block 0 writes the scanned total bytes to it, for the decode to check the
+// stored size against.
+__global__ void __launch_bounds__(kGatherThreads)
+  dictionary_tile_gather(int32_t const* __restrict__ ix,
+                         cudf::size_type n,
+                         int32_t const* __restrict__ key_offsets,
+                         char const* __restrict__ key_chars,
+                         int32_t num_keys,
+                         int32_t const* __restrict__ out_offsets,
+                         char* __restrict__ out,
+                         int64_t out_bytes,
+                         std::uint64_t* observed)
+{
+  __shared__ int32_t off[kGatherTile + 1];
+  __shared__ int32_t src[kGatherTile];
+  int const tid = static_cast<int>(threadIdx.x);
+  if (observed != nullptr && blockIdx.x == 0 && tid == 0) {
+    *observed = static_cast<std::uint32_t>(out_offsets[n]);
+  }
+  int64_t const num_tiles = (static_cast<int64_t>(n) + kGatherTile - 1) / kGatherTile;
+  for (int64_t tile = blockIdx.x; tile < num_tiles; tile += gridDim.x) {
+    int64_t const first = tile * kGatherTile;
+    int const rows      = static_cast<int>(min(static_cast<int64_t>(kGatherTile), n - first));
+    for (int j = tid; j <= rows; j += kGatherThreads)
+      off[j] = out_offsets[first + j];
+    for (int j = tid; j < rows; j += kGatherThreads) {
+      auto const key = ix[first + j];
+      src[j]         = key < 0 || key >= num_keys ? 0 : key_offsets[key];
+    }
+    __syncthreads();
+    int64_t const begin = off[0], end = off[rows];
+    char const* const keys_end = key_chars + key_offsets[num_keys];
+    for (int64_t chunk = (begin >> 4) + tid; chunk < (end + 15) >> 4; chunk += kGatherThreads) {
+      int64_t const lo = max(chunk * 16, begin), hi = min(chunk * 16 + 16, end);
+      // The last row starting at or before lo; empty rows before it are skipped below.
+      int a = 0, b = rows - 1;
+      while (a < b) {
+        int const m = (a + b + 1) >> 1;
+        if (off[m] <= lo) {
+          a = m;
+        } else {
+          b = m - 1;
+        }
+      }
+      std::uint64_t word[2] = {0, 0};
+      int r                 = a;
+      for (int64_t p = lo; p < hi;) {
+        while (off[r + 1] <= p)
+          ++r;
+        int64_t const run_end = min(static_cast<int64_t>(off[r + 1]), hi);
+        gather_run(word,
+                   static_cast<int>(p - chunk * 16),
+                   key_chars + src[r] + (p - off[r]),
+                   static_cast<int>(run_end - p),
+                   keys_end);
+        p = run_end;
+      }
+      // A chunk shared with a neighboring tile, or past the buffer, is written a byte at a time.
+      if (lo == chunk * 16 && hi == chunk * 16 + 16 && hi <= out_bytes) {
+        store_chunk(word, out, lo, 16, true);
+      } else {
+        for (int64_t p = lo; p < min(hi, out_bytes); ++p) {
+          auto const at = static_cast<int>(p - chunk * 16);
+          out[p] =
+            static_cast<char>((at < 8 ? word[0] >> (8 * at) : word[1] >> (8 * (at - 8))) & 0xff);
+        }
+      }
+    }
+    __syncthreads();
+  }
+}
+
+// Null-free decode of a dictionary of any key count and length (dictionary_tile_gather). Needs a
+// stored decoded size, or a stored longest key to bound it, so the INT32 offsets cannot overflow.
+// nullptr = ineligible.
+std::unique_ptr<cudf::column> try_decode_tile_gather(cudf::strings_column_view const& keys,
+                                                     cudf::column_view const& indices,
+                                                     std::int32_t known_max_key_bytes,
+                                                     std::int64_t known_decoded_chars,
+                                                     bool decoded_chars_bound_only,
+                                                     decode_frame& frame)
+{
+  auto const stream = frame.stream();
+  auto const mr     = frame.mr();
+  if (indices.null_count() > 0 || keys.parent().null_count() > 0) return nullptr;
+  if (indices.type().id() != cudf::type_id::INT32) return nullptr;
+  if (keys.offsets().type().id() != cudf::type_id::INT32) return nullptr;
+  auto const num_keys = keys.size();
+  auto const n_rows   = indices.size();
+  if (num_keys <= 0 || n_rows == 0) return nullptr;
+  constexpr auto kMaxChars = static_cast<std::int64_t>(std::numeric_limits<cudf::size_type>::max());
+  bool const stored_chars  = known_decoded_chars >= 0 && known_decoded_chars <= kMaxChars;
+  if (!stored_chars && !(known_max_key_bytes >= 0 &&
+                         static_cast<std::int64_t>(n_rows) * known_max_key_bytes <= kMaxChars))
+    return nullptr;
+
+  auto const* const ix          = indices.data<int32_t>();
+  auto const* const key_offsets = keys.offsets().data<int32_t>() + keys.offset();
+  auto offsets                  = cudf::make_fixed_width_column(
+    cudf::data_type{cudf::type_id::INT32}, n_rows + 1, cudf::mask_state::UNALLOCATED, stream, mr);
+  auto* const out_offsets = offsets->mutable_view().data<int32_t>();
+  auto const lengths      = cuda::proclaim_return_type<int32_t>(
+    [ix, key_offsets, num_keys, n_rows] __device__(cudf::size_type i) -> int32_t {
+      return i < n_rows ? gather_key_length(key_offsets, num_keys, ix[i]) : 0;
+    });
+  thrust::transform_exclusive_scan(rmm::exec_policy_nosync(stream, mr),
+                                   thrust::counting_iterator<cudf::size_type>(0),
+                                   thrust::counting_iterator<cudf::size_type>(n_rows + 1),
+                                   out_offsets,
+                                   lengths,
+                                   int32_t{0},
+                                   cuda::std::plus<int32_t>{});
+  int32_t total_bytes = 0;
+  if (stored_chars) {
+    total_bytes = static_cast<int32_t>(known_decoded_chars);
+  } else {
+    read_device_bytes_completed(&total_bytes, out_offsets + n_rows, sizeof total_bytes, stream);
+  }
+
+  auto chars = make_column_data_buffer(static_cast<std::size_t>(total_bytes), stream, mr);
+  // A stored size below the real one only bounds the gather; the decode then fails once its
+  // session completes.
+  std::shared_ptr<std::uint64_t> observed;
+  if (stored_chars) {
+    observed = pinned_completion_slot();
+    frame.check_on_completion([observed, decoded_chars_bound_only, total_bytes] {
+      auto const total = static_cast<std::int64_t>(*observed & 0xffffffffu);
+      if (decoded_chars_bound_only ? total > total_bytes : total != total_bytes) {
+        throw std::runtime_error("dictionary decode: the rows decode to " + std::to_string(total) +
+                                 " bytes, not the stored " + std::to_string(total_bytes));
+      }
+    });
+  }
+  auto const num_tiles = (static_cast<int64_t>(n_rows) + kGatherTile - 1) / kGatherTile;
+  auto const grid      = std::min(num_tiles, resident_blocks(dictionary_tile_gather, 0));
+  dictionary_tile_gather<<<static_cast<unsigned>(grid), kGatherThreads, 0, stream.get()>>>(
+    ix,
+    n_rows,
+    key_offsets,
+    keys.chars_begin(stream),
+    num_keys,
+    out_offsets,
+    reinterpret_cast<char*>(chars.data()),
+    static_cast<int64_t>(total_bytes),
+    observed.get());
+  throw_if_cuda_error(cudaGetLastError(), "dictionary decode: tile gather");
+  return cudf::make_strings_column(
+    n_rows,
+    std::move(offsets),
+    strings_data_buffer(std::move(chars)),
+    0,
+    cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr));
+}
+
 std::unique_ptr<dictionary_compressed_representation> dictionary_compress_impl(
   cudf::column_view const& col, ::cuda::stream_ref stream, ::cuda::mr::device_resource_ref mr)
 {
@@ -863,6 +1067,13 @@ std::unique_ptr<cudf::column> dictionary_compressed_representation::decompress(
                                                 decoded_chars,
                                                 decoded_chars_bound_only,
                                                 frame))
+    return output;
+  if (auto output = try_decode_tile_gather(cudf::strings_column_view(dv.keys()),
+                                           dv.indices(),
+                                           max_key_bytes,
+                                           decoded_chars,
+                                           decoded_chars_bound_only,
+                                           frame))
     return output;
   return cudf::dictionary::decode(dict_column->view(), stream, mr);
 }

@@ -1113,6 +1113,74 @@ void test_dictionary_stored_sizes_checked()
          "dictionary stored sizes: the leaf decodes again with its real sizes");
 }
 
+// A dictionary past the small-dictionary limits (more keys, longer keys, an empty key) decodes
+// with the tile gather, sized from its stored decoded chars, or from its longest key and a
+// readback when only that is stored. One whose stored decoded chars are wrong fails once its
+// session completes. Keys of one width over 16B take the constant-width gather instead.
+void test_dictionary_tile_gather_decode()
+{
+  ::cuda::stream_ref stream = cudf::get_default_stream();
+  auto mr                   = rmm::mr::get_current_device_resource_ref();
+  struct shape {
+    char const* what;
+    std::size_t keys;
+    std::size_t min_len;
+    std::size_t max_len;
+  };
+  for (auto const& sh : {shape{"300 keys of 21-30 bytes", 300, 21, 30},
+                         shape{"40 keys of 40-90 bytes", 40, 40, 90},
+                         shape{"3000 keys of 0-70 bytes", 3000, 0, 70},
+                         shape{"500 keys of 61 bytes", 500, 61, 61}}) {
+    bool const tile_gather = sh.min_len != sh.max_len;
+    std::vector<std::string> keys(sh.keys);
+    for (std::size_t k = 0; k < sh.keys; ++k) {
+      auto const len = sh.min_len + (k * 7919) % (sh.max_len - sh.min_len + 1);
+      keys[k]        = std::string(len, static_cast<char>('a' + k % 26));
+      for (std::size_t c = 0; c < len; c += 5)
+        keys[k][c] = static_cast<char>('0' + (k + c) % 10);
+    }
+    std::vector<std::string> values(70'000);
+    for (std::size_t i = 0; i < values.size(); ++i)
+      values[i] = keys[(i * 31 + i / 13) % keys.size()];
+    auto const input = make_strings_column(values, {}, stream);
+    auto ct          = simpatico::compress_with_plan(
+      cudf::table_view{{input->view()}}, "input -> dictionary\n", stream, mr);
+    auto& nodes = ct.columns.front().plan_tree->nodes;
+    auto node   = std::find_if(
+      nodes.begin(), nodes.end(), [](auto const& n) { return n.op == "dictionary" && n.rep; });
+    std::string const label = std::string("dictionary tile gather, ") + sh.what + ": ";
+    expect(node != nodes.end(), (label + "plan has no dictionary leaf").c_str());
+    auto* rep = dynamic_cast<simpatico::dictionary_compressed_representation*>(node->rep.get());
+    expect(rep != nullptr && rep->max_key_bytes >= 0 && rep->decoded_chars > 0,
+           (label + "the leaf stores its longest key and decoded chars").c_str());
+    auto const max_key_bytes = rep->max_key_bytes;
+    auto const decoded_chars = rep->decoded_chars;
+    auto const decodes       = [&](char const* what) {
+      auto const out =
+        simpatico::decompress_standalone_representation(node->rep.get(), stream, mr, nullptr);
+      expect(out != nullptr && strings_equal(input->view(), out->view(), stream),
+             (label + what).c_str());
+    };
+    decodes("decodes with its stored sizes");
+    rep->decoded_chars = -1;
+    decodes("decodes with only its longest key stored");
+    rep->max_key_bytes = -1;
+    decodes("decodes with neither stored");
+    rep->max_key_bytes = max_key_bytes;
+    for (auto const wrong : {decoded_chars - 7, decoded_chars + 16}) {
+      if (!tile_gather) break;
+      rep->decoded_chars = wrong;
+      expect(throws<std::runtime_error>([&] {
+               (void)simpatico::decompress_standalone_representation(
+                 node->rep.get(), stream, mr, nullptr);
+             }),
+             (label + "wrong stored decoded chars fail the decode").c_str());
+    }
+    rep->decoded_chars = decoded_chars;
+    decodes("decodes again with its real sizes");
+  }
+}
+
 // Reconstruction must preserve the format, and must guard callers that do not
 // come through the .hpln parser (e.g. the decode bridge).
 void test_nvcomp_reconstruction_metadata()
@@ -2181,6 +2249,7 @@ int main()
     {"nvcomp_payload_compatibility", test_nvcomp_payload_compatibility},
     {"nvcomp_corrupt_frame", test_nvcomp_corrupt_frame_fails_decode},
     {"dictionary_stored_sizes", test_dictionary_stored_sizes_checked},
+    {"dictionary_tile_gather_decode", test_dictionary_tile_gather_decode},
     {"dictionary_stored_key_width", test_dictionary_stored_key_width_checked},
     {"nvcomp_reconstruction_metadata", test_nvcomp_reconstruction_metadata},
     {"identity_string_roundtrip", test_identity_string_roundtrip},
