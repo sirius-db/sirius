@@ -40,6 +40,7 @@
 #include <op/scan/key_range_pruning.hpp>
 #include <op/scan/parquet_batch_layout.hpp>
 #include <op/scan/parquet_byte_range.hpp>
+#include <op/scan/parquet_dictionary_columns.hpp>
 #include <op/scan/parquet_materialize.hpp>
 #include <op/scan/parquet_metadata.hpp>
 #include <op/scan/parquet_scan_core.hpp>
@@ -53,6 +54,7 @@
 #include <transparent/read_view_registry.hpp>
 
 // cudf
+#include <cudf/ast/expressions.hpp>
 #include <cudf/binaryop.hpp>
 #include <cudf/column/column_factories.hpp>
 #include <cudf/concatenate.hpp>
@@ -2823,14 +2825,48 @@ std::unique_ptr<cudf::table> normalize_provenance(
 }
 
 /// Which reader columns (D order) the plan carries as DICTIONARY32, or empty when none is.
-std::vector<bool> dictionary_reader_positions(scan_plan const& plan,
-                                              std::vector<std::size_t> const& dictionary_outputs)
+/// The column names @p expr references, or nullopt when it references a column by index.
+std::optional<std::unordered_set<std::string>> filter_column_names(
+  cudf::ast::expression const& expr)
 {
+  std::unordered_set<std::string> names;
+  bool by_index      = false;
+  auto const collect = [&](auto const& self, cudf::ast::expression const& node) -> void {
+    if (auto const* operation = dynamic_cast<cudf::ast::operation const*>(&node)) {
+      for (auto const& operand : operation->get_operands()) {
+        self(self, operand.get());
+      }
+    } else if (auto const* named = dynamic_cast<cudf::ast::column_name_reference const*>(&node)) {
+      names.insert(named->get_column_name());
+    } else if (dynamic_cast<cudf::ast::column_reference const*>(&node) != nullptr) {
+      by_index = true;
+    }
+  };
+  collect(collect, expr);
+  if (by_index) { return std::nullopt; }
+  return names;
+}
+
+/// The data columns the reader returns as DICTIONARY32: those the plan carries that @p filter, the
+/// reader's row filter, does not reference. A reader that names its dictionary columns still
+/// transcodes those; an older one transcodes nothing under a row filter, so it is asked for none.
+std::vector<bool> dictionary_reader_positions(scan_plan const& plan,
+                                              std::vector<std::size_t> const& dictionary_outputs,
+                                              cudf::ast::expression const* filter)
+{
+  std::unordered_set<std::string> filtered;
+  if (filter != nullptr) {
+    if constexpr (!parquet_reader_names_dictionary_columns) { return {}; }
+    auto names = filter_column_names(*filter);
+    if (!names) { return {}; }
+    filtered = std::move(*names);
+  }
   std::vector<bool> positions;
   for (auto const output_idx : dictionary_outputs) {
     if (output_idx >= plan.output_layout.size()) { continue; }
     auto const& entry = plan.output_layout[output_idx];
-    if (entry.source != scan_plan::output_entry::DATA || entry.idx >= plan.data_columns.size()) {
+    if (entry.source != scan_plan::output_entry::DATA || entry.idx >= plan.data_columns.size() ||
+        filtered.contains(plan.data_columns[entry.idx].name)) {
       continue;
     }
     if (positions.empty()) { positions.assign(plan.data_columns.size(), false); }
@@ -2839,13 +2875,13 @@ std::vector<bool> dictionary_reader_positions(scan_plan const& plan,
   return positions;
 }
 
-/// The reader returns every flat string column as a dictionary once asked for one; decode those the
-/// plan does not carry, before the scan's filter or projection reads them as strings, and those
-/// whose keys exceed the carrier cap.
+/// An older reader returns every flat string column as a dictionary once asked for one; decode
+/// those the plan does not carry, before the scan's filter or projection reads them as strings, and
+/// those whose keys exceed the carrier cap.
 std::unique_ptr<cudf::table> decode_uncarried_dictionaries(std::unique_ptr<cudf::table> table,
                                                            std::vector<bool> const& carried,
                                                            ::cuda::stream_ref stream,
-                                                           rmm::device_async_resource_ref mr)
+                                                           ::cuda::mr::device_resource_ref mr)
 {
   auto columns = table->release();
   for (std::size_t idx = 0; idx < columns.size(); ++idx) {
@@ -3227,21 +3263,26 @@ filtered_table parquet_scan_core::decode_metadata_to_table(
     // The all-pruned split is left to read_parquet: it has no row groups to
     // enumerate, and set_num_rows(0) already builds the schema-correct empty
     // table without touching a data page. `read` holds what is left to read after the key ranges.
-    // Under a row filter (static or a run-time join filter) or a field mapping cuDF skips the
-    // page-level transcode and would hash-encode every string column, so the read stays on strings;
-    // a carrier's consumers accept its STRING form.
-    // TODO: request dictionaries per column once cuDF supports it (NVIDIA/cudf#24798), so a plainly
-    // stored string column no longer blocks the carriers of the others.
+    bool const bulk = !nothing_to_read && prefers_bulk_materialize(read.sources, opts);
+    // Asked for dictionaries, the general route transcodes a column's dictionary pages without
+    // building its strings. The hybrid readers of the bulk route build them and encode them, and a
+    // field mapping reads by column index, so those reads stay on strings; a carrier's consumers
+    // accept its STRING form.
     auto const dictionary_positions =
-      split.field_mapping || reader_filter_root
+      bulk || split.field_mapping
         ? std::vector<bool>{}
-        : dictionary_reader_positions(*split.plan, _info->dictionary_outputs);
-    if (!dictionary_positions.empty()) { opts.enable_output_dict_columns(true); }
+        : dictionary_reader_positions(*split.plan, _info->dictionary_outputs, reader_filter_root);
+    if (!dictionary_positions.empty()) {
+      std::vector<std::string> names;
+      for (std::size_t idx = 0; idx < dictionary_positions.size(); ++idx) {
+        if (dictionary_positions[idx]) { names.push_back(split.plan->data_columns[idx].name); }
+      }
+      request_dictionary_columns(opts, std::move(names));
+    }
     if (!nothing_to_read && _info->profiles->counters)
       for (auto const slice : read.slices)
         _info->profiles->counters->reader_call(split.rg_slices[slice].file_path);
     _reader_calls.fetch_add(1, std::memory_order_relaxed);
-    bool const bulk = !nothing_to_read && prefers_bulk_materialize(read.sources, opts);
     if (bulk) {
       // The split's byte ranges were computed for the row groups it was planned with, one vector
       // per slice. After a skip a file keeps its vector only if it kept every row group; the

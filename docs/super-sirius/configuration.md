@@ -1064,7 +1064,7 @@ configs. Use `enable_dynamic_filter_multi_partition: false` to disable accumulat
 |-----------|---------|-------------|
 | `scan_task_batch_size` | Shared physical/effective GPU batch default described above | Target batch size for DuckDB scan tasks; must be greater than zero |
 | `enable_compressed_materialization` | true | Store eligible integer and fixed-point DECIMAL values in value-preserving narrower carriers when exact pin-time bounds permit it; restore native carriers at type-sensitive boundaries. |
-| `enable_dictionary_carrier` | false | Keep VARCHAR columns the source stores as a dictionary (a Simpatico pin, a dictionary-encoded Parquet column of an unfiltered scan, a low-cardinality DuckDB table column) as DICTIONARY32 carriers past the scan, so grouped aggregates group on the codes. Independent of `enable_compressed_materialization`. |
+| `enable_dictionary_carrier` | false | Keep VARCHAR columns the source stores as a dictionary (a Simpatico pin, a dictionary-encoded Parquet column, a low-cardinality DuckDB table column) as DICTIONARY32 carriers past the scan, so grouped aggregates group on the codes. Independent of `enable_compressed_materialization`. |
 | `max_sort_partition_bytes` | 0 (auto) | Max bytes per sort partition. Auto = 33% of GPU memory. |
 | `hash_partition_bytes` | Shared physical/effective GPU batch default described above | Target partition size for hash joins and group-bys, and the largest output batch a hash join gathers. An INNER or LEFT hash join task produces at most the larger of this and 256 MiB of output, and leaves the rest of its probe batch to further tasks. Must be greater than zero |
 | `concat_batch_bytes` | Shared physical/effective GPU batch default described above | Target output batch size for CONCAT and REPLICATE (`EXCEPT ALL` / `INTERSECT ALL`). REPLICATE may exceed the byte target by one row. A small value splits REPLICATE output into many small batches and slows those queries. 0 disables ordinary CONCAT coalescing and REPLICATE's byte target; CONCAT's `concat_all` mode still combines the whole partition. It is also how much input a hash PARTITION takes per task, up to 2 GiB and, for batches on a GPU, up to an eighth of that GPU's memory limit: its waiting input batches up to this size are hashed in one task and leave one batch per partition. 0 keeps one input batch per task |
@@ -1413,8 +1413,9 @@ SET enable_compressed_materialization = false;
 A VARCHAR column the scan does not filter on qualifies when its source stores it as a dictionary:
 - its GPU- or host-tier pin uses a Simpatico `dictionary` plan;
 - it is a Parquet column whose every chunk in the first file is dictionary-encoded with a dictionary
-  of at most 256 KB, the scan has no table filters, and every other projected string column is
-  dictionary-encoded too (cuDF returns all flat string columns as dictionaries or none);
+  of at most 256 KB. Before libcudf 27.02, the scan must also have no table filters, and every other
+  projected string column must be dictionary-encoded too (cuDF returns all flat string columns as
+  dictionaries or none);
 - it is a DuckDB table column whose distinct-count estimate is at most 65,536 and whose distinct
   values at their longest length fit the 512 KiB carrier cap.
 

@@ -30,6 +30,7 @@
 #include <duckdb/execution/column_binding_resolver.hpp>
 #include <duckdb/planner/logical_operator.hpp>
 #include <late_mat/defer_directive.hpp>
+#include <op/scan/parquet_dictionary_columns.hpp>
 #include <op/sirius_physical_table_scan.hpp>
 #include <planner/sirius_physical_plan_generator.hpp>
 #include <unistd.h>
@@ -227,20 +228,27 @@ class DictionaryCarrierFixture : public sirius::test::GpuExecutionFixture {
 }  // namespace
 
 TEST_CASE_METHOD(DictionaryCarrierFixture,
-                 "dictionary carrier - an unfiltered Parquet scan carries its dictionary columns",
+                 "dictionary carrier - a Parquet scan carries its dictionary columns",
                  "[integration][gpu_execution][dictionary_carrier]")
 {
+  // A reader that names its dictionary columns carries a column whatever the other columns are,
+  // and transcodes the columns its row filter does not reference.
+  constexpr std::size_t names_columns = sirius::op::scan::parquet_reader_names_dictionary_columns;
   CHECK(carried_dictionaries("SELECT low, count(*) FROM " + parquet + " GROUP BY low") == 1);
   CHECK(carried_dictionaries("SELECT low, x FROM " + parquet) == 1);
   CHECK(carried_dictionaries("SELECT low, nullable, \"group\" FROM " + parquet) == 3);
-  // cuDF would return the plainly stored `distinct_values` as a dictionary too, hash-encoding it.
-  CHECK(carried_dictionaries("SELECT low, distinct_values FROM " + parquet) == 0);
+  // An older reader would return the plainly stored `distinct_values` as a dictionary too,
+  // hash-encoding it.
+  CHECK(carried_dictionaries("SELECT low, distinct_values FROM " + parquet) == names_columns);
   CHECK(carried_dictionaries("SELECT low, max(distinct_values) FROM " + parquet +
-                             " GROUP BY low") == 0);
+                             " GROUP BY low") == names_columns);
   CHECK(carried_dictionaries("SELECT wide, count(*) FROM " + parquet + " GROUP BY wide") == 0);
-  // The reader's row filter would turn off cuDF's dictionary transcode.
+  // An older reader's row filter would turn off its dictionary transcode.
   CHECK(carried_dictionaries("SELECT low, count(*) FROM " + parquet +
-                             " WHERE x > 10 GROUP BY low") == 0);
+                             " WHERE x > 10 GROUP BY low") == names_columns);
+  // A filtered column keeps its strings; the other carried column does not.
+  CHECK(carried_dictionaries("SELECT low, \"group\" FROM " + parquet + " WHERE low > 'k1'") ==
+        names_columns);
   run_ok("SET enable_dictionary_carrier = false;");
   CHECK(carried_dictionaries("SELECT low, count(*) FROM " + parquet + " GROUP BY low") == 0);
 }
@@ -437,7 +445,11 @@ TEST_CASE_METHOD(DictionaryCarrierFixture,
                  "dictionary carrier - queries over Parquet carriers match DuckDB",
                  "[integration][gpu_execution][dictionary_carrier]")
 {
+  run_ok("SET enable_duckdb_fallback = false;");
+  auto const before = sirius::test::get_compressed_materialization_stats(*con);
   compare_all(parquet);
+  auto const after = sirius::test::get_compressed_materialization_stats(*con);
+  CHECK(after.scan_dictionary_carriers > before.scan_dictionary_carriers);
 }
 
 TEST_CASE_METHOD(DictionaryCarrierFixture,

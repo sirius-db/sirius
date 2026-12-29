@@ -48,6 +48,7 @@
 #include "op/scan/duckdb_mvcc_visibility.hpp"
 #include "op/scan/generator/generate_function.hpp"
 #include "op/scan/iceberg_metadata_reader.hpp"
+#include "op/scan/parquet_dictionary_columns.hpp"
 #include "op/scan/parquet_scan_types.hpp"
 #include "op/sirius_physical_filter.hpp"
 #include "op/sirius_physical_generator.hpp"
@@ -557,17 +558,23 @@ std::vector<cudf::data_type> source_dictionary_schema(
 // strings, the carrier's STRING form.
 constexpr duckdb::idx_t native_dictionary_carrier_max_distinct = 1 << 16;
 
-// The string columns among a Parquet scan's @p ids that every file's footer dictionary-encodes, or
-// none when a projected string column is stored plainly.
+// The string columns among a Parquet scan's @p ids that the first file's footer dictionary-encodes.
+// For a reader that returns every flat string column as a dictionary or none, none when a projected
+// string column is stored plainly or the scan is filtered.
 std::unordered_set<std::size_t> parquet_dictionary_columns(
   duckdb::ClientContext& context,
   duckdb::LogicalGet& op,
   const duckdb::vector<duckdb::ColumnIndex>& ids)
 {
+  constexpr bool names_columns = sirius::op::scan::parquet_reader_names_dictionary_columns;
   std::unordered_set<std::size_t> result;
-  // A filtered Parquet scan becomes a reader row filter, under which cuDF skips the page-level
-  // dictionary transcode, so the read stays on strings and planning a carrier gains nothing.
-  if (op.table_filters.HasFilters() || op.table_filters.HasMultiColumnFilters()) { return result; }
+  // A filtered Parquet scan becomes a reader row filter, under which an older cuDF skips the
+  // page-level dictionary transcode, so the read stays on strings and planning a carrier gains
+  // nothing. A newer one still transcodes the columns the filter does not reference.
+  if (!names_columns &&
+      (op.table_filters.HasFilters() || op.table_filters.HasMultiColumnFilters())) {
+    return result;
+  }
   auto const dictionary_bytes = sirius::transparent::parquet_dictionary_string_columns(context, op);
   for (auto const& id : ids) {
     if (!id.HasPrimaryIndex() || id.IsVirtualColumn()) { continue; }
@@ -576,11 +583,15 @@ std::unordered_set<std::size_t> parquet_dictionary_columns(
         op.returned_types[primary].id() != duckdb::LogicalTypeId::VARCHAR) {
       continue;
     }
-    // Asked for one dictionary, cuDF returns every flat string column as one, hash-encoding those
-    // it cannot transcode from dictionary pages. A projected string column stored plainly would pay
-    // that encode and the decode back, which can cost more than the carriers save.
+    // Asked for one dictionary, an older cuDF returns every flat string column as one,
+    // hash-encoding those it cannot transcode from dictionary pages. A projected string column
+    // stored plainly would pay that encode and the decode back, which can cost more than the
+    // carriers save.
     auto const found = dictionary_bytes.find(op.names[primary].GetIdentifierName());
-    if (found == dictionary_bytes.end()) { return {}; }
+    if (found == dictionary_bytes.end()) {
+      if constexpr (names_columns) { continue; }
+      return {};
+    }
     if (found->second <= sirius::transparent::parquet_dictionary_carrier_max_bytes) {
       result.insert(primary);
     }

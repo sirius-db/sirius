@@ -26,6 +26,7 @@
 #include <duckdb/common/unique_ptr.hpp>
 #include <duckdb/common/vector.hpp>
 
+#include <cstddef>
 #include <memory>
 #include <optional>
 #include <vector>
