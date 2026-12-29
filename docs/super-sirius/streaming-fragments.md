@@ -287,7 +287,11 @@ executions still queue. Build and submission can proceed while another fragment 
    cannot change a completed outcome or affect another execution.
 3. The owner calls `wait()` to join through transaction cleanup, including failed
    admission. An unmatched wait throws. A joined worker returns an `ExecutionStatus`
-   and may supply diagnostic text through `execution_error()`. Destroying the fragment
+   and may supply diagnostic text through `execution_error()`. The first window failure
+   determines the status. When the window has no classification, the adapter uses the
+   original exception type, including failures while opening the window. Source mismatches
+   give `SourceError`, exhausted GPU OOM retries give `AllocationFailure`, and other
+   exhausted retries give `Failed`. Diagnostics are optional. Destroying the fragment
    with a join outstanding requests a local stop and joins before destroying the plan,
    connection or captured resources.
 4. After successful completion use `result_to_arrow()` for results or `relay_from()`

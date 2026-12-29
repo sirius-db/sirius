@@ -9,7 +9,8 @@ use arrow_schema::{DataType, Field, Schema};
 use parquet::arrow::ArrowWriter;
 use prost::Message;
 use sirius_ffi::{
-    Cancellation, Fragment, SiriusContext, SiriusError, SubstraitResult, stream_view_name,
+    Cancellation, ExecutionStatus, Fragment, SiriusContext, SiriusError, SubstraitResult,
+    stream_view_name,
 };
 use substrait::proto::{NamedStruct, Plan, PlanRel, ReadRel, Rel, RelRoot, Type, plan_rel, rel};
 
@@ -553,4 +554,39 @@ fn async_execution_failure_is_distinct_from_rejection() {
     assert!(reader.result_to_arrow().is_err());
     let (next, expected) = parquet_fixture(dir.path(), "next.parquet", 5..10);
     assert_eq!(run_result_fragment(&ctx, &next), expected);
+}
+
+#[test]
+fn async_schema_drift_reports_source_error() {
+    let _guard = gpu_lock();
+    let dir = tempfile::tempdir().unwrap();
+    let (plan, _) = parquet_fixture(dir.path(), "input.parquet", 1..6);
+    let ctx = SiriusContext::new().unwrap();
+    let mut reader = ctx.fragment().unwrap();
+    reader.build(&plan).unwrap();
+
+    // Replace a bound input with a valid file whose projected columns are absent.
+    let path = dir.path().join("replacement.parquet");
+    let batch =
+        RecordBatch::try_from_iter([("other", Arc::new(Int64Array::from(vec![1])) as ArrayRef)])
+            .unwrap();
+    let mut writer =
+        ArrowWriter::try_new(std::fs::File::create(&path).unwrap(), batch.schema(), None).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+    std::fs::rename(path, dir.path().join("input.parquet")).unwrap();
+
+    let _stop = reader.start().unwrap();
+    let error = reader.wait().unwrap_err();
+    assert!(
+        matches!(
+            error,
+            SiriusError::Execution {
+                status: ExecutionStatus::SourceError,
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+    assert!(reader.result_to_arrow().is_err());
 }

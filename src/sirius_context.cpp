@@ -935,19 +935,21 @@ SiriusContext::StandaloneQueryScope::StandaloneQueryScope(
   ClientContext& context,
   std::string_view label,
   sirius::exec::query_admission::access kind,
-  std::optional<sirius::exec::cancel_token> token)
+  std::optional<sirius::exec::cancel_token> token,
+  std::exception_ptr* open_error)
   : ActiveQuery(
       AdmittedQuery(ctx,
                     ctx.acquire_query_lifecycle_slot(&context, kind, token ? &*token : nullptr),
                     [&context, token]() noexcept {
                       return context.IsInterrupted() || (token && token->cancelled());
                     })
-        .open(label, &context))
+        .open(label, &context, open_error))
 {
 }
 
 SiriusContext::ActiveQuery SiriusContext::AdmittedQuery::open(std::string_view label,
-                                                              ClientContext* host) &&
+                                                              ClientContext* host,
+                                                              std::exception_ptr* open_error) &&
 {
   if (!permit_) throw std::logic_error("query admission has already been consumed");
   auto permit = std::move(permit_);
@@ -1022,6 +1024,7 @@ SiriusContext::ActiveQuery SiriusContext::AdmittedQuery::open(std::string_view l
     return ActiveQuery(std::move(opening.registration));
   } catch (...) {
     opening.failure = std::current_exception();
+    if (open_error) *open_error = opening.failure;
     try {
       throw;
     } catch (SiriusRuntimeUnavailableException&) {

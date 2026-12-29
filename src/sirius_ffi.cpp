@@ -60,6 +60,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
+#include <exception>
 #include <functional>
 #include <map>
 #include <memory>
@@ -750,47 +751,53 @@ std::unique_ptr<Cancellation> Fragment::start()
   return handle;
 }
 
+namespace {
+
+// Admission, transaction boundaries and a failed open can precede a window verdict.
+transparent::late_failure_cause exception_cause(std::exception_ptr error)
+{
+  using enum transparent::late_failure_cause;
+  try {
+    std::rethrow_exception(error);
+  } catch (const sirius::query_interrupted&) {
+    return cancelled;
+  } catch (const duckdb::OutOfMemoryException&) {
+    return allocation_failure;
+  } catch (...) {
+    return transparent::classify_failure(error).cause;
+  }
+}
+
+}  // namespace
+
 ExecutionStatus Fragment::wait()
 {
   if (!impl_->fragment) {
     throw sirius::invalid_input_exception("Fragment: wait() needs an outstanding start()");
   }
-  auto outcome = impl_->fragment->join();
-  if (!outcome) { return ExecutionStatus::kSuccess; }
-  auto failure = [&](ExecutionStatus status, const std::exception& error) noexcept {
+  auto [error, open_error, cause] = impl_->fragment->join();
+  if (!error) { return ExecutionStatus::kSuccess; }
+  if (open_error) error = std::move(open_error);
+  try {
+    std::rethrow_exception(error);
+  } catch (const std::exception& e) {
     try {
-      impl_->error = error.what();
+      impl_->error = e.what();
     } catch (...) {  // Diagnostics must never replace the execution outcome.
     }
-    return status;
-  };
-  try {
-    std::rethrow_exception(outcome);
-  } catch (const duckdb::InterruptException& e) {
-    return failure(ExecutionStatus::kCancelled, e);
-  } catch (const sirius::query_interrupted& e) {
-    return failure(ExecutionStatus::kCancelled, e);
-  } catch (const std::bad_alloc& e) {
-    return failure(ExecutionStatus::kAllocationFailure, e);
-  } catch (const duckdb::OutOfMemoryException& e) {
-    return failure(ExecutionStatus::kAllocationFailure, e);
-  } catch (const duckdb::IOException& e) {
-    return failure(ExecutionStatus::kSourceError, e);
-  } catch (const transparent::classified_execution_error& e) {
-    using enum transparent::late_failure_cause;
-    switch (e.cause) {
-      case cancelled: return failure(ExecutionStatus::kCancelled, e);
-      case oom_exhausted:
-      case allocation_failure: return failure(ExecutionStatus::kAllocationFailure, e);
-      case physical_input:
-      case reader_io:
-      case object_changed: return failure(ExecutionStatus::kSourceError, e);
-      default: return failure(ExecutionStatus::kFailed, e);
-    }
-  } catch (const std::exception& e) {
-    return failure(ExecutionStatus::kFailed, e);
-  } catch (...) {
-    return ExecutionStatus::kFailed;
+  } catch (...) {  // An untyped exception can still have a window verdict.
+  }
+
+  using enum transparent::late_failure_cause;
+  if (cause == other) cause = exception_cause(error);
+  switch (cause) {
+    case cancelled: return ExecutionStatus::kCancelled;
+    case oom_exhausted:
+    case allocation_failure: return ExecutionStatus::kAllocationFailure;
+    case physical_input:
+    case reader_io:
+    case object_changed: return ExecutionStatus::kSourceError;
+    default: return ExecutionStatus::kFailed;
   }
 }
 

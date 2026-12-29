@@ -20,6 +20,7 @@
 #include "exec/stream_bind_catalog.hpp"
 #include "exec/stream_session.hpp"
 #include "op/sirius_physical_streaming_sink.hpp"
+#include "transparent/replay_admission.hpp"
 
 #include <duckdb/main/client_context.hpp>
 #include <duckdb/main/prepared_statement_data.hpp>
@@ -135,7 +136,12 @@ class streaming_fragment {
   /// Owner-thread access for adapters that distinguish join errors from worker failures.
   /// The connection remains lent until join() returns, even if the worker has finished.
   [[nodiscard]] bool joinable() const noexcept { return _worker.joinable(); }
-  [[nodiscard]] std::exception_ptr join();
+  struct execution_outcome {
+    std::exception_ptr error;
+    std::exception_ptr open_error;
+    transparent::late_failure_cause cause = transparent::late_failure_cause::other;
+  };
+  [[nodiscard]] execution_outcome join();
 
   /// Embedders with a private connection per fragment can opt in to relay within one runtime.
   enum class relay_scope { connection, runtime };
@@ -218,7 +224,7 @@ class streaming_fragment {
   // Pinned-table registry epoch the plan was generated against; run() rejects a changed one.
   std::uint64_t _planned_pin_epoch{0};
   duckdb::vector<sirius::logical_type> _sink_types;
-  std::exception_ptr _error;
+  execution_outcome _outcome;
   std::jthread _worker;  // Last so destruction stops and joins before any borrowed state dies.
 };
 

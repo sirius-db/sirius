@@ -371,7 +371,7 @@ void streaming_fragment::start(std::function<void(std::exception_ptr)> on_comple
         return {};
       },
       [this, notify = std::move(on_complete)](std::exception_ptr error) noexcept {
-        _error = error;
+        _outcome.error = error;
         if (!error) {
           _phase = phase::ran;
         } else if (_phase != phase::run_failed) {
@@ -396,17 +396,17 @@ void streaming_fragment::start(std::function<void(std::exception_ptr)> on_comple
 
 void streaming_fragment::wait()
 {
-  if (auto error = join()) { std::rethrow_exception(error); }
+  if (auto error = join().error) { std::rethrow_exception(error); }
 }
 
-std::exception_ptr streaming_fragment::join()
+streaming_fragment::execution_outcome streaming_fragment::join()
 {
   if (!joinable()) {
     throw sirius::invalid_input_exception(
       "streaming_fragment: wait() needs an outstanding start()");
   }
   _worker.join();
-  return _error;
+  return std::move(_outcome);
 }
 
 void streaming_fragment::fail(std::exception_ptr error) noexcept
@@ -424,8 +424,12 @@ void streaming_fragment::execute(duckdb::SiriusContext& runtime, std::optional<c
     execute_once(
       _plan_root,
       [&]() -> auto& {
-        return window.emplace(
-          runtime, _context, kFragmentQueryLabel, query_admission::access::query, token);
+        return window.emplace(runtime,
+                              _context,
+                              kFragmentQueryLabel,
+                              query_admission::access::query,
+                              token,
+                              &_outcome.open_error);
       },
       [&](auto& active) -> sirius::sirius_engine& {
         if (runtime.get_scan_manager().pin_registry_epoch() != _planned_pin_epoch) {
@@ -440,7 +444,12 @@ void streaming_fragment::execute(duckdb::SiriusContext& runtime, std::optional<c
       [&](auto& engine) {
         if (is_result()) { _result = engine.get_result(); }
       },
-      [](auto&, std::exception_ptr) { throw; });
+      [&](auto& active, std::exception_ptr) {
+        // The promise carries the original exception. Only the live window can tell
+        // e.g. exhausted OOM retries from other retries with the same exception type.
+        _outcome.cause = active.failure().cause;
+        throw;
+      });
     if (_result && _result->HasError()) { _result->ThrowError(); }
   } catch (...) {
     fail(std::current_exception());
