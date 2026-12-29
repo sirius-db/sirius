@@ -772,12 +772,43 @@ void SiriusContext::drop_query_runtime_state_best_effort(sirius::query_id_t quer
 
 SiriusContext::SlotGuard::SlotGuard(SiriusContext& ctx,
                                     ClientContext& context,
-                                    sirius::exec::query_admission::access kind,
-                                    const std::optional<SharedAdmission>& shared)
-  : permit_(ctx.acquire_query_lifecycle_slot(&context, kind, nullptr, shared))
+                                    sirius::exec::query_admission::access kind)
+  : permit_(ctx.acquire_query_lifecycle_slot(&context, kind))
 {
 }
 SiriusContext::SlotGuard::~SlotGuard() noexcept = default;
+
+thread_local SiriusContext::SharedPlanningScope* SiriusContext::SharedPlanningScope::current_ =
+  nullptr;
+
+SiriusContext::SharedPlanningScope::SharedPlanningScope(SiriusContext& runtime,
+                                                        ClientContext& context,
+                                                        const SharedAdmission& handle)
+  : previous_(current_),
+    runtime_(runtime),
+    connection_(get_sirius_connection_state(context)),
+    permit_(runtime.acquire_query_lifecycle_slot(
+      &context, sirius::exec::query_admission::access::planning, nullptr, handle))
+{
+  if (!connection_) throw InvalidInputException("Shared planning requires a Sirius connection");
+  connection_->shared_planning_active = true;
+  current_                            = this;
+}
+
+SiriusContext::SharedPlanningScope::~SharedPlanningScope() noexcept
+{
+  current_                            = previous_;
+  connection_->shared_planning_active = false;
+}
+
+void SiriusContext::SharedPlanningScope::reject_reentry(const SiriusContext& runtime)
+{
+  for (auto* scope = current_; scope; scope = scope->previous_) {
+    if (&scope->runtime_ == &runtime)
+      throw InvalidInputException(
+        "Cannot request nested admission during shared fragment planning");
+  }
+}
 
 struct SiriusContext::WindowRegistration {
   struct ConnectionBinding {
@@ -2810,6 +2841,9 @@ sirius::exec::query_admission::permit SiriusContext::acquire_query_lifecycle_slo
   const sirius::exec::query_admission::permit* writer = nullptr;
   if (context) {
     auto state = get_sirius_connection_state(*context);
+    if (state && state->shared_planning_active)
+      throw InvalidInputException(
+        "Cannot request nested admission during shared fragment planning");
     if (state && state->execution_window_active)
       throw InvalidInputException(
         "Nested Sirius execution windows are unsupported; concurrent FFI fragments require "
@@ -2834,6 +2868,7 @@ SiriusContext::SharedAdmissionOwner SiriusContext::acquire_shared_admission(
   SharedAdmissionRequest request)
 {
   throw_if_not_initialized();
+  SharedPlanningScope::reject_reentry(*this);
   // Even a single shared slot permits concurrent worker streams.
   check_concurrent_reservations(config_);
   try {
@@ -2851,6 +2886,7 @@ sirius::exec::query_admission::permit SiriusContext::acquire_window_permit(
   const sirius::exec::query_admission::permit* writer,
   const std::optional<SharedAdmission>& shared)
 {
+  SharedPlanningScope::reject_reentry(*this);
   auto check = [&] {
     if (get_runtime_health() == runtime_health::UNAVAILABLE) throw_runtime_unavailable();
     if (interrupted && interrupted()) throw InterruptException();

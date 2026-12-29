@@ -147,6 +147,7 @@ class SiriusConnectionState : public ClientContextState {
   std::optional<sirius::compression_config> compression_overrides;
   std::shared_ptr<const sirius::operator_params> execution_options;
   bool execution_window_active{false};
+  bool shared_planning_active{false};
   /// The execution window open on this connection, 0 when none.
   uint64_t active_window{0};
   /// The distributed query this connection planned before its execution window opened; the
@@ -752,13 +753,35 @@ class SiriusContext : public ClientContextState {
     /// while waiting is polled promptly and checked before admission.
     SlotGuard(SiriusContext& ctx,
               ClientContext& context,
-              sirius::exec::query_admission::access kind,
-              const std::optional<SharedAdmission>& shared = std::nullopt);
+              sirius::exec::query_admission::access kind);
     ~SlotGuard() noexcept;
     SlotGuard(const SlotGuard&)            = delete;
     SlotGuard& operator=(const SlotGuard&) = delete;
 
    private:
+    sirius::exec::query_admission::permit permit_;
+  };
+
+  /// A synchronous shared build must never queue behind its own admission.
+  /// Keep this scope on the build stack, including during binding and lowering.
+  class SharedPlanningScope {
+   public:
+    SharedPlanningScope(SiriusContext& runtime,
+                        ClientContext& context,
+                        const SharedAdmission& handle);
+    ~SharedPlanningScope() noexcept;
+    SharedPlanningScope(const SharedPlanningScope&)            = delete;
+    SharedPlanningScope& operator=(const SharedPlanningScope&) = delete;
+
+    static void reject_reentry(const SiriusContext& runtime);
+
+   private:
+    // A native call can re-enter the runtime without passing the connection.
+    // This chain only detects synchronous recursion. It never authorizes admission.
+    static thread_local SharedPlanningScope* current_;
+    SharedPlanningScope* previous_;
+    SiriusContext& runtime_;
+    shared_ptr<SiriusConnectionState> connection_;
     sirius::exec::query_admission::permit permit_;
   };
 
@@ -1124,11 +1147,8 @@ class SiriusContext : public ClientContextState {
  private:
   void throw_if_not_initialized() const;
   void rebind_fs_cache_on_host_executors();
-  /// Acquire the slot. Errors on same-thread reacquire — a nested acquire on
-  /// one thread would otherwise be a silent permanent wait. After acquiring
-  /// (and before returning) re-checks BOTH runtime health and the acquiring
-  /// connection's cancellation: a cancelled waiter never late-enters the
-  /// window (it releases and throws instead of running any shared mutation).
+  /// Reject re-entry on a connection already executing or planning a shared fragment.
+  /// Waiting callers poll runtime health and interruption before admission.
   sirius::exec::query_admission::permit acquire_query_lifecycle_slot(
     ClientContext* context,
     sirius::exec::query_admission::access kind,

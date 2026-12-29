@@ -136,6 +136,7 @@ struct fragment_spec {
   std::map<stream_id_t, stream_input_spec> inputs;    // schema + expected senders per input
   std::vector<stream_id_t> outputs;                   // outputs[i] = partition i; empty = result
   std::optional<op::partition_spec> partitioning;     // illegal when outputs.size() < 2
+  std::optional<query_admission::shared_handle> admission;  // optional host credential
 };
 ```
 
@@ -150,11 +151,13 @@ physical plan, and roots it in a `sirius_physical_streaming_sink` or
 
 - **No query window.** `build()` takes shared planning access while it records the pinned-table
   registry's epoch and calls `create_plan()`. This excludes pin changes but allows execution on
-  another connection to continue. `plan_source` runs before this guard; callers that write the
-  same catalog view must coordinate those transactions through commit or rollback.
+  another connection to continue. Independent fragments run `plan_source` before taking this
+  guard. A [shared fragment](#sharing-admission) takes it before calling `plan_source` and
+  keeps it through physical planning. Callers that write the same catalog view must coordinate
+  those transactions through commit or rollback.
 - **Queued maintenance blocks new planning.** Even with a spare query slot, ordinary planning
-  waits behind pending exclusive maintenance. An existing guarded writer can continue planning
-  so it can finish and release its writer permit. See [Admission, planning and
+  waits behind pending exclusive maintenance. An existing guarded writer or an admitted
+  attempt with a valid shared handle can continue planning to finish its work. See [Admission, planning and
   maintenance](concurrent-queries.md#admission-planning-and-maintenance).
 - **Planning resource limitation.** The [fragment planning target (#2987)](https://github.com/sirius-db/sirius/issues/2987)
   is to require neither remote reads nor GPU allocations. Shared access alone does not meet that
@@ -239,9 +242,14 @@ first.wait();
 owner.finish();
 ```
 
-Here `a` and `b` are separate DuckDB client contexts on the same runtime. Each build checks
-the credential before calling its plan source and holds planning access through physical
-planning. Avoid nested admission from that source. The usual closed-input requirement applies.
+Here `a` and `b` are separate DuckDB client contexts on the same runtime. The usual closed-input
+requirement applies. Each build checks the credential before calling its plan source. During
+binding and physical planning, a nested admission on the same connection or a synchronous
+request back into the same runtime fails before it can queue. This includes maintenance
+requested by a table-function binder such as `sirius_knn_search`. Other connections on other
+threads retain their usual admission rules. Do not dispatch work to another thread and wait
+for it if it needs the current attempt to release its slot.
+
 A submitted worker can still be waiting to enter its window when `start()` returns. Calling
 `finish()` then would reject that late entry. Keep the owner open through the joins or until
 the host has established that all required windows entered.

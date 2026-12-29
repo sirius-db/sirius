@@ -103,7 +103,8 @@ class streaming_fragment {
   /// Declare inputs, lower to STREAMING_SOURCE plus STREAMING_SINK or RESULT_COLLECTOR, and
   /// register with the session. Physical planning takes shared planning access, not a query
   /// permit, and can overlap execution on another connection. Inputs can be filled after this
-  /// returns.
+  /// returns. With shared admission the guard also covers plan_source. Nested
+  /// admission on the connection or synchronously on that runtime is rejected.
   /// @throws sirius::invalid_input_exception when already built, after a failed build() (no
   ///         retry; create a new fragment), no catalog, no Sirius state, null plan, a declared
   ///         input the plan never reads, or bound_plan::prepared types that do not match the
