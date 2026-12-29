@@ -25,6 +25,20 @@ constexpr stream_id edge_mask = (stream_id{1} << query_stream_bits) - 1;
 
 }  // namespace
 
+stream_id make_stream_id(distributed_query_id query, std::uint64_t n)
+{
+  if (query >= distributed_query_limit) {
+    throw sirius::invalid_input_exception(
+      "exchange: distributed query {} is not below {}", query, distributed_query_limit);
+  }
+  if (n >= (std::uint64_t{1} << query_stream_bits)) {
+    throw sirius::invalid_input_exception("exchange: query {} needs more than {} streams",
+                                          query,
+                                          std::uint64_t{1} << query_stream_bits);
+  }
+  return (query << query_stream_bits) | n;
+}
+
 execution_id execution_of(distributed_query_id query) noexcept { return {0, query}; }
 
 distributed_query_id distributed_query_of(execution_id execution)

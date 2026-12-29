@@ -17,6 +17,7 @@
 #pragma once
 
 #include "exchange/fabric_memory.hpp"
+#include "exchange/stream_key.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -26,12 +27,6 @@
 #include <vector>
 
 namespace sirius::exchange {
-
-/// A process taking part in an exchange: 0 to world size - 1.
-using worker_t = std::uint32_t;
-
-/// The exchange's id for one logical flow of batches, the same on every worker.
-using stream_id = std::uint64_t;
 
 /// Where a frame ring's memory comes from.
 enum class ring_memory {
