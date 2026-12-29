@@ -455,4 +455,95 @@ TEST_CASE("plan_stream refuses a type it cannot send, and sizes INT64 string off
   CHECK(meta[0].children[0].num_rows == 4);
   CHECK(meta[0].children[0].data_size == offsets.size() * sizeof(std::int64_t));
   CHECK(decode_header(encode_header({3, bytes, meta})).columns.size() == 1);
+  auto const compact = encode_compact_header({3, bytes, meta});
+  CHECK(encode_header(decode_compact_header(compact)) == encode_header({3, bytes, meta}));
+}
+
+TEST_CASE("compact descriptors carry the full batch in the first notification",
+          "[exchange][wire][compact]")
+{
+  using sirius::invalid_input_exception;
+  auto const batch = columns_batch();
+  auto const bytes = encode_compact_header(batch);
+  CHECK(bytes.size() == 24 + 8 + 12);
+  auto const decoded = decode_compact_header(bytes);
+  CHECK(decoded.rows == batch.rows);
+  CHECK(decoded.stream_bytes == batch.stream_bytes);
+  REQUIRE(decoded.columns.size() == batch.columns.size());
+  CHECK(stream_map(decoded.columns) == stream_map(batch.columns));
+  for (std::size_t i = 0; i < batch.columns.size(); ++i) {
+    CHECK(same(decoded.columns[i], batch.columns[i]));
+  }
+  for (std::size_t i = 0; i < bytes.size(); ++i) {
+    CHECK_THROWS_AS(decode_compact_header({bytes.data(), i}), invalid_input_exception);
+  }
+  for (auto const& [offset, value] : std::vector<std::pair<int, int>>{{0, 0},
+                                                                      {12, 0},
+                                                                      {20, 255},
+                                                                      {24, 24},
+                                                                      {26, 3},
+                                                                      {27, 2},
+                                                                      {27, 0},
+                                                                      {31, 128},
+                                                                      {35, 8},
+                                                                      {43, 128}}) {
+    CAPTURE(offset, value);
+    auto damaged    = bytes;
+    damaged[offset] = value;
+    CHECK_THROWS_AS(decode_compact_header(damaged), invalid_input_exception);
+  }
+  auto trailing = bytes;
+  trailing.push_back(0);
+  CHECK_THROWS_AS(decode_compact_header(trailing), invalid_input_exception);
+  CHECK_THROWS_AS(decode_compact_header(encode_header(batch)), invalid_input_exception);
+  CHECK_THROWS_AS(decode_header(bytes), invalid_input_exception);
+  auto unaligned = batch;
+  ++unaligned.columns.back().data_offset;
+  CHECK_THROWS_AS(encode_compact_header(unaligned), invalid_input_exception);
+  CHECK_THROWS_AS(encode_compact_header(batch, bytes.size() - 1), invalid_input_exception);
+  CHECK(encode_compact_header(batch, bytes.size()) == bytes);
+}
+
+TEST_CASE("compact scalar tags and metadata are stable across peers", "[exchange][wire][compact]")
+{
+  // Independently specified single INT32 row, unknown nullability and no mask.
+  std::vector<std::uint8_t> const gold{'S', 'X', 'C', '2', 1, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0,
+                                       0,   0,   0,   0,   1, 0, 0, 0, 3, 1, 2, 0, 0, 0, 0, 0};
+  auto one = decode_compact_header(gold);
+  REQUIRE(one.columns.size() == 1);
+  CHECK(one.columns.front().type_id == static_cast<std::int32_t>(cudf::type_id::INT32));
+  CHECK(encode_compact_header(one) == gold);
+  for (auto id : {cudf::type_id::DECIMAL32, cudf::type_id::DECIMAL64, cudf::type_id::DECIMAL128}) {
+    auto c       = int64_column(0);
+    c.type_id    = static_cast<std::int32_t>(id);
+    c.scale      = -7;
+    c.data_size  = rows * cudf::size_of(cudf::data_type{id});
+    auto const b = encode_compact_header({rows, c.data_size, {c}});
+    CHECK(b.size() == 24 + 14);
+    CHECK(same(decode_compact_header(b).columns.at(0), c));
+  }
+  for (auto chars : {std::size_t{0}, std::size_t{1} << 31}) {
+    auto c                  = string_column(0, chars, chars);
+    c.children[0].type_id   = static_cast<std::int32_t>(cudf::type_id::INT64);
+    c.children[0].data_size = (rows + 1) * 8;
+    auto b                  = encode_compact_header({rows, chars + (rows + 1) * 8, {c}});
+    CHECK(b.size() == 24 + 16);
+    CHECK(same(decode_compact_header(b).columns.at(0), c));
+    poke<std::uint64_t>(b, 32, UINT64_MAX);
+    CHECK_THROWS_AS(decode_compact_header(b), sirius::invalid_input_exception);
+  }
+}
+
+TEST_CASE("wide compact headers are independent of frame size", "[exchange][wire][compact]")
+{
+  batch_header b{rows, 0, {}};
+  for (std::size_t i = 0; i < 25000; ++i) {
+    auto const at = rmm::align_up(b.stream_bytes, stream_alignment);
+    b.columns.push_back(string_column(0, 0, at));
+    b.stream_bytes = at + (rows + 1) * 4;
+  }
+  auto const bytes = encode_compact_header(b);
+  CHECK(bytes.size() == 24 + 12 * b.columns.size());
+  CHECK(bytes.size() > 256 * 1024);
+  CHECK(stream_map(decode_compact_header(bytes).columns) == stream_map(b.columns));
 }

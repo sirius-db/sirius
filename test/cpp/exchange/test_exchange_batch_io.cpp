@@ -69,10 +69,13 @@ std::shared_ptr<cucascade::data_batch> ship(std::shared_ptr<cucascade::data_batc
   rmm::cuda_stream recv_stream;
   auto out = outgoing_batch::make(std::move(batch), ::cuda::stream_ref{send_stream.value()});
   REQUIRE(out.has_value());
-  auto landing = incoming_batch::land(decode_header(encode_header(out->header())),
-                                      *env().gpu,
-                                      env().host,
-                                      ::cuda::stream_ref{recv_stream.value()});
+  // Compare every field and every offset with the legacy encoder before shipping the frames.
+  auto const legacy  = encode_header(out->header());
+  auto const compact = sirius::exchange::encode_compact_header(out->header());
+  auto rebuilt       = sirius::exchange::decode_compact_header(compact);
+  REQUIRE(encode_header(rebuilt) == legacy);
+  auto landing = incoming_batch::land(
+    std::move(rebuilt), *env().gpu, env().host, ::cuda::stream_ref{recv_stream.value()});
   REQUIRE(landing != nullptr);
   CHECK(landing->tier() == expect_tier);
 

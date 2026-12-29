@@ -63,6 +63,13 @@ struct batch_header {
 ///         size its type needs and inside the stream.
 [[nodiscard]] batch_header decode_header(std::span<std::uint8_t const> bytes);
 
+/// Compact, self-contained physical schema and batch descriptor. The payload is unchanged.
+/// The budget is the space left in the first notification after all envelopes.
+[[nodiscard]] std::vector<std::uint8_t> encode_compact_header(batch_header const& header,
+                                                              std::size_t budget = UINT32_MAX);
+[[nodiscard]] batch_header decode_compact_header(std::span<std::uint8_t const> bytes,
+                                                 std::size_t budget = UINT32_MAX);
+
 /// One buffer of a stream.
 struct stream_buffer {
   std::size_t offset;
