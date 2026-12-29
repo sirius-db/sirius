@@ -29,6 +29,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -351,6 +352,10 @@ class sirius_physical_plan_generator {
   //! Delim CTE reads whose rows may be restricted (see planner/delim_cte_proof.hpp). Null when the
   //! plan was not captured with proofs; then no read is treated as restrictable.
   std::shared_ptr<delim_cte_proofs const> cte_reader_proofs;
+
+  //! A fragment can still fail its build here without leaving a distributed query
+  //! number for the other workers. Called synchronously while planning access is held.
+  std::function<void()> check_after_lowering;
 
   //! Set by sirius_worker_describe: a distributed plan is then only described into this, for
   //! another worker to build (planner/distributed_plan.hpp). No query is numbered, and the plan

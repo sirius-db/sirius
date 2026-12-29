@@ -253,6 +253,12 @@ void streaming_fragment::build()
     // A recursive build could otherwise overwrite the outer source's bindings
     // before reaching its own planning admission.
     duckdb::SiriusContext::SharedPlanningScope::reject_reentry(sirius_ctx);
+    // The callback may hand the connection to another thread and wait for it.
+    // Reject that case before even arming erase_declared() for the outer ids.
+    auto state = duckdb::get_sirius_connection_state(_context);
+    if (state && state->shared_planning_active)
+      throw duckdb::InvalidInputException(
+        "Cannot request nested admission during shared fragment planning");
     catalog = catalog_for(_context);
     // declare() replaces any earlier binding of the id.
     for (const auto& [id, input] : _spec.inputs) {
@@ -279,13 +285,15 @@ void streaming_fragment::build()
       // Shared planning excludes pin changes without draining unrelated execution windows.
       // run() rechecks the epoch for changes between planning and execution.
       std::optional<duckdb::SiriusContext::SlotGuard> independent_plan;
-      if (shared_plan) {
-        // The host callback ran after admission. Check again without releasing
-        // the guard or queuing a second request behind pending maintenance.
+      auto check_planning = [&] {
         if (sirius_ctx.get_runtime_health() == duckdb::SiriusContext::runtime_health::UNAVAILABLE)
           sirius_ctx.throw_runtime_unavailable();
-        if (_context.IsInterrupted() || _spec.admission->interrupted())
+        if (_context.IsInterrupted() || (_spec.admission && _spec.admission->interrupted()))
           throw duckdb::InterruptException();
+      };
+      if (shared_plan) {
+        // Recheck after binding without queuing behind pending maintenance.
+        check_planning();
       } else {
         independent_plan.emplace(sirius_ctx, _context, query_admission::access::planning);
       }
@@ -293,7 +301,10 @@ void streaming_fragment::build()
       sirius::planner::sirius_physical_plan_generator generator(_context);
       // A fragment publishes cuDF batches directly; it has no DuckDB host exporter.
       generator.contract_provenance.host_export_available = false;
-      subtree = generator.create_plan(std::move(bound.plan));
+      // Observe stops before a distributed query is numbered and before start()
+      // can clear the connection's interrupt for the next execution.
+      generator.check_after_lowering = check_planning;
+      subtree                        = generator.create_plan(std::move(bound.plan));
     }
     shared_plan.reset();
 

@@ -247,15 +247,19 @@ Here `a` and `b` are separate DuckDB client contexts on the same runtime. The us
 requirement applies. Each build checks the credential before calling its plan source. During
 binding and physical planning, a nested admission on the same connection or a synchronous
 request back into the same runtime fails before it can queue. This includes maintenance
-requested by a table-function binder such as `sirius_knn_search`. Other connections on other
+requested by a table-function binder such as `sirius_knn_search`. A recursive build on
+the same connection is rejected before changing stream bindings, including when the
+callback hands the connection exclusively to another thread. Other connections on other
 threads retain their usual admission rules. Do not dispatch work to another thread and wait
 for it if it needs the current attempt to release its slot.
 
 After the plan source returns, a shared build checks runtime health, the connection interrupt
 and the host's cancellation or deadline again before physical planning. The original guard
-remains held. A failed check prevents lowering and makes the fragment unusable. This check
-does not preempt a running host callback. The host must arrange for blocking callbacks to
-return when cancelled.
+remains held. A failed check prevents lowering and makes the fragment unusable.
+Ordinary and shared builds recheck the connection interrupt and runtime health after
+lowering. Shared builds also recheck the host's stop and deadline. This happens before
+distributed planning assigns a query number. These checks do not preempt a running
+host callback. The host must arrange for blocking callbacks to return when cancelled.
 
 A submitted worker can still be waiting to enter its window when `start()` returns. Calling
 `finish()` then would reject that late entry. Keep the owner open through the joins or until
