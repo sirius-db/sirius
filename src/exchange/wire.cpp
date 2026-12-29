@@ -308,9 +308,7 @@ bool decimal(id type)
 
 std::uint16_t scalar_tag(column_metadata const& c)
 {
-  auto const index = static_cast<std::size_t>(c.type_id);
-  require(index < tags.size() && tags[index], "unsupported scalar type");
-  return tags[index];
+  return wire_type_tag(static_cast<cudf::type_id>(c.type_id));
 }
 
 // Reconstruct exactly the layout produced by plan_stream. No offsets are
@@ -368,6 +366,13 @@ void check_compact_column(column_metadata const& c, std::uint64_t rows, layout& 
 }
 
 }  // namespace
+
+std::uint16_t wire_type_tag(cudf::type_id type)
+{
+  auto const index = static_cast<std::size_t>(type);
+  require(index < tags.size() && tags[index], "unsupported scalar type");
+  return tags[index];
+}
 
 std::vector<std::uint8_t> encode_compact_header(batch_header const& header, std::size_t budget)
 {
