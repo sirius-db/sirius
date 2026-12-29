@@ -94,7 +94,9 @@ allocations, and a pool block could be reused while a peer's write into it is st
 
 - **Credits.** The receive ring is split evenly among the peers at start. A sender writes only
   into the frames it holds, and gets each one back once the receiver has copied it out. There is
-  no lane set-up and no grant.
+  no lane set-up and no grant. The sender tracks posted frames per peer and fails the transport
+  if a credit names a frame outside that peer's slice or one with no outstanding write. A frame
+  number alone cannot distinguish a stale return after that frame has been lent again.
 - **Landing.** With no room on the GPU or host, a batch's frames stay in the ring, holding their
   credits. That stops the peer until room appears.
 - **End of stream** carries the batch count, so frames, ends and credits may arrive in any order.

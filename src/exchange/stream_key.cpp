@@ -16,7 +16,7 @@
 
 #include "exchange/stream_key.hpp"
 
-#include "sirius/exception.hpp"
+#include "sirius/message_exception.hpp"
 
 namespace sirius::exchange {
 namespace {

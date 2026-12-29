@@ -17,7 +17,7 @@
 #pragma once
 
 #include "exchange/stream_key.hpp"
-#include "sirius/exception.hpp"
+#include "sirius/message_exception.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -41,7 +41,7 @@ class stream_progress {
              std::optional<std::uint64_t> position,
              stream_binding const& binding)
   {
-    bind(binding);
+    check_binding(binding);
     if (sequence == std::numeric_limits<std::uint64_t>::max() || (_end && sequence >= *_end)) {
       throw invalid_input_exception("exchange: batch ordinal outside the stream");
     }
@@ -52,14 +52,14 @@ class stream_progress {
       throw invalid_input_exception("exchange: duplicate batch ordinal {}", sequence);
     }
     auto const extra = static_cast<std::size_t>(sequence != _prefix) + position.has_value();
-    if (extra > _max_records - _positions.size() - _later.size()) {
+    // Closing a gap frees at least one ordinal. Its record can pay for the new position.
+    if (extra > _max_records - records() &&
+        !(sequence == _prefix && _later.contains(sequence + 1))) {
       throw invalid_input_exception("exchange: stream tracking budget exceeded");
     }
     if (position && !_positions.insert(*position).second) {
       throw invalid_input_exception("exchange: duplicate batch position {}", *position);
     }
-    _positioned = position.has_value();
-    _extent     = std::max(_extent, sequence + 1);
     if (sequence == _prefix) {
       ++_prefix;
       while (!_later.empty() && _later.erase(_prefix)) {
@@ -68,28 +68,40 @@ class stream_progress {
     } else {
       _later.insert(sequence);
     }
+    _binding    = binding;
+    _positioned = position.has_value();
+    _extent     = std::max(_extent, sequence + 1);
+    ++_in_flight;
   }
 
   void end(std::uint64_t batches, stream_binding const& binding)
   {
-    bind(binding);
+    check_binding(binding);
     if (_end || batches < _extent) {
       throw invalid_input_exception("exchange: duplicate end or batch beyond end");
     }
-    _end = batches;
+    _binding = binding;
+    _end     = batches;
   }
 
-  void delivered() { ++_delivered; }
+  [[nodiscard]] std::size_t records() const { return _positions.size() + _later.size(); }
 
-  [[nodiscard]] bool complete() const { return _end && _prefix == *_end && _delivered == *_end; }
+  void delivered()
+  {
+    if (!_in_flight) {
+      throw invalid_input_exception("exchange: delivery without a started batch");
+    }
+    --_in_flight;
+  }
+
+  [[nodiscard]] bool complete() const { return _end && _prefix == *_end && _in_flight == 0; }
 
  private:
-  void bind(stream_binding const& binding)
+  void check_binding(stream_binding const& binding) const
   {
     if (!binding.partitions || (_binding && *_binding != binding)) {
       throw invalid_input_exception("exchange: stream binding mismatch");
     }
-    _binding = binding;
   }
 
   std::size_t _max_records;
@@ -98,7 +110,7 @@ class stream_progress {
   std::optional<std::uint64_t> _end;
   std::uint64_t _prefix{};
   std::uint64_t _extent{};
-  std::uint64_t _delivered{};
+  std::uint64_t _in_flight{};
   std::unordered_set<std::uint64_t> _later;
   std::unordered_set<std::uint64_t> _positions;
 };

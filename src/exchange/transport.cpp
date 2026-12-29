@@ -857,6 +857,9 @@ void transport::run()
       notes.clear();
       e.fab.poll(notes);
       for (auto& n : notes) {
+        if (n.from >= e.fab.world_size() || n.from == e.fab.worker()) {
+          throw invalid_input_exception("exchange: invalid notification sender");
+        }
         e.handle(n.from, decode(n.body));
         progress = true;
       }
