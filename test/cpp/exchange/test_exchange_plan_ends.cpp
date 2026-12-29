@@ -15,10 +15,10 @@
  */
 
 #include "exchange/exchange_service.hpp"
+#include "exchange/inbound.hpp"
 #include "exchange/loopback_fabric.hpp"
 #include "exchange/messages.hpp"
 #include "exchange/service_test_utils.hpp"
-#include "exchange/stream_registry.hpp"
 #include "helper/type_conversions.hpp"
 #include "op/sirius_physical_exchange_sink.hpp"
 #include "op/sirius_physical_exchange_source.hpp"
