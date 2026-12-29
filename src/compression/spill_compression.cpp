@@ -76,6 +76,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <tuple>
 #include <utility>
@@ -100,6 +101,13 @@ constexpr std::size_t kPlanReuseBatches = 16;
 /// first batch it encoded.
 constexpr double kMaxPlanReuseRatioGrowth = 1.25;
 constexpr double kPlanReuseRatioSlack     = 0.01;
+/// A column keeps its OnPair dictionary only if the first batch the dictionary encodes compresses
+/// to at most this fraction of the ratio its ans plan reached. High-entropy strings (addresses,
+/// phone numbers, hashes) compress worse with OnPair than with ans, and its encode is several
+/// times slower.
+constexpr double kMinOnPairGain = 0.9;
+/// The stage of a string plan that codes its characters with ans.
+constexpr std::string_view kAnsCharsStage = "str_split.chars -> ans\n";
 /// Columns whose plans the cache holds before it starts over.
 constexpr std::size_t kMaxCachedPlans = 4096;
 
@@ -128,9 +136,10 @@ struct column_key {
  *
  * A string column of a batch with a known edge that takes the ans plan also hands a sample of
  * its characters to a training thread; once its OnPair dictionary is trained, the column's
- * later batches encode with it, unless its plan is a dictionary of few keys. A batch that
- * compresses much worse than the first one the dictionary encoded drops it, so the next
- * trains anew. A query's columns are dropped when it ends (erase_query()).
+ * later batches encode with it, unless its plan is a dictionary of few keys. A first OnPair
+ * batch that compresses no better than kMinOnPairGain of the column's ans ratio drops the
+ * dictionary for good. A later batch that compresses much worse than that first one drops it,
+ * so the next trains anew. A query's columns are dropped when it ends (erase_query()).
  */
 class spill_column_cache {
  public:
@@ -210,6 +219,20 @@ class spill_column_cache {
     auto const it = _onpair.find(key);
     if (it == _onpair.end() || it->second.token != token) { return; }
     if (ratio.has_value() && !it->second.baseline.has_value()) {
+      auto const plan = _plans.find(key);
+      if (plan != _plans.end() && plan->second.plan.find(kAnsCharsStage) != std::string::npos &&
+          *ratio > kMinOnPairGain * plan->second.ratio) {
+        SIRIUS_LOG_DEBUG(
+          "[spill_compression] column {} compresses to {:.3f} with OnPair, {:.3f} with ans; "
+          "keeping ans",
+          key.column,
+          *ratio,
+          plan->second.ratio);
+        simpatico::erase_onpair_dictionary(token);
+        // A token of 0 and no training queued: the column takes its plan and trains no more.
+        it->second.token = 0;
+        return;
+      }
       it->second.baseline = ratio;
       return;
     }

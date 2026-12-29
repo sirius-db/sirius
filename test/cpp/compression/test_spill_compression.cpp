@@ -1324,6 +1324,59 @@ TEST_CASE("spill compression: strings encode with a dictionary trained for their
   CHECK(detail::spill_onpair_dictionaries() == 0);
 }
 
+TEST_CASE("spill compression: strings that OnPair does not compress better keep ans",
+          "[compression][spill]")
+{
+  if (!has_gpu()) { return; }
+  scoped_settings settings(enabled_settings());
+  namespace detail = sirius::compression::detail;
+  int edge         = 0;
+  sirius::compression::spill_source const source{sirius::make_query_id(0xa45), &edge};
+
+  // Random hex digits: ans codes each in about 4 bits, which OnPair's tokens do not beat.
+  constexpr std::size_t rows = 200'000;
+  auto round_trip            = [&](std::uint64_t seed) {
+    std::mt19937_64 rng{seed};
+    std::vector<std::string> text(rows);
+    std::vector<std::int64_t> keys(rows);
+    for (std::size_t i = 0; i < rows; ++i) {
+      for (int c = 0; c < 24; ++c) {
+        text[i] += "0123456789abcdef"[rng() % 16];
+      }
+      keys[i] = static_cast<std::int64_t>(i);
+    }
+    auto stream = utils::default_stream();
+    auto mr     = utils::get_resource_ref(*env().gpu);
+    std::vector<std::unique_ptr<cudf::column>> columns;
+    columns.push_back(utils::make_string_column(text, stream, mr));
+    columns.push_back(numeric_column(cudf::data_type{cudf::type_id::INT64}, keys, stream));
+    auto batch          = gpu_batch(std::make_unique<cudf::table>(std::move(columns)));
+    auto const expected = digest(*batch);
+    spill_from(batch, env().host, source);
+    REQUIRE(holds<sirius::compressed_host_representation>(*batch));
+    auto const bytes = stored_bytes(*batch);
+    move_to(batch, env().gpu);
+    CHECK(digest(*batch) == expected);
+    return bytes;
+  };
+
+  // The first batch takes ans and trains; the first OnPair batch compresses worse and drops it.
+  auto const ans_bytes = round_trip(1);
+  detail::wait_for_spill_onpair_training();
+  REQUIRE(detail::spill_onpair_dictionaries() == 1);
+  CHECK(round_trip(2) > ans_bytes);
+  CHECK(detail::spill_onpair_dictionaries() == 0);
+
+  // Later batches keep ans and train no more.
+  auto const later_bytes = round_trip(3);
+  detail::wait_for_spill_onpair_training();
+  CHECK(detail::spill_onpair_dictionaries() == 0);
+  CHECK(later_bytes < ans_bytes * 21 / 20);
+  CHECK(later_bytes > ans_bytes * 19 / 20);
+
+  sirius::compression::erase_spill_query_state(source.query);
+}
+
 TEST_CASE("spill compression: columns released as they encode", "[compression][spill]")
 {
   if (!has_gpu()) { return; }
