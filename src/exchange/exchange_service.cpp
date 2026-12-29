@@ -87,7 +87,7 @@ exchange_service::exchange_service(fabric& fabric,
         "exchange: the transport to the other workers failed ({}); restart "
         "every worker to run distributed queries again",
         what_of(error))));
-      stream_registry::tell(receivers, error);
+      static_stream_registry::tell(receivers, error);
     },
     [this](distributed_query_id query, worker_t from, std::string what) {
       end_query(query,
@@ -125,7 +125,7 @@ void exchange_service::tick_receivers(std::chrono::steady_clock::time_point now)
 
 bool exchange_service::end_query(distributed_query_id query, std::exception_ptr error)
 {
-  std::optional<std::vector<stream_registry::receiver>> receivers;
+  std::optional<std::vector<static_stream_registry::receiver>> receivers;
   {
     std::lock_guard lock{_mutex};
     if (retired(query)) { return false; }
@@ -135,7 +135,7 @@ bool exchange_service::end_query(distributed_query_id query, std::exception_ptr 
     });
     if (!receivers) { return false; }
   }
-  stream_registry::tell(*receivers, error);
+  static_stream_registry::tell(*receivers, error);
   return true;
 }
 

@@ -21,8 +21,8 @@
 #include "exchange/channel.hpp"
 #include "exchange/exchange_service_channel.hpp"
 #include "exchange/service_test_utils.hpp"
+#include "exchange/static_stream_registry.hpp"
 #include "exchange/stream_key.hpp"
-#include "exchange/stream_registry.hpp"
 #include "sirius/exception.hpp"
 #include "utils/host_allocation_fault.hpp"
 
@@ -46,9 +46,9 @@ using sirius::exchange::exchange_service_channel;
 using sirius::exchange::execution_id;
 using sirius::exchange::inbox_key;
 using sirius::exchange::make_stream_id;
+using sirius::exchange::static_stream_registry;
 using sirius::exchange::stream_id;
 using sirius::exchange::stream_key;
-using sirius::exchange::stream_registry;
 
 constexpr auto max64 = std::numeric_limits<std::uint64_t>::max();
 
@@ -88,7 +88,7 @@ TEST_CASE("a stream key maps to and from distributed Sirius's stream ids", "[exc
 TEST_CASE("a stream registry holds what arrives before its receiver and replays it on attach",
           "[exchange][channel]")
 {
-  stream_registry registry;
+  static_stream_registry registry;
   inbox_key const inbox{{7, 9}, 3, 1};
   auto const first  = key_batch(0);
   auto const second = key_batch(100);
@@ -133,7 +133,7 @@ TEST_CASE("a stream registry holds what arrives before its receiver and replays 
 TEST_CASE("a stream registry keeps each inbox apart and takes one receiver at a time",
           "[exchange][channel]")
 {
-  stream_registry registry;
+  static_stream_registry registry;
   // The same lo in two executions, two edges and two receivers.
   std::vector<inbox_key> const inboxes{
     {{0, 1}, 1, 0}, {{1, 1}, 1, 0}, {{0, 1}, 2, 0}, {{0, 1}, 1, 1}};
@@ -176,7 +176,7 @@ TEST_CASE("a stream registry keeps each inbox apart and takes one receiver at a 
 TEST_CASE("a failed execution's inboxes hold nothing and tell late receivers; others go on",
           "[exchange][channel]")
 {
-  stream_registry registry;
+  static_stream_registry registry;
   execution_id const failing{3, 4};
   execution_id const other{0, 4};
   auto attached  = std::make_shared<recorder>();
@@ -197,7 +197,7 @@ TEST_CASE("a failed execution's inboxes hold nothing and tell late receivers; ot
   CHECK(receivers->front().first == inbox_key{failing, 1, 0});
   // Failing tells nobody: the caller does.
   CHECK(attached->snapshot().empty());
-  stream_registry::tell(*receivers, error);
+  static_stream_registry::tell(*receivers, error);
   REQUIRE(attached->snapshot().size() == 1);
   CHECK(attached->snapshot()[0].message == "injected failure");
 
@@ -222,7 +222,7 @@ TEST_CASE("a failed execution's inboxes hold nothing and tell late receivers; ot
 
 TEST_CASE("a failed registry tells every receiver, now and later", "[exchange][channel]")
 {
-  stream_registry registry;
+  static_stream_registry registry;
   auto a = std::make_shared<recorder>();
   auto b = std::make_shared<recorder>();
   REQUIRE(registry.attach({{0, 1}, 1, 0}, a));
@@ -263,129 +263,89 @@ TEST_CASE("a receiver that throws when told of an error does not keep it from th
       throw std::runtime_error("receiver failed");
     }
   };
-  stream_registry registry;
+  static_stream_registry registry;
   auto first  = std::make_shared<throwing>();
   auto second = std::make_shared<recorder>();
   REQUIRE(registry.attach({{0, 1}, 1, 0}, first));
   REQUIRE(registry.attach({{0, 1}, 2, 0}, second));
   auto const receivers = registry.fail(execution_id{0, 1}, error_of("injected failure"));
   REQUIRE(receivers.has_value());
-  CHECK_NOTHROW(stream_registry::tell(*receivers, error_of("injected failure")));
+  CHECK_NOTHROW(static_stream_registry::tell(*receivers, error_of("injected failure")));
   CHECK(first->snapshot().size() == 1);
   CHECK(second->snapshot().size() == 1);
 }
 
-TEST_CASE("a stream registry forgets executions, alone or by range, over all 128 bits",
-          "[exchange][channel]")
+TEST_CASE("static retirement merges ranges over all 128 bits", "[exchange][channel]")
 {
-  stream_registry registry;
-  auto const forgotten_now = [&](execution_id e) { return registry.forgotten(e); };
+  static_stream_registry registry;
+  auto const retired = [&](execution_id e) { return registry.retired(e); };
 
-  // Execution {0, 0} belongs to no query and is never forgotten.
-  registry.forget(execution_id{0, 0});
-  registry.forget_range(execution_id{0, 0}, execution_id{0, 3});
-  CHECK_FALSE(forgotten_now({0, 0}));
-  CHECK(forgotten_now({0, 1}));
-  CHECK(forgotten_now({0, 3}));
-  CHECK_FALSE(forgotten_now({0, 4}));
+  // Execution {0, 0} belongs to no query and is never retired.
+  registry.retire_range({0, 0}, {0, 0});
+  registry.retire_range(execution_id{0, 0}, execution_id{0, 3});
+  CHECK_FALSE(retired({0, 0}));
+  CHECK(retired({0, 1}));
+  CHECK(retired({0, 3}));
+  CHECK_FALSE(retired({0, 4}));
 
   // Ranges above the watermark, across the carry from lo into hi, and up to the last execution.
-  registry.forget_range(execution_id{0, max64 - 1}, execution_id{1, 1});
-  registry.forget_range(execution_id{max64, max64 - 1}, execution_id{max64, max64});
-  registry.forget_range(execution_id{2, 5}, execution_id{2, 1});  // empty
-  CHECK(forgotten_now({0, max64}));
-  CHECK(forgotten_now({1, 0}));
-  CHECK(forgotten_now({1, 1}));
-  CHECK_FALSE(forgotten_now({1, 2}));
-  CHECK(forgotten_now({max64, max64}));
-  CHECK_FALSE(forgotten_now({max64, max64 - 2}));
-  CHECK_FALSE(forgotten_now({2, 3}));
+  registry.retire_range(execution_id{0, max64 - 1}, execution_id{1, 1});
+  registry.retire_range(execution_id{max64, max64 - 1}, execution_id{max64, max64});
+  registry.retire_range(execution_id{2, 5}, execution_id{2, 1});  // empty
+  CHECK(retired({0, max64}));
+  CHECK(retired({1, 0}));
+  CHECK(retired({1, 1}));
+  CHECK_FALSE(retired({1, 2}));
+  CHECK(retired({max64, max64}));
+  CHECK_FALSE(retired({max64, max64 - 2}));
+  CHECK_FALSE(retired({2, 3}));
 
   // Filling the gap joins the watermark with the range above it.
-  registry.forget_range(execution_id{0, 4}, execution_id{0, max64 - 2});
-  CHECK(forgotten_now({0, 100}));
-  CHECK(forgotten_now({1, 1}));
-  CHECK_FALSE(forgotten_now({1, 2}));
+  registry.retire_range(execution_id{0, 4}, execution_id{0, max64 - 2});
+  CHECK(retired({0, 100}));
+  CHECK(retired({1, 1}));
+  CHECK_FALSE(retired({1, 2}));
+}
 
-  // A forgotten execution's unattached arrivals are dropped, it cannot fail, and late attaches are
-  // refused without retaining the receiver; a later execution's arrivals are kept.
-  inbox_key const gone{{1, 1}, 1, 0};
-  inbox_key const kept{{1, 2}, 1, 0};
-  registry.deliver({gone.execution, gone.edge, 0, 0}, 0, key_batch(0));
-  registry.deliver({kept.execution, kept.edge, 0, 0}, 0, key_batch(0));
-  CHECK_FALSE(registry.fail(gone.execution, error_of("late")).has_value());
-  std::weak_ptr<recorder> weak_gone;
-  {
-    auto on_gone = std::make_shared<recorder>();
-    weak_gone    = on_gone;
-    CHECK_THROWS_AS(registry.attach(gone, on_gone), sirius::invalid_input_exception);
-    CHECK(on_gone->snapshot().empty());
-  }
-  CHECK(weak_gone.expired());
-  auto on_kept = std::make_shared<recorder>();
-  REQUIRE(registry.attach(kept, on_kept));
-  CHECK(on_kept->snapshot().size() == 1);
+TEST_CASE("static retirement preserves live streams but releases held data and failure state",
+          "[exchange][channel]")
+{
+  static_stream_registry registry;
+  stream_key const live{{0, 11}, 1, 2, 0};
+  stream_key const held{{0, 11}, 2, 2, 0};
+  execution_id const failed{0, 12};
+  auto receiver = std::make_shared<recorder>();
+  REQUIRE(registry.attach(live.inbox(), receiver));
+  auto batch         = key_batch(0);
+  std::weak_ptr weak = batch;
+  registry.deliver(held, 0, std::move(batch));
+  REQUIRE_FALSE(weak.expired());
+  REQUIRE(registry.fail(failed, error_of("failed")).has_value());
 
-  // Forgetting drops what an execution held, its failure, and its attached inboxes; later attaches
-  // are refused and arrivals are dropped.
-  inbox_key const held{{4, 4}, 1, 0};
-  registry.deliver({held.execution, held.edge, 0, 0}, 0, key_batch(0));
-  REQUIRE(registry.fail(execution_id{4, 5}, error_of("failed")).has_value());
-  registry.forget_range(execution_id{4, 4}, execution_id{4, 5});
-  CHECK(registry.failure(execution_id{4, 5}) == nullptr);
-  std::weak_ptr<recorder> weak_held;
-  {
-    auto on_held = std::make_shared<recorder>();
-    weak_held    = on_held;
-    CHECK_THROWS_AS(registry.attach(held, on_held), sirius::invalid_input_exception);
-    CHECK(on_held->snapshot().empty());
-  }
-  CHECK(weak_held.expired());
-  registry.deliver({held.execution, held.edge, 0, 0}, 0, key_batch(0));
-  registry.end({held.execution, held.edge, 0, 0});
-
-  inbox_key const live{{7, 9}, 1, 0};
-  auto on_live = std::make_shared<recorder>();
-  REQUIRE(registry.attach(live, on_live));
-  registry.forget(live.execution);
-  CHECK(registry.forgotten(live.execution));
-  registry.deliver({live.execution, live.edge, 0, 0}, 0, key_batch(0));
-  registry.end({live.execution, live.edge, 0, 0});
-  CHECK(on_live->snapshot().empty());
-  std::weak_ptr<recorder> weak_late;
-  {
-    auto late = std::make_shared<recorder>();
-    weak_late = late;
-    CHECK_THROWS_AS(registry.attach(live, late), sirius::invalid_input_exception);
-    CHECK(late->snapshot().empty());
-  }
-  CHECK(weak_late.expired());
-  // Its inbox was dropped from the attached receiver table.
-  bool found_live = false;
-  std::optional<inbox_key> after;
-  while (auto next = registry.next_receiver(after)) {
-    if (next->first == live) { found_live = true; }
-    after = next->first;
-  }
-  CHECK_FALSE(found_live);
-
-  // Legacy retire_range drops unattached arrivals while keeping an attached receiver routed.
-  inbox_key const retired_inbox{{9, 1}, 1, 0};
-  registry.deliver({retired_inbox.execution, retired_inbox.edge, 0, 0}, 0, key_batch(0));
-  registry.retire_range(retired_inbox.execution, retired_inbox.execution);
-  CHECK(registry.retired(retired_inbox.execution));
-  CHECK_FALSE(registry.forgotten(retired_inbox.execution));
-  auto on_retired = std::make_shared<recorder>();
-  REQUIRE(registry.attach(retired_inbox, on_retired));
-  CHECK(on_retired->snapshot().empty());
-  registry.deliver({retired_inbox.execution, retired_inbox.edge, 0, 0}, 0, key_batch(0));
-  CHECK(on_retired->snapshot().size() == 1);
+  registry.retire_range(live.execution, failed);
+  CHECK(weak.expired());
+  CHECK_FALSE(registry.failure(failed));
+  CHECK_FALSE(registry.fail(failed, error_of("late")));
+  registry.deliver(live, 7, key_batch(0));
+  registry.end(live);
+  auto const events = receiver->snapshot();
+  REQUIRE(events.size() == 2);
+  CHECK(events[0].number == 7);
+  CHECK(events[1].what == kind::end);
+  registry.deliver(held, 1, key_batch(0));
+  registry.end(held);
+  auto late = std::make_shared<recorder>();
+  REQUIRE(registry.attach(held.inbox(), late));
+  CHECK(late->snapshot().empty());
+  registry.detach(live.inbox());
+  registry.end(live);
+  CHECK(receiver->snapshot().size() == 2);
 }
 
 TEST_CASE("a shut-down registry drops everything and tells later receivers why",
           "[exchange][channel]")
 {
-  stream_registry registry;
+  static_stream_registry registry;
   auto attached = std::make_shared<recorder>();
   REQUIRE(registry.attach({{0, 1}, 1, 0}, attached));
   registry.deliver({{0, 1}, 2, 0, 0}, 0, key_batch(0));
@@ -400,7 +360,7 @@ TEST_CASE("a shut-down registry drops everything and tells later receivers why",
   CHECK(late->snapshot()[0].message == "shut down");
 
   // A failure from before is the one told.
-  stream_registry failed;
+  static_stream_registry failed;
   (void)failed.fail_all(error_of("transport failed"));
   failed.shut_down(error_of("shut down"));
   CHECK(failed.failure() != nullptr);
@@ -418,7 +378,7 @@ TEST_CASE("a receiver that throws on replay is not left attached, and its inbox 
       throw std::runtime_error("replay failed");
     }
   };
-  stream_registry registry;
+  static_stream_registry registry;
   inbox_key const inbox{{0, 1}, 1, 0};
   registry.deliver({inbox.execution, inbox.edge, 0, 0}, 0, key_batch(0));
   CHECK_THROWS_WITH(registry.attach(inbox, std::make_shared<throwing>()),
