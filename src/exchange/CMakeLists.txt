@@ -11,6 +11,7 @@ target_sources(
           messages.cpp
           nixl_fabric.cpp
           path_choice.cpp
+          protocol.cpp
           static_stream_registry.cpp
           stream_key.cpp
           worker_control.cpp

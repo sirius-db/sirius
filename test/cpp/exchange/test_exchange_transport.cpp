@@ -22,6 +22,7 @@
 #include "exchange/exchange_runtime.hpp"
 #include "exchange/loopback_fabric.hpp"
 #include "exchange/messages.hpp"
+#include "exchange/protocol.hpp"
 #include "exchange/stream_progress.hpp"
 #include "exchange/transport_test_utils.hpp"
 #include "sirius/exception.hpp"
@@ -1171,4 +1172,108 @@ TEST_CASE("an unsolicited credit fails on the first return", "[exchange][transpo
   forged_peer c;
   c.forge(sirius::exchange::credit_message{{1, 1}});
   c.fails_with("credit was not outstanding");
+}
+
+TEST_CASE("versioned first writes include complete identities and fit the path budget",
+          "[exchange][transport][protocol]")
+{
+  using namespace sirius::exchange;
+  using sirius::invalid_input_exception;
+  stream_key const key{{0x0807060504030201ULL, 0x100f0e0d0c0b0a09ULL}, 7, 2, 8};
+  stream_binding const binding{1, {2, 3}};
+  protocol::frame f{key, 5, 0, 4, 257, 2, 257, binding, 9, {0, 2, 3}};
+  auto const bytes = protocol::encode(f);
+  CHECK(bytes.size() == 103);
+  // Fixed little-endian fixtures independently packed from the field order.
+  constexpr char wire[] =
+    "\x21\x02\x01\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c"
+    "\x0d\x0e\x0f\x10\x07\x00\x00\x00\x02\x00\x00\x00\x08\x00\x00\x00"
+    "\x05\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x04\x00\x00\x00"
+    "\x01\x01\x00\x00\x00\x00\x00\x00\x02\x00\x00\x00\x03\x00\x00\x00"
+    "\x01\x01\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x02\x03\x00\x00"
+    "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x09\x00\x00\x00"
+    "\x00\x00\x00\x00\x00\x02\x03";
+  CHECK(bytes == std::string_view(wire, sizeof(wire) - 1));
+  CHECK(protocol::decode(bytes) == protocol::notification{f});
+  for (std::size_t cut = 0; cut < bytes.size(); ++cut) {
+    CHECK_THROWS_AS(protocol::decode(std::string_view{bytes}.substr(0, cut)),
+                    invalid_input_exception);
+  }
+  for (auto i : {0, 1, 3, 60}) {
+    auto bad = bytes;
+    bad[i] ^= 0x40;
+    CHECK_THROWS_AS(protocol::decode(bad), invalid_input_exception);
+  }
+  CHECK_THROWS_AS(protocol::decode(bytes, bytes.size() - 1), invalid_input_exception);
+  CHECK_THROWS_AS(protocol::decode(encode(end_message{5, 1})), invalid_input_exception);
+  CHECK_THROWS_AS(decode(bytes), invalid_input_exception);
+  auto const cap = protocol::notification_budget(120, 140, true);
+  CHECK(cap == 103);
+  CHECK(protocol::header_budget(cap, true) == 3);
+  CHECK(protocol::encode(f, cap) == bytes);
+  CHECK_THROWS_AS(protocol::encode(f, cap - 1), invalid_input_exception);
+  CHECK_THROWS_AS(protocol::notification_budget(16, 17, true), invalid_input_exception);
+  f.position.reset();
+  f.header.clear();
+  f.k      = 1;
+  f.frames = 1;
+  f.bytes  = 1;
+  CHECK(protocol::encode(f).size() == 92);
+  CHECK(protocol::decode(protocol::encode(f)) == protocol::notification{f});
+}
+
+TEST_CASE("versioned ends, credits and failures are self-contained",
+          "[exchange][transport][protocol]")
+{
+  using namespace sirius::exchange;
+  using sirius::invalid_input_exception;
+  stream_key const key{{3, 4}, 5, 6, 7};
+  protocol::end e{key, 2, {3, {9, 8}}};
+  CHECK(protocol::encode(e).size() == 60);
+  e.input = {{4, 8}, {0, 0}, 0};
+  constexpr char estimated_end[] =
+    "\x23\x02\x02\x00\x03\x00\x00\x00\x00\x00\x00\x00\x04\x00\x00\x00"
+    "\x00\x00\x00\x00\x05\x00\x00\x00\x06\x00\x00\x00\x07\x00\x00\x00"
+    "\x02\x00\x00\x00\x00\x00\x00\x00\x03\x00\x00\x00\x09\x08\x00\x00"
+    "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x04\x00\x00\x00"
+    "\x00\x00\x00\x00\x08\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+    "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00"
+    "\x00\x00\x00\x00\x00";
+  constexpr char aborted[] =
+    "\x25\x02\x00\x00\x03\x00\x00\x00\x00\x00\x00\x00\x04\x00\x00\x00"
+    "\x00\x00\x00\x00\x01\x00\x02\x00\x03\x00\x07\x00\x66\x61\x69\x6c"
+    "\x75\x72\x65";
+  CHECK(protocol::encode(e) == std::string_view(estimated_end, sizeof(estimated_end) - 1));
+  auto const diagnostic = protocol::abort{key.execution, 1, 2, 3, "failure"};
+  CHECK(protocol::encode(diagnostic) == std::string_view(aborted, sizeof(aborted) - 1));
+  for (auto const& m :
+       std::vector<protocol::notification>{e,
+                                           protocol::end{key, 0, {2, {}}},
+                                           credit_message{{3, 4, 6}},
+                                           protocol::abort{key.execution, 1, 2, 3, "failure"},
+                                           error_message{"disconnected"}}) {
+    auto const bytes = protocol::encode(m);
+    CHECK(protocol::decode(bytes) == m);
+    CHECK_THROWS_AS(protocol::decode(bytes + "x"), invalid_input_exception);
+    CHECK_THROWS_AS(protocol::decode(bytes.substr(0, bytes.size() - 1)), invalid_input_exception);
+  }
+  e.input.observed_rows.reset();
+  CHECK(protocol::encode(e).size() == 93);
+  CHECK(protocol::decode(protocol::encode(e)) == protocol::notification{e});
+  CHECK_THROWS_AS(protocol::encode(credit_message{{3, 4}}, 15), invalid_input_exception);
+  auto const failure =
+    protocol::encode(protocol::abort{key.execution, 0, 0, 0, std::string(640, 'x')});
+  CHECK(failure.size() == 28 + 512);
+  CHECK(std::get<protocol::abort>(protocol::decode(failure)).execution == key.execution);
+}
+
+TEST_CASE("static routes check both workers before unpacking a logical key", "[exchange][protocol]")
+{
+  using namespace sirius::exchange;
+  auto const key = stream_key_of(UINT64_MAX, 3, 4);
+  CHECK(protocol::static_stream(key, 3, 4) == UINT64_MAX);
+  CHECK_THROWS_AS(protocol::static_stream(key, 2, 4), sirius::invalid_input_exception);
+  CHECK_THROWS_AS(protocol::static_stream(key, 3, 5), sirius::invalid_input_exception);
+  CHECK_THROWS_AS(protocol::static_stream({{7, 9}, 2, 3, 4}, 3, 4),
+                  sirius::invalid_input_exception);
 }
