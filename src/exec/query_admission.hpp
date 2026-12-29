@@ -18,14 +18,18 @@
 #include "query_id.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <compare>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <list>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
+#include <stop_token>
 #include <utility>
 
 namespace sirius::exec {
@@ -42,11 +46,43 @@ class query_admission {
     std::chrono::steady_clock::time_point last_queued{}, last_admitted{}, last_completed{};
   };
 
+  /// Opaque host identity. The runtime never infers membership from a connection or a thread.
+  struct attempt_key {
+    std::uint64_t query_hi{}, query_lo{}, attempt{};
+    auto operator<=>(attempt_key const&) const = default;
+  };
+  /// The host selects the lifetime. Admission never waits for a roster of fragments.
+  struct shared_request {
+    attempt_key key;
+    std::stop_token stop{};
+    std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::time_point::max();
+  };
+  struct shared_cancelled : std::runtime_error {
+    shared_cancelled() : std::runtime_error("shared query cancelled or timed out") {}
+  };
+
  private:
+  struct group {
+    explicit group(shared_request options) : request(std::move(options)) {}
+    shared_request const request;
+    std::atomic<bool> cancelled{false};
+    // All remaining fields are protected by the admission mutex.
+    enum class phase { open, sealed, released } status{phase::open};
+    std::size_t users{};
+
+    bool interrupted() const noexcept
+    {
+      return cancelled.load(std::memory_order_acquire) || request.stop.stop_requested() ||
+             (request.deadline != std::chrono::steady_clock::time_point::max() &&
+              std::chrono::steady_clock::now() >= request.deadline);
+    }
+  };
   struct waiter {
     access kind;
     std::uint64_t ticket;
     bool writer_continuation;
+    // The acquiring thread owns this immutable key until it removes its waiter.
+    const attempt_key* shared_key;
   };
   struct state {
     std::mutex mutex;
@@ -56,6 +92,39 @@ class query_admission {
     std::size_t limit{1};
     std::uint64_t next_ticket{1};
     std::uint64_t maintenance_epoch{};
+    // Only admitted attempts need a deadline scan. Queued requests poll their own stop.
+    std::map<attempt_key, std::shared_ptr<group>> groups;
+
+    void return_query() noexcept
+    {
+      --current.active_queries;
+      ++current.completed_queries;
+      current.last_completed = std::chrono::steady_clock::now();
+    }
+
+    // Only called with mutex held. Window and planning permits protect resources
+    // through retirement. A copied credential cannot hold up maintenance.
+    void seal(group& g, bool cancel) noexcept
+    {
+      if (g.status == group::phase::released) return;
+      if (cancel) g.cancelled.store(true, std::memory_order_release);
+      g.status = group::phase::sealed;
+      if (g.users) return;
+      return_query();
+      g.status = group::phase::released;
+      groups.erase(g.request.key);
+      changed.notify_all();
+    }
+
+    // Reuse the admission poll for deadlines and external stop requests, including
+    // gaps with no running windows. No timer or caller callback under the mutex.
+    void expire_groups() noexcept
+    {
+      for (auto it = groups.begin(); it != groups.end();) {
+        auto& g = *(it++)->second;
+        if (current.closing || g.interrupted()) seal(g, true);
+      }
+    }
   };
 
  public:
@@ -63,7 +132,10 @@ class query_admission {
    public:
     permit() = default;
     permit(permit&& other) noexcept
-      : _state(std::move(other._state)), _kind(other._kind), _ticket(other._ticket)
+      : _state(std::move(other._state)),
+        _kind(other._kind),
+        _ticket(other._ticket),
+        _group(std::move(other._group))
     {
     }
     permit& operator=(permit&& other) noexcept
@@ -73,6 +145,7 @@ class query_admission {
         _state  = std::move(other._state);
         _kind   = other._kind;
         _ticket = other._ticket;
+        _group  = std::move(other._group);
       }
       return *this;
     }
@@ -83,39 +156,159 @@ class query_admission {
     std::uint64_t ticket() const noexcept { return _ticket; }
     void reset() noexcept
     {
+      auto g = std::move(_group);
       auto s = std::move(_state);
       if (!s) return;
       {
         std::lock_guard lock(s->mutex);
-        if (_kind == access::query) {
-          --s->current.active_queries;
-          ++s->current.completed_queries;
-          s->current.last_completed = std::chrono::steady_clock::now();
-        } else if (_kind == access::planning)
-          --s->current.planners;
+        if (_kind == access::planning) --s->current.planners;
+        if (g) {
+          --g->users;
+          bool const cancel = g->interrupted();
+          if (g->status == group::phase::sealed || cancel) s->seal(*g, cancel);
+        } else if (_kind == access::query)
+          s->return_query();
+        else if (_kind == access::maintenance)
+          s->current.maintenance_active = false;
         else if (_kind == access::writer)
           --s->current.writers;
-        else
-          s->current.maintenance_active = false;
       }
       s->changed.notify_all();
     }
 
    private:
     friend class query_admission;
-    permit(std::shared_ptr<state> s, access kind, std::uint64_t ticket)
+    permit(std::shared_ptr<state> s, access kind, std::uint64_t ticket) noexcept
       : _state(std::move(s)), _kind(kind), _ticket(ticket)
     {
     }
     std::shared_ptr<state> _state;
     access _kind{access::query};
     std::uint64_t _ticket{};
+    std::shared_ptr<group> _group;
   };
+
+  class shared_owner;
+  /// A credential for one attempt. Copies may outlive the attempt, but cannot
+  /// reopen it or keep a slot occupied. An active window polls interrupted().
+  class shared_handle {
+   public:
+    [[nodiscard]] bool interrupted() const noexcept { return !_group || _group->interrupted(); }
+
+   private:
+    friend class query_admission;
+    friend class shared_owner;
+    explicit shared_handle(std::shared_ptr<group> g) : _group(std::move(g)) {}
+    std::shared_ptr<group> _group;
+  };
+
+  /// One move-only owner per logical attempt. finish() seals a successful group;
+  /// cancel() and abandoning an unsealed owner also interrupt running windows.
+  /// bind(), finish() and cancel() may race each other, but not move or destruction.
+  class shared_owner {
+   public:
+    shared_owner(shared_owner const&)            = delete;
+    shared_owner& operator=(shared_owner const&) = delete;
+    shared_owner(shared_owner&&) noexcept        = default;
+    shared_owner& operator=(shared_owner&& other) noexcept
+    {
+      if (this != &other) {
+        abandon();
+        _state = std::move(other._state);
+        _group = std::move(other._group);
+      }
+      return *this;
+    }
+    ~shared_owner() { abandon(); }
+
+    [[nodiscard]] shared_handle bind(attempt_key expected) const
+    {
+      if (!_group || _group->request.key != expected)
+        throw std::logic_error("shared query attempt mismatch");
+      std::lock_guard lock(_state->mutex);
+      if (_group->interrupted()) {
+        _state->seal(*_group, true);
+        throw shared_cancelled();
+      }
+      if (_group->status != group::phase::open) throw std::logic_error("shared query is sealed");
+      return shared_handle(_group);
+    }
+
+    void finish() const noexcept { close(false); }
+    void cancel() const noexcept { close(true); }
+
+   private:
+    friend class query_admission;
+    shared_owner(std::shared_ptr<state> s, std::shared_ptr<group> g) noexcept
+      : _state(std::move(s)), _group(std::move(g))
+    {
+    }
+
+    void close(bool cancel) const noexcept
+    {
+      if (!_group) return;
+      std::lock_guard lock(_state->mutex);
+      _state->seal(*_group, cancel);
+    }
+    void abandon() noexcept
+    {
+      if (!_group) return;
+      std::lock_guard lock(_state->mutex);
+      if (_group->status == group::phase::open) _state->seal(*_group, true);
+    }
+    std::shared_ptr<state> _state;
+    std::shared_ptr<group> _group;
+  };
+
+  template <class CheckCancel>
+  [[nodiscard]] shared_owner acquire_shared(shared_request options, CheckCancel check_cancel)
+  {
+    auto s     = _state;
+    auto g     = std::make_shared<group>(std::move(options));
+    auto check = [&] {
+      check_cancel();
+      if (g->interrupted()) throw shared_cancelled();
+    };
+    acquire_ticket(s, access::query, check, nullptr, g);
+    return shared_owner(std::move(s), std::move(g));
+  }
+
+  /// Only continuations of a live owner may pass pending maintenance. A key
+  /// alone never authorizes entry, even if the host recycles an old identity.
+  template <class CheckCancel>
+  [[nodiscard]] permit continue_shared(shared_handle handle, access kind, CheckCancel check_cancel)
+  {
+    auto s = _state;
+    if (!handle._group || (kind != access::query && kind != access::planning))
+      throw std::logic_error("invalid shared query continuation");
+    check_cancel();
+    std::lock_guard lock(s->mutex);
+    if (s->current.closing) throw std::runtime_error("Sirius admission is closed");
+    auto& g = *handle._group;
+    auto it = s->groups.find(g.request.key);
+    if (it == s->groups.end() || it->second != handle._group) {
+      if (g.interrupted()) throw shared_cancelled();
+      throw std::logic_error("foreign or stale shared query admission");
+    }
+    if (g.interrupted()) {
+      s->seal(g, true);
+      throw shared_cancelled();
+    }
+    if (g.status != group::phase::open) throw std::logic_error("shared query is sealed");
+    if (s->next_ticket > max_query_id)
+      throw std::overflow_error("Sirius admission ID exhausted; restart the runtime");
+    permit child(s, kind, s->next_ticket++);
+    child._group = std::move(handle._group);
+    ++g.users;
+    if (kind == access::planning) ++s->current.planners;
+    return child;
+  }
 
   void configure(std::size_t limit)
   {
     if (limit == 0) throw std::invalid_argument("query admission limit must be positive");
     std::lock_guard lock(_state->mutex);
+    _state->expire_groups();
     auto const& c = _state->current;
     if (c.active_queries || c.planners || c.writers || c.maintenance_active ||
         !_state->waiting.empty())
@@ -132,7 +325,19 @@ class query_admission {
   template <class CheckCancel>
   permit acquire(access kind, CheckCancel check_cancel, const permit* writer = nullptr)
   {
-    auto s = _state;
+    auto s            = _state;
+    auto const ticket = acquire_ticket(s, kind, check_cancel, writer, {});
+    return permit(std::move(s), kind, ticket);
+  }
+
+ private:
+  template <class CheckCancel>
+  static std::uint64_t acquire_ticket(const std::shared_ptr<state>& s,
+                                      access kind,
+                                      CheckCancel& check_cancel,
+                                      const permit* writer,
+                                      const std::shared_ptr<group>& shared)
+  {
     check_cancel();
     std::unique_lock lock(s->mutex);
     if (writer && (writer->_state != s || writer->_kind != access::writer ||
@@ -141,8 +346,19 @@ class query_admission {
     if (s->current.closing) throw std::runtime_error("Sirius admission is closed");
     if (s->next_ticket > max_query_id)
       throw std::overflow_error("Sirius admission ID exhausted; restart the runtime");
+    // Reserve a queued identity in the same critical section as its FIFO position.
+    // Otherwise a duplicate can wait behind the very attempt it is meant to join.
+    auto const* key = shared ? &shared->request.key : nullptr;
+    if (key) {
+      s->expire_groups();
+      if (s->groups.contains(*key) ||
+          std::any_of(s->waiting.begin(), s->waiting.end(), [&](const waiter& w) {
+            return w.shared_key && *w.shared_key == *key;
+          }))
+        throw std::logic_error("duplicate shared query attempt");
+    }
     auto it =
-      s->waiting.insert(s->waiting.end(), waiter{kind, s->next_ticket++, writer != nullptr});
+      s->waiting.insert(s->waiting.end(), waiter{kind, s->next_ticket++, writer != nullptr, key});
     if (kind == access::query) {
       ++s->current.queued_queries;
       s->current.last_queued = std::chrono::steady_clock::now();
@@ -160,6 +376,7 @@ class query_admission {
       bool checked_when_ready = false;
       for (;;) {
         if (s->current.closing) throw std::runtime_error("Sirius admission is closed");
+        s->expire_groups();
         auto const& c = s->current;
         bool ready    = !c.maintenance_active;
         if (kind == access::maintenance) {
@@ -193,6 +410,13 @@ class query_admission {
         checked_when_ready = ready && epoch == s->maintenance_epoch;
       }
       const auto ticket = it->ticket;
+      // Publish before charging the slot. A failed allocation still takes the ordinary
+      // waiter cleanup path. Nothing after publication can throw before ownership transfers.
+      if (shared) {
+        if (shared->interrupted()) throw shared_cancelled();
+        if (!s->groups.emplace(*key, shared).second)
+          throw std::logic_error("duplicate shared query attempt");
+      }
       remove();
       if (kind == access::query) {
         ++s->current.active_queries;
@@ -205,7 +429,7 @@ class query_admission {
         s->current.maintenance_active = true;
       lock.unlock();
       s->changed.notify_all();
-      return permit(std::move(s), kind, ticket);
+      return ticket;
     } catch (...) {
       if (!lock.owns_lock()) lock.lock();
       remove();
@@ -215,9 +439,11 @@ class query_admission {
     }
   }
 
+ public:
   counts snapshot() const
   {
     std::lock_guard lock(_state->mutex);
+    _state->expire_groups();
     return _state->current;
   }
   void close() noexcept
@@ -225,17 +451,24 @@ class query_admission {
     {
       std::lock_guard lock(_state->mutex);
       _state->current.closing = true;
+      _state->expire_groups();
     }
     _state->changed.notify_all();
   }
   void wait_until_idle()
   {
     std::unique_lock lock(_state->mutex);
-    _state->changed.wait(lock, [&] {
+    for (;;) {
+      _state->expire_groups();
       auto const& c = _state->current;
-      return !c.active_queries && !c.planners && !c.writers && !c.maintenance_active &&
-             _state->waiting.empty();
-    });
+      if (!c.active_queries && !c.planners && !c.writers && !c.maintenance_active &&
+          _state->waiting.empty())
+        return;
+      if (_state->groups.empty())
+        _state->changed.wait(lock);
+      else
+        _state->changed.wait_for(lock, std::chrono::milliseconds(20));
+    }
   }
 
  private:

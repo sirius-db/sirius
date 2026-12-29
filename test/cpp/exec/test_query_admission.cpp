@@ -21,6 +21,8 @@
 
 #include <atomic>
 #include <future>
+#include <latch>
+#include <optional>
 #include <thread>
 #include <vector>
 using sirius::exec::query_admission;
@@ -444,4 +446,388 @@ TEST_CASE("unlocked admission callbacks clean up queued failures", "[query_admis
   CHECK(monitor.snapshot().active_queries == 1);
   held.reset();
   monitor.wait_until_idle();
+}
+
+TEST_CASE("A shared query owns one slot across gaps and independently retired windows",
+          "[query_admission][shared_admission]")
+{
+  query_admission monitor;
+  std::future<query_admission::permit> unrelated;
+  constexpr query_admission::attempt_key id{7, 42, 1};
+  auto owner = monitor.acquire_shared({id}, [] {});
+  std::optional root{owner.bind(id)};
+  auto first          = monitor.continue_shared(*root, access_kind::query, [] {});
+  auto const first_id = first.ticket();
+  first.reset();
+  REQUIRE(monitor.snapshot().active_queries == 1);
+  REQUIRE(monitor.snapshot().completed_queries == 0);
+  unrelated =
+    std::async(std::launch::async, [&] { return monitor.acquire(access_kind::query, [] {}); });
+  REQUIRE(await([&] { return monitor.snapshot().queued_queries == 1; }));
+  auto plan   = monitor.continue_shared(*root, access_kind::planning, [] {});
+  auto second = monitor.continue_shared(*root, access_kind::query, [] {});
+  auto third  = monitor.continue_shared(*root, access_kind::query, [] {});
+  REQUIRE(first_id < second.ticket());
+  REQUIRE(second.ticket() < third.ticket());
+  REQUIRE(monitor.snapshot().active_queries == 1);
+  REQUIRE(monitor.snapshot().planners == 1);
+  REQUIRE(monitor.snapshot().queued_queries == 1);
+  owner.finish();
+  root.reset();
+  second.reset();
+  third.reset();
+  REQUIRE(monitor.snapshot().active_queries == 1);
+  REQUIRE(unrelated.wait_for(0s) == std::future_status::timeout);
+  std::jthread release([p = std::move(plan)]() mutable { p.reset(); });
+  release.join();
+  if (unrelated.wait_for(2s) != std::future_status::ready) monitor.close();
+  auto next = unrelated.get();
+  REQUIRE(monitor.snapshot().completed_queries == 1);
+  REQUIRE(monitor.snapshot().planners == 0);
+  next.reset();
+  REQUIRE(monitor.snapshot().completed_queries == 2);
+  REQUIRE(monitor.snapshot().active_queries == 0);
+}
+
+TEST_CASE("Shared admission rejects foreign, cancelled and closed continuations",
+          "[query_admission][shared_admission]")
+{
+  query_admission monitor, other;
+  constexpr query_admission::attempt_key id{7, 42, 1};
+  auto owner = monitor.acquire_shared({id}, [] {});
+  auto root  = owner.bind(id);
+  REQUIRE_THROWS_AS(other.continue_shared(root, access_kind::query, [] {}), std::logic_error);
+  REQUIRE_THROWS_AS(monitor.continue_shared(root, access_kind::maintenance, [] {}),
+                    std::logic_error);
+  REQUIRE_THROWS_AS(monitor.continue_shared(root, access_kind::writer, [] {}), std::logic_error);
+  REQUIRE_THROWS_WITH(monitor.acquire_shared({{7, 42, 2}},
+                                             [&] {
+                                               if (monitor.snapshot().queued_queries)
+                                                 throw std::runtime_error("queued cancel");
+                                             }),
+                      "queued cancel");
+  REQUIRE(monitor.snapshot().queued_queries == 0);
+  REQUIRE_THROWS_WITH(monitor.continue_shared(root,
+                                              access_kind::planning,
+                                              [&] {
+                                                if (monitor.snapshot().active_queries)
+                                                  throw std::runtime_error("cancel");
+                                              }),
+                      "cancel");
+  REQUIRE(monitor.snapshot().planners == 0);
+  REQUIRE_THROWS_WITH(monitor.continue_shared(root, access_kind::query, [&] { monitor.close(); }),
+                      "Sirius admission is closed");
+  REQUIRE(root.interrupted());
+  REQUIRE(monitor.snapshot().active_queries == 0);
+  REQUIRE(monitor.snapshot().completed_queries == 1);
+}
+
+namespace {
+using key = query_admission::attempt_key;
+constexpr key first_attempt{13, 42, 1};
+constexpr key retry_attempt{13, 42, 2};
+constexpr key other_query{13, 43, 1};
+using shared_cancelled = query_admission::shared_cancelled;
+constexpr auto nothing = [] {};
+}  // namespace
+
+TEST_CASE("Shared credentials are scoped to one runtime, attempt and generation",
+          "[query_admission][shared_admission][shared_lifecycle]")
+{
+  query_admission a, b;
+  auto first   = a.acquire_shared({first_attempt}, nothing);
+  auto sibling = b.acquire_shared({first_attempt}, nothing);
+  auto handle  = first.bind(first_attempt);
+  REQUIRE_THROWS_AS(first.bind(other_query), std::logic_error);
+  REQUIRE_THROWS_AS(first.bind(retry_attempt), std::logic_error);
+  REQUIRE_THROWS_AS(b.continue_shared(handle, access_kind::query, nothing), std::logic_error);
+  REQUIRE_THROWS_AS(a.acquire_shared({first_attempt}, nothing), std::logic_error);
+  auto live = a.continue_shared(handle, access_kind::query, nothing);
+  first.finish();
+  first.finish();
+  REQUIRE_FALSE(handle.interrupted());
+  REQUIRE_THROWS_AS(first.bind(first_attempt), std::logic_error);
+  REQUIRE_THROWS_AS(a.continue_shared(handle, access_kind::planning, nothing), std::logic_error);
+  REQUIRE_THROWS_AS(a.acquire_shared({first_attempt}, nothing), std::logic_error);
+  REQUIRE(a.snapshot().active_queries == 1);
+  live.reset();
+  REQUIRE(a.snapshot().completed_queries == 1);
+  auto replacement = a.acquire_shared({first_attempt}, nothing);
+  first.cancel();
+  REQUIRE_THROWS_AS(a.continue_shared(handle, access_kind::query, nothing), std::logic_error);
+  REQUIRE_FALSE(replacement.bind(first_attempt).interrupted());
+  REQUIRE(a.snapshot().active_queries == 1);
+  replacement.cancel();
+  REQUIRE(a.snapshot().completed_queries == 2);
+  REQUIRE_FALSE(sibling.bind(first_attempt).interrupted());
+}
+
+TEST_CASE("Unwinding or moving an owner cannot leak capacity or interrupt another attempt",
+          "[query_admission][shared_admission][shared_lifecycle]")
+{
+  query_admission m;
+  m.configure(2);
+  auto original = m.acquire_shared({first_attempt}, nothing);
+  auto late     = original.bind(first_attempt);
+  auto retry    = m.acquire_shared({retry_attempt}, nothing);
+  auto next     = retry.bind(retry_attempt);
+  auto plan     = m.continue_shared(late, access_kind::planning, nothing);
+  original      = std::move(retry);
+  REQUIRE_THROWS_AS(retry.bind(retry_attempt), std::logic_error);
+  REQUIRE(late.interrupted());
+  REQUIRE_FALSE(next.interrupted());
+  REQUIRE(m.snapshot().active_queries == 2);
+  plan.reset();
+  REQUIRE(m.snapshot().active_queries == 1);
+  REQUIRE_THROWS_AS(m.continue_shared(late, access_kind::query, nothing), shared_cancelled);
+  REQUIRE_THROWS_WITH(
+    [&] {
+      auto owner  = m.acquire_shared({other_query}, nothing);
+      auto member = owner.bind(other_query);
+      auto window = m.continue_shared(member, access_kind::query, nothing);
+      throw std::runtime_error("injected submit failure");
+    }(),
+    "injected submit failure");
+  REQUIRE(m.snapshot().active_queries == 1);
+  REQUIRE(m.snapshot().completed_queries == 2);
+  original.finish();
+  REQUIRE(m.snapshot().completed_queries == 3);
+}
+
+TEST_CASE("Shared requests honour cancellation and deadlines while queued or missing members",
+          "[query_admission][shared_admission][shared_lifecycle]")
+{
+  using clock = std::chrono::steady_clock;
+  query_admission m;
+  auto held = m.acquire_shared({first_attempt}, nothing);
+  std::stop_source stop;
+  auto blocked = std::async(
+    std::launch::async, [&] { return m.acquire_shared({other_query, stop.get_token()}, nothing); });
+  auto queued    = await([&] { return m.snapshot().queued_queries == 1; });
+  bool duplicate = false;
+  if (queued) {
+    try {
+      auto unexpected = m.acquire_shared({other_query, {}, clock::now() + 200ms}, nothing);
+    } catch (std::logic_error const&) {
+      duplicate = true;
+    } catch (shared_cancelled const&) {
+    }
+  }
+  stop.request_stop();
+  if (blocked.wait_for(2s) != std::future_status::ready) m.close();
+  REQUIRE(queued);
+  REQUIRE(duplicate);
+  REQUIRE_THROWS_AS(blocked.get(), shared_cancelled);
+  REQUIRE_THROWS_AS(m.acquire_shared({other_query, {}, clock::now() + 40ms}, nothing),
+                    shared_cancelled);
+  REQUIRE(m.snapshot().queued_queries == 0);
+  REQUIRE(m.snapshot().completed_queries == 0);
+  held.finish();
+  // An unstarted fragment may retain a credential and the host may never submit its peer.
+  auto timed   = m.acquire_shared({other_query, {}, clock::now() + 100ms}, nothing);
+  auto pending = timed.bind(other_query);
+  auto maintenance =
+    std::async(std::launch::async, [&] { return m.acquire(access_kind::maintenance, nothing); });
+  auto ready = maintenance.wait_for(2s) == std::future_status::ready;
+  if (!ready) timed.cancel();
+  auto exclusive = maintenance.get();
+  REQUIRE(ready);
+  REQUIRE(pending.interrupted());
+  REQUIRE_THROWS_AS(m.continue_shared(pending, access_kind::query, nothing), shared_cancelled);
+  REQUIRE(m.snapshot().maintenance_active);
+  REQUIRE(m.snapshot().active_queries == 0);
+  exclusive.reset();
+  REQUIRE(m.snapshot().completed_queries == 2);
+  std::stop_source idle;
+  auto idle_owner = m.acquire_shared({other_query, idle.get_token()}, nothing);
+  auto waiter     = std::async(std::launch::async, [&] { m.wait_until_idle(); });
+  idle.request_stop();
+  auto released = waiter.wait_for(2s) == std::future_status::ready;
+  if (!released) idle_owner.cancel();
+  waiter.get();
+  REQUIRE(released);
+  REQUIRE(m.snapshot().completed_queries == 3);
+}
+
+TEST_CASE("Cancellation and runtime close seal admission but wait for live borrowers",
+          "[query_admission][shared_admission][shared_lifecycle]")
+{
+  for (bool shutdown : {false, true}) {
+    query_admission m;
+    auto owner  = m.acquire_shared({first_attempt}, nothing);
+    auto handle = owner.bind(first_attempt);
+    auto window = m.continue_shared(handle, access_kind::query, nothing);
+    auto plan   = m.continue_shared(handle, access_kind::planning, nothing);
+    auto blocked =
+      std::async(std::launch::async, [&] { return m.acquire(access_kind::maintenance, nothing); });
+    auto queued      = await([&] { return m.snapshot().maintenance_waiters == 1; });
+    auto interrupted = [&] {
+      if (shutdown)
+        m.close();
+      else
+        owner.cancel();
+    };
+    bool rejected = false;
+    try {
+      auto late = m.continue_shared(handle, access_kind::query, interrupted);
+    } catch (std::runtime_error const&) {
+      rejected = true;
+    }
+    auto active = m.snapshot();
+    window.reset();
+    auto planning = m.snapshot();
+    plan.reset();
+    if (blocked.wait_for(2s) != std::future_status::ready) m.close();
+    if (shutdown) {
+      REQUIRE_THROWS_WITH(blocked.get(), "Sirius admission is closed");
+    } else {
+      auto exclusive = blocked.get();
+      REQUIRE(m.snapshot().maintenance_active);
+    }
+    REQUIRE(queued);
+    REQUIRE(rejected);
+    REQUIRE(handle.interrupted());
+    REQUIRE(active.active_queries == 1);
+    REQUIRE_FALSE(active.maintenance_active);
+    REQUIRE(planning.active_queries == 1);
+    REQUIRE(planning.planners == 1);
+    REQUIRE(m.snapshot().completed_queries == 1);
+    REQUIRE(m.snapshot().active_queries == 0);
+    m.wait_until_idle();
+  }
+}
+
+TEST_CASE("Concurrent shared admissions, cancellation and maintenance return each slot once",
+          "[query_admission][shared_admission][shared_lifecycle][shared_contention]")
+{
+  query_admission m;
+  m.configure(2);
+  std::atomic<unsigned> inside{}, errors{}, completed{};
+  std::atomic<bool> exclusive{};
+  std::vector<std::jthread> clients;
+  for (unsigned i = 0; i < 6; ++i)
+    clients.emplace_back([&, i] {
+      for (unsigned j = 1; j <= 100; ++j) {
+        key id{19, i, j};
+        auto owner  = m.acquire_shared({id}, nothing);
+        auto handle = owner.bind(id);
+        auto window = m.continue_shared(handle, access_kind::query, nothing);
+        if (++inside > 2 || exclusive.load()) ++errors;
+        auto plan = m.continue_shared(handle, access_kind::planning, nothing);
+        auto peer = m.continue_shared(handle, access_kind::query, nothing);
+        if (window.ticket() == peer.ticket()) ++errors;
+        auto c = m.snapshot();
+        if (c.maintenance_active || c.active_queries > 2 || !c.active_queries) ++errors;
+        if (j % 2)
+          owner.finish();
+        else
+          owner.cancel();
+        if (handle.interrupted() != (j % 2 == 0)) ++errors;
+        peer.reset();
+        plan.reset();
+        --inside;
+        window.reset();
+        ++completed;
+      }
+    });
+  for (unsigned n = 0; n < 40; ++n) {
+    auto guard = m.acquire(access_kind::maintenance, nothing);
+    exclusive  = true;
+    auto c     = m.snapshot();
+    if (inside || c.active_queries || c.planners || !c.maintenance_active) ++errors;
+    exclusive = false;
+  }
+  clients.clear();
+  REQUIRE(errors == 0);
+  REQUIRE(completed == 600);
+  REQUIRE(m.snapshot().completed_queries == 600);
+  REQUIRE(m.snapshot().queued_queries == 0);
+  REQUIRE(m.snapshot().active_queries == 0);
+  REQUIRE(m.snapshot().planners == 0);
+}
+
+TEST_CASE("Racing bind, finish, cancel and lease release preserve the last live window",
+          "[query_admission][shared_admission][shared_lifecycle][shared_races]")
+{
+  query_admission m;
+  for (unsigned round = 0; round < 64; ++round) {
+    auto owner  = m.acquire_shared({first_attempt}, nothing);
+    auto handle = owner.bind(first_attempt);
+    auto lease  = m.continue_shared(handle, access_kind::query, nothing);
+    std::latch start(1);
+    std::jthread bind([&] {
+      start.wait();
+      try {
+        auto credential = owner.bind(first_attempt);
+        auto child      = m.continue_shared(credential, access_kind::query, nothing);
+      } catch (std::logic_error const&) {
+      } catch (shared_cancelled const&) {
+      }
+    });
+    std::jthread cancel([&] {
+      start.wait();
+      owner.cancel();
+    });
+    std::jthread finish([&] {
+      start.wait();
+      owner.finish();
+    });
+    start.count_down();
+    cancel.join();
+    bind.join();
+    finish.join();
+    REQUIRE(handle.interrupted());
+    REQUIRE(m.snapshot().active_queries == 1);
+    lease.reset();
+    REQUIRE(m.snapshot().active_queries == 0);
+    REQUIRE(m.snapshot().completed_queries == round + 1);
+  }
+}
+
+TEST_CASE("A shared attempt queues behind an older ordinary query",
+          "[query_admission][shared_admission]")
+{
+  query_admission m;
+  auto held = m.acquire(access_kind::query, nothing);
+  auto older =
+    std::async(std::launch::async, [&] { return m.acquire(access_kind::query, nothing); });
+  bool first   = await([&] { return m.snapshot().queued_queries == 1; });
+  auto younger = std::async(std::launch::async, [&] {
+    return m.acquire_shared({first_attempt, {}, std::chrono::steady_clock::now() + 5s}, nothing);
+  });
+  bool both    = await([&] { return m.snapshot().queued_queries == 2; });
+  held.reset();
+  if (older.wait_for(2s) != std::future_status::ready) m.close();
+  auto ordinary = older.get();
+  CHECK(first);
+  CHECK(both);
+  CHECK(younger.wait_for(0s) == std::future_status::timeout);
+  CHECK(m.snapshot().queued_queries == 1);
+  ordinary.reset();
+  auto owner = younger.get();
+  CHECK(m.snapshot().active_queries == 1);
+  CHECK(m.snapshot().completed_queries == 2);
+  owner.finish();
+  CHECK(m.snapshot().completed_queries == 3);
+}
+
+TEST_CASE("Shared admission rechecks cancellation before publishing and removes a failed waiter",
+          "[query_admission][shared_admission]")
+{
+  query_admission m;
+  std::stop_source stop;
+  auto stop_when_ready = [&] {
+    if (m.snapshot().queued_queries) stop.request_stop();
+  };
+  REQUIRE_THROWS_AS(m.acquire_shared({first_attempt, stop.get_token()}, stop_when_ready),
+                    shared_cancelled);
+  CHECK(m.snapshot().queued_queries == 0);
+  CHECK(m.snapshot().active_queries == 0);
+  CHECK(m.snapshot().completed_queries == 0);
+  auto owner  = m.acquire_shared({first_attempt}, nothing);
+  auto handle = owner.bind(first_attempt);
+  CHECK_THROWS_AS(m.continue_shared(handle, access_kind::planning, [&] { owner.finish(); }),
+                  std::logic_error);
+  CHECK(m.snapshot().planners == 0);
+  CHECK(m.snapshot().completed_queries == 1);
 }
