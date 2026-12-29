@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include <array>
 #include <compare>
 #include <cstdint>
 
@@ -45,6 +46,14 @@ struct inbox_key {
   edge_id edge{0};
   worker_t receiver{0};
   friend constexpr auto operator<=>(inbox_key const&, inbox_key const&) noexcept = default;
+};
+
+/// Description shared by every frame and the end, including a stream with no batches.
+/// The sender set and the physical route are separate from the partition count.
+struct stream_binding {
+  std::uint32_t partitions{};
+  std::array<std::uint8_t, 16> schema{};
+  friend constexpr bool operator==(stream_binding const&, stream_binding const&) = default;
 };
 
 /// One stream: what one sender worker sends one receiver worker on one exchange of one execution.

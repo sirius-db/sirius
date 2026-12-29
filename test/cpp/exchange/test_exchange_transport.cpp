@@ -22,6 +22,7 @@
 #include "exchange/exchange_runtime.hpp"
 #include "exchange/loopback_fabric.hpp"
 #include "exchange/messages.hpp"
+#include "exchange/stream_progress.hpp"
 #include "exchange/transport_test_utils.hpp"
 #include "sirius/exception.hpp"
 #include "utils/stream_gate.hpp"
@@ -1023,4 +1024,78 @@ TEST_CASE("sirius_exchange_host_staging takes auto, always, never or remote",
   CHECK(parse_host_staging("remote") == host_staging::remote);
   CHECK_THROWS_AS(parse_host_staging(""), sirius::invalid_input_exception);
   CHECK_THROWS_AS(parse_host_staging("Always"), sirius::invalid_input_exception);
+}
+
+TEST_CASE("delivery requires exactly the ordinals promised by the end", "[exchange][transport]")
+{
+  using namespace sirius::exchange;
+  using sirius::invalid_input_exception;
+  stream_progress p{8};
+  stream_binding const binding{3, {1, 7}};
+  SECTION("only retained ordinals and explicit positions consume tracking capacity")
+  {
+    stream_progress bounded{1};
+    bounded.start(1, {}, binding);
+    CHECK_THROWS_AS(bounded.start(2, {}, binding), invalid_input_exception);
+    bounded.start(0, {}, binding);
+    bounded.start(2, {}, binding);
+    bounded.end(3, binding);
+    for (int i = 0; i < 3; ++i) {
+      bounded.delivered();
+    }
+    CHECK(bounded.complete());
+  }
+  SECTION("an empty end needs no frame")
+  {
+    p.end(0, binding);
+    CHECK(p.complete());
+    CHECK_THROWS_AS(p.start(0, {}, binding), invalid_input_exception);
+  }
+  SECTION("end first, sparse explicit positions, out of order")
+  {
+    p.end(2, binding);
+    p.start(1, 2, binding);
+    CHECK_FALSE(p.complete());
+    p.delivered();
+    CHECK_FALSE(p.complete());
+    CHECK_THROWS_AS(p.start(1, 3, binding), invalid_input_exception);
+    CHECK_THROWS_AS(p.start(2, 3, binding), invalid_input_exception);
+    p.start(0, 9, binding);
+    CHECK_FALSE(p.complete());
+    p.delivered();
+    CHECK(p.complete());
+    CHECK_THROWS_AS(p.end(2, binding), invalid_input_exception);
+  }
+  SECTION("a hole, a duplicate or a mixed mode cannot close a stream")
+  {
+    p.start(1, {}, binding);
+    p.delivered();
+    CHECK_THROWS_AS(p.end(1, binding), invalid_input_exception);
+    CHECK_THROWS_AS(p.start(0, 9, binding), invalid_input_exception);
+    CHECK_THROWS_AS(p.start(UINT64_MAX, {}, binding), invalid_input_exception);
+    p.end(2, binding);
+    CHECK_FALSE(p.complete());
+  }
+  SECTION("schema, partition count and positions must agree")
+  {
+    p.start(0, UINT64_MAX, binding);
+    CHECK_THROWS_AS(p.start(1, UINT64_MAX, binding), invalid_input_exception);
+    CHECK_THROWS_AS(p.start(1, 9, {3, {1, 8}}), invalid_input_exception);
+    CHECK_THROWS_AS(p.end(1, {4, {1, 7}}), invalid_input_exception);
+    CHECK_THROWS_AS(p.start(1, 9, {0, {1, 7}}), invalid_input_exception);
+  }
+  SECTION("the peer cannot force an allocation proportional to the last ordinal")
+  {
+    p.start(UINT64_MAX - 1, {}, binding);
+    p.end(UINT64_MAX, binding);
+    p.delivered();
+    CHECK_FALSE(p.complete());
+  }
+}
+
+TEST_CASE("an unsolicited or repeated credit cannot create a second grant", "[exchange][transport]")
+{
+  forged_peer c;
+  c.forge(sirius::exchange::credit_message{{1, 1}});
+  c.fails_with("credit was not outstanding");
 }
