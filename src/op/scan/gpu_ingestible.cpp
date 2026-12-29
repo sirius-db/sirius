@@ -101,9 +101,8 @@ filtered_table gpu_ingestible::materialize_table(
                                                       policy,
                                                       execution);
     if (split.mvcc_keep_mask.has_mask()) {
-      // Only insert-delta splits carry a visibility mask here; disk-walk
-      // splits never do. Sync before returning for the same reason as the
-      // cached branch below.
+      // Insert deltas and native disk batches use the same physical-row mask.
+      // Sync before returning for the same reason as the cached branch below.
       auto const& mask = split.mvcc_keep_mask;
       auto view        = materialized.table.view();
       if (mask.row_count != static_cast<std::size_t>(view.num_rows())) {

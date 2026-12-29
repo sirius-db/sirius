@@ -17,10 +17,12 @@
 #include <cudf/types.hpp>
 #include <cudf/utilities/bit.hpp>
 
+#include <duckdb/common/allocator.hpp>
 #include <duckdb/common/enums/scan_options.hpp>
 #include <duckdb/common/types/selection_vector.hpp>
 #include <duckdb/common/vector_size.hpp>
 #include <duckdb/function/partition_stats.hpp>
+#include <duckdb/storage/buffer_manager.hpp>
 #include <duckdb/storage/data_table.hpp>
 #include <duckdb/storage/table/array_column_data.hpp>
 #include <duckdb/storage/table/column_data.hpp>
@@ -33,6 +35,8 @@
 #include <op/scan/duckdb_mvcc_visibility.hpp>
 
 #include <algorithm>
+#include <limits>
+#include <memory>
 #include <stdexcept>
 #include <string>
 
@@ -81,15 +85,102 @@ void write_bit_range(std::span<std::uint32_t> words,
 
 // An exact count can still exclude committed deletes in v2. Compare it with
 // physical coverage before skipping visibility masks.
+bool needs_visibility_check(duckdb::PartitionStatistics const& stats, std::size_t physical)
+{
+  return stats.count_type != duckdb::CountType::COUNT_EXACT || stats.count != physical;
+}
+
 bool row_group_has_version_state(duckdb::SegmentNode<duckdb::RowGroup>& node,
                                  duckdb::TransactionData transaction)
 {
   auto const stats = duckdb::RowGroup::GetPartitionStats(node, transaction);
-  return stats.count_type != duckdb::CountType::COUNT_EXACT ||
-         stats.count != node.GetNode().count.load();
+  return needs_visibility_check(stats, node.GetNode().count.load());
 }
 
 }  // namespace
+
+native_mask_arena allocate_native_words(duckdb::ClientContext& context, std::size_t count)
+{
+  if (count == 0) return {};
+  if (count > std::numeric_limits<std::size_t>::max() / sizeof(std::uint32_t))
+    throw std::length_error("native visibility allocation overflow");
+  auto& allocator = duckdb::BufferManager::GetBufferManager(context).GetBufferAllocator();
+  auto buffer =
+    std::make_shared<duckdb::AllocatedData>(allocator.Allocate(count * sizeof(std::uint32_t)));
+  auto* data = reinterpret_cast<std::uint32_t*>(buffer->get());
+  if (!data) throw std::bad_alloc{};
+  return {std::shared_ptr<std::uint32_t[]>(buffer, data), count};
+}
+
+scan_manager::mvcc_chunk_mask capture_native_group_mask(
+  duckdb::ClientContext& context,
+  duckdb::shared_ptr<duckdb::RowGroup> const& group,
+  duckdb::TransactionData snapshot,
+  std::size_t index,
+  std::size_t start,
+  std::size_t rows)
+{
+  duckdb::SegmentNode<duckdb::RowGroup> node(start, group, index);
+  auto const stats = duckdb::RowGroup::GetPartitionStats(node, snapshot);
+  if (!stats.row_start.IsValid() || stats.row_start.GetIndex() != start || stats.count > rows ||
+      node.GetNode().count.load() != rows || rows > std::numeric_limits<std::int32_t>::max())
+    throw std::runtime_error("native visibility partition geometry changed");
+  if (!needs_visibility_check(stats, rows)) return {};
+
+  auto storage = allocate_native_words(context, detail::mask_word_count(rows));
+  std::span<std::uint32_t> words{storage.words.get(), storage.remaining};
+  std::fill(words.begin(), words.end(), 0u);
+  mvcc_row_group_slice slice{group.get(), start, 0, rows, true};
+  if (!fill_keep_mask_for_row_groups(std::span{&slice, 1}, snapshot, words)) return {};
+  return {std::move(storage.words), rows};
+}
+
+native_batch_mask compose_native_mask(std::span<native_mask_view const> groups,
+                                     native_mask_arena& output)
+{
+  constexpr std::size_t max_rows = std::numeric_limits<std::int32_t>::max();
+  std::size_t rows = 0;
+  bool dirty       = false;
+  for (auto const& g : groups) {
+    if (!g.rows || g.rows > max_rows - rows) throw std::length_error("native batch rows");
+    if (!g.words.empty()) {
+      if (g.words.size() != detail::mask_word_count(g.rows) ||
+          (g.rows % 32 && (g.words.back() >> (g.rows % 32)) != 0))
+        throw std::invalid_argument("native mask length or padding");
+      dirty = true;
+    }
+    rows += g.rows;
+  }
+  if (!dirty) return {rows, {}};
+
+  auto const count = detail::mask_word_count(rows);
+  if (!output.words || count > output.remaining) throw std::length_error("native mask capacity");
+  auto storage = output.words;
+  std::span<std::uint32_t> dst{storage.get(), count};
+  std::fill(dst.begin(), dst.end(), 0u);
+  std::size_t pos = 0;
+  for (auto const& g : groups) {
+    auto const first = pos / 32;
+    auto const shift = pos % 32;
+    if (g.words.empty()) {
+      write_bit_range(dst, pos, g.rows, true);
+    } else if (shift == 0) {
+      std::copy(g.words.begin(), g.words.end(), dst.begin() + first);
+    } else {
+      // The last source word has zero padding. Adjacent groups may share an output word.
+      for (std::size_t i = 0; i < g.words.size(); ++i) {
+        auto const out = first + i;
+        dst[out] |= g.words[i] << shift;
+        if (out + 1 < count) dst[out + 1] |= g.words[i] >> (32 - shift);
+      }
+    }
+    pos += g.rows;
+  }
+  output.remaining -= count;
+  output.words = output.remaining ? std::shared_ptr<std::uint32_t[]>(storage, storage.get() + count)
+                                  : nullptr;
+  return {rows, {std::move(storage), rows}};
+}
 
 bool mvcc_visibility_plan::any_version_state() const
 {

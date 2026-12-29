@@ -16,12 +16,15 @@
 
 #pragma once
 
+#include <duckdb/common/shared_ptr.hpp>
 #include <duckdb/common/typedefs.hpp>
 #include <duckdb/transaction/transaction_data.hpp>
 #include <scan_manager/duckdb_mvcc_metadata.hpp>
+#include <scan_manager/mvcc_chunk_mask.hpp>
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <span>
 #include <vector>
 
@@ -32,6 +35,47 @@ class RowGroup;
 }  // namespace duckdb
 
 namespace sirius::op::scan {
+
+namespace detail {
+
+[[nodiscard]] constexpr std::size_t mask_word_count(std::size_t rows) noexcept
+{
+  return rows / 32 + (rows % 32 != 0);
+}
+
+}  // namespace detail
+
+/// A resolved physical interval. Empty words mean all rows in this interval are visible.
+struct native_mask_view {
+  std::size_t rows;
+  std::span<std::uint32_t const> words;
+};
+
+/// Query-thread allocation, charged to DuckDB's buffer allocator. The output arena can be
+/// carved in any decode order without touching a transaction or waiting for a host reservation.
+struct native_mask_arena {
+  std::shared_ptr<std::uint32_t[]> words;
+  std::size_t remaining = 0;
+};
+
+native_mask_arena allocate_native_words(duckdb::ClientContext& context, std::size_t count);
+
+scan_manager::mvcc_chunk_mask capture_native_group_mask(
+  duckdb::ClientContext& context,
+  duckdb::shared_ptr<duckdb::RowGroup> const& group,
+  duckdb::TransactionData snapshot,
+  std::size_t index,
+  std::size_t start,
+  std::size_t rows);
+
+/// Returns the physical row count even for a fully visible batch with no mask.
+struct native_batch_mask {
+  std::size_t rows;
+  scan_manager::mvcc_chunk_mask mask;
+};
+
+native_batch_mask compose_native_mask(std::span<native_mask_view const> groups,
+                                     native_mask_arena& output);
 
 /**
  * @brief One row group's contribution to one cached chunk's keep-mask.

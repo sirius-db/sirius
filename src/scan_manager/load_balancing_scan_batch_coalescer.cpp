@@ -67,6 +67,8 @@ void load_balancing_scan_batch_coalescer::register_coordinator_source(
     throw std::logic_error("native metadata must be prepared on the statement path before start");
 
   auto provider_sources = provider.make_preparation_sources();
+  if (native && provider_sources.size() != 1)
+    throw std::logic_error("native disk visibility requires a single source");
   std::vector<preparation_coordinator::source> sources;
   sources.reserve(provider_sources.size());
   for (auto& provider_source : provider_sources) {
@@ -75,9 +77,23 @@ void load_balancing_scan_batch_coalescer::register_coordinator_source(
     preparation_coordinator::source source;
     source.coalescer = std::move(provider_source.coalescer);
     if (!source.coalescer && provider_sources.size() == 1) source.coalescer = slot->coalescer;
+    if (native) {
+      if (!source.coalescer || source.coalescer != slot->coalescer)
+        throw std::logic_error("native disk coalescer changed");
+      native->check_disk_binding(*source.coalescer, scan->query_token(), slot->op_id);
+    }
     source.execution = provider_source.execution;
     source.try_claim = std::move(provider_source.try_claim);
-    source.construct = [slot](std::unique_ptr<op::scan::scan_info> batch) {
+    source.construct = [slot, disk = native != nullptr, query = scan->query_token()](
+                         std::unique_ptr<op::scan::scan_info> batch) {
+      mvcc_chunk_mask mask;
+      if (disk) {
+        auto const* split = dynamic_cast<op::scan::duckdb_native_scan_info const*>(batch.get());
+        if (!split || split->is_insert_delta || !split->visibility ||
+            !split->visibility->matches(query, slot->op_id, split->contract_id()))
+          throw std::logic_error("missing or mismatched native batch visibility");
+        mask = split->visibility->mask;
+      }
       auto device = slot->balancer->get_next_gpu(slot->pipeline_id);
       auto input  = std::make_unique<op::scan::scan_operator_input>(
         std::move(batch),
@@ -85,6 +101,7 @@ void load_balancing_scan_batch_coalescer::register_coordinator_source(
         slot->op_id,
         device,
         op::scan::scan_operator_input::prefetch_start::deferred);
+      if (disk) input->mvcc_keep_mask = std::move(mask);
       auto bytes = input->get_estimated_size_in_bytes();
       return preparation_coordinator::publication{std::move(input), bytes};
     };

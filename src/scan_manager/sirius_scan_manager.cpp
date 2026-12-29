@@ -1848,7 +1848,7 @@ void sirius_scan_manager::prepare_for_query(
         io_ctx->warmup(paths.front());
       }
     }
-    state->metadata_processor->register_pipeline(op, round_robin, state->readahead);
+    auto* slot = state->metadata_processor->register_pipeline(op, round_robin, state->readahead);
     // On a pinned-cache hit the coalescer serves this operator from a cached
     // batch_provider (process_cached_entries); skip the disk-reading
     // split_provider entirely so no read is issued for the cached scan. The
@@ -1903,7 +1903,12 @@ void sirius_scan_manager::prepare_for_query(
       pause_native_with_key_for_testing();
       throw;
     }
-    if (native) { pause_native_with_key_for_testing(); }
+    if (native) {
+      pause_native_with_key_for_testing();
+      if (!slot || !slot->coalescer) throw std::logic_error("native scan slot missing");
+      native->bind_disk_visibility(
+        *slot->coalescer, sirius::value_of(query_id), slot->op_id, check_running);
+    }
     auto provider = std::make_unique<split_provider>(
       op->get_ingestible(),
       sirius::io::ioctx_resolver{[this, info, planned_io_ctxs](std::string_view file_path)

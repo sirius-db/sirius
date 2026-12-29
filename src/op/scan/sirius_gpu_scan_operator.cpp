@@ -26,6 +26,7 @@
 #include <memory/size_arithmetic.hpp>
 #include <op/dynamic_filter/dynamic_filter_device.hpp>
 #include <op/scan/detail/read_retirement.hpp>
+#include <op/scan/duckdb_native_gpu_ingestible.hpp>
 #include <op/scan/gpu_ingestible.hpp>
 #include <op/scan/parquet_scan_types.hpp>
 #include <op/scan/scan_output_operator_data.hpp>
@@ -861,6 +862,24 @@ std::optional<split_validation> sirius_gpu_scan_operator::validate_input(
                              *validator,
                              entry.window_id.value_or(entry.finalize_generation),
                              _read_views->profiles);
+      if (auto const* disk = dynamic_cast<duckdb_native_scan_info const*>(&input.get_scan_info());
+          disk && !disk->is_insert_delta) {
+        auto const& stamp = disk->visibility;
+        auto const& mask  = input.mvcc_keep_mask;
+        if (!stamp || !stamp->matches(_query_token, get_operator_id(), _contract_id) ||
+            stamp->mask.words != mask.words || stamp->mask.row_count != mask.row_count ||
+            mask.row_count != (mask.has_mask() ? stamp->physical_rows : 0))
+          throw certificate_incomplete(_contract_id, {}, "native disk visibility mismatch");
+        auto remaining = stamp->physical_rows;
+        for (std::size_t i = 0; i < disk->row_groups.size(); ++i) {
+          auto const count = disk->row_groups[i].row_count;
+          if (count > remaining || disk->dependencies()[i].checkpoint_iteration != stamp->checkpoint)
+            throw certificate_incomplete(_contract_id, {}, "native visibility coverage mismatch");
+          remaining -= count;
+        }
+        if (remaining)
+          throw certificate_incomplete(_contract_id, {}, "incomplete native visibility coverage");
+      }
       return split_validation{input.get_scan_info(), _contract_id, entry.eligibility.later_checks};
     } else if (input.is_resident()) {
       if (input.resident_contract_id != _contract_id)
