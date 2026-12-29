@@ -21,15 +21,39 @@ buffers and does not keep the permit after execution finishes.
 This is a per-runtime limit, not a process-wide limit shared between independent
 DatabaseInstances.
 
-Keep the default per-thread reservation tracking mode. `per_stream_reservation: true` is rejected
-when the limit exceeds one: conversions may change streams, and the underlying per-stream tracker
-reset cannot safely race allocation on another user's stream.
+Keep the default per-thread reservation tracking mode. The runtime rejects
+`per_stream_reservation: true` when the limit exceeds one or a host requests shared admission,
+even for a single slot. Conversions may change streams, and a per-stream tracker reset cannot safely race allocation
+on another user's stream.
 
-Concurrent FFI/streaming calls on one Context are outside this contract; the FFI Context
-serializes them. Building a fragment does not retain a query admission permit. Running one
-holds a permit through execution and retirement, and nested execution windows fail explicitly.
+The FFI Context serializes streaming calls. Building an independent fragment does not retain
+a query admission permit. Running one holds a permit through execution and retirement.
+Nested execution windows fail explicitly.
 Independent DatabaseInstances sharing the process GPU allocator also require a separate ownership
 contract. Multiple connections to one DatabaseInstance use the shared runtime described here.
+
+## Sharing one admission across local fragments
+
+An internal C++ host can explicitly reserve one slot per query attempt on one runtime.
+The first request follows the same FIFO rules as an ordinary query. Only a handle issued by
+its live owner can authorize more planning or execution on that slot. The runtime rejects
+duplicate queued or active keys. Reusing a key after release cannot revive an old handle.
+
+Each execution has its own scheduling ID, lifecycle, repositories and retirement. The counters
+`active_queries`, `queued_queries` and `completed_queries` measure logical admissions. A planning
+guard also counts toward `planners`. Use the lifecycle registry to count open execution windows.
+The owner keeps its slot between arrivals, including gaps with no open window.
+
+Pending maintenance blocks new owners. An admitted attempt may continue planning and executing
+while maintenance waits, just as an existing writer can continue. Maintenance can only enter
+after all owners have sealed and the last planning guard or execution window has retired.
+A handle by itself holds no resources that block maintenance. A guarded writer cannot use
+a shared handle to enter a window.
+
+The host controls membership, deadlines, peer cancellation and the amount of work submitted.
+A logical slot does not bound the number of windows, GPU bytes or retained results. Existing
+worker limits, memory reservations and spill still apply. This contract does not guarantee
+progress under memory pressure or across runtimes. See the [fragment host example](streaming-fragments.md#sharing-admission).
 
 ## Admission, planning and maintenance
 

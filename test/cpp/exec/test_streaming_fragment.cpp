@@ -2613,6 +2613,203 @@ TEST_CASE_METHOD(fragment_fixture,
   }
 }
 
+TEST_CASE("Shared fragments build and execute behind pending maintenance at one slot",
+          "[isolated_context][streaming_fragment][shared_fragment]")
+{
+  sirius::test::scratch_dir scratch{"shared_fragments"};
+  auto const config = scratch.path() / "one_slot.yaml";
+  std::ofstream(config) << R"(sirius:
+  max_concurrent_queries: 1
+  topology: {num_gpus: 1}
+  space:
+    gpu: [{device_id: 0, memory_capacity: 2Gi}]
+    host: [{numa_id: 0, memory_capacity: 4Gi}]
+)";
+  auto db = sirius::test::open_sirius_db(nullptr, config);
+  duckdb::Connection a(*db), b(*db), admin(*db);
+  auto runtime   = sirius::test::get_registered_sirius_context(a);
+  auto& registry = runtime->get_query_lifecycle_registry();
+  REQUIRE(runtime->get_config().max_concurrent_queries() == 1);
+  auto const completed = runtime->admission_counts().completed_queries;
+  std::future<query_admission::counts> maintenance;
+  constexpr query_admission::attempt_key key{1, 2, 3};
+  auto owner = runtime->acquire_shared_admission({key, {}, steady_clock::now() + 30s});
+
+  // Pause the first fragment after its repository exists. Only the second can make
+  // progress until the host releases the gate. Catch regressions with a bounded wait.
+  std::promise<sirius::query_id_t> opened;
+  auto first_id = opened.get_future();
+  std::promise<void> release;
+  auto gate = release.get_future();
+  std::optional<sirius::query_id_t> second_id;
+  std::atomic<unsigned> windows{};
+  bool overlapped                             = false;
+  runtime->window_repository_hook_for_testing = [&](auto id) {
+    if (++windows == 1) {
+      opened.set_value(id);
+      if (gate.wait_for(20s) != std::future_status::ready)
+        throw std::runtime_error("first fragment gate timed out");
+    } else {
+      second_id  = id;
+      auto c     = runtime->admission_counts();
+      overlapped = registry.size() == 2 && c.active_queries == 1 && c.maintenance_waiters == 1 &&
+                   !c.maintenance_active;
+    }
+  };
+  absl::Cleanup reset = [&] { runtime->window_repository_hook_for_testing = {}; };
+  auto spec           = values_leaf();
+  spec.admission      = owner.bind(key);
+  streaming_fragment first(*a.context, std::move(spec));
+  a.context->RunFunctionInTransaction([&] { first.build(); });
+  first.start();
+  {
+    absl::Cleanup unblock = [&] { release.set_value(); };
+    REQUIRE(first_id.wait_for(5s) == std::future_status::ready);
+    auto const id  = first_id.get();
+    maintenance    = std::async(std::launch::async, [&] {
+      duckdb::SiriusContext::SlotGuard guard(*runtime, *admin.context, query_access::maintenance);
+      return runtime->admission_counts();
+    });
+    auto const end = steady_clock::now() + 5s;
+    while (!runtime->admission_counts().maintenance_waiters && steady_clock::now() < end)
+      std::this_thread::yield();
+    REQUIRE(runtime->admission_counts().maintenance_waiters == 1);
+
+    fragment_spec peer;
+    peer.admission   = owner.bind(key);
+    peer.outputs     = {0};
+    peer.plan_source = [&](auto& ctx) {
+      auto c = runtime->admission_counts();
+      CHECK(c.active_queries == 1);
+      CHECK(c.planners == 1);
+      CHECK(c.maintenance_waiters == 1);
+      auto plan = sirius::test::extract_logical_plan_sirius_order(
+        ctx, "SELECT a FROM (VALUES (91), (92), (92)) t(a)");
+      return bound_plan{std::move(plan.logical_plan), nullptr};
+    };
+    streaming_fragment second(*b.context, std::move(peer));
+    b.context->RunFunctionInTransaction([&] { second.build(); });
+    second.start();
+    second.wait();
+    REQUIRE(overlapped);
+    REQUIRE(second_id);
+    CHECK(*second_id != id);
+    CHECK_FALSE(runtime->window_completion(*second_id));
+    CHECK(runtime->window_completion(id));
+    CHECK(drain_values(second, 0) == std::vector<std::int32_t>{91, 92, 92});
+    owner.finish();
+    CHECK(runtime->admission_counts().active_queries == 1);
+    CHECK(maintenance.wait_for(0s) == std::future_status::timeout);
+  }
+  first.wait();
+  auto exclusive = maintenance.get();
+  CHECK(exclusive.maintenance_active);
+  CHECK(exclusive.active_queries == 0);
+  CHECK(exclusive.planners == 0);
+  CHECK(exclusive.completed_queries == completed + 1);
+  CHECK(windows == 2);
+  CHECK(drain_values(first, 0) == std::vector<std::int32_t>{1, 2, 3, 4, 5});
+  std::move(reset).Invoke();
+  streaming_fragment next(*a.context, values_leaf());
+  a.context->RunFunctionInTransaction([&] { next.build(); });
+  check_reuse(*runtime, *a.context, next);
+}
+
+TEST_CASE_METHOD(fragment_fixture,
+                 "Expired shared credentials cannot plan or open another fragment",
+                 "[integration][streaming_fragment][shared_fragment]")
+{
+  auto runtime = sirius::test::get_registered_sirius_context(*con);
+  constexpr query_admission::attempt_key key{4, 5, 6};
+  auto owner     = runtime->acquire_shared_admission({key});
+  auto handle    = owner.bind(key);
+  auto spec      = values_leaf();
+  spec.admission = handle;
+  streaming_fragment built(*con->context, std::move(spec));
+  con->context->RunFunctionInTransaction([&] { built.build(); });
+  {
+    query_window live(*runtime, *con->context, "shared", query_access::query, std::nullopt, handle);
+    owner.cancel();
+    CHECK(runtime->window_completion(live.query_id())->interrupted());
+    CHECK(runtime->admission_counts().active_queries == 1);
+  }
+  bool called = false;
+  fragment_spec late;
+  late.admission   = handle;
+  late.plan_source = [&](auto&) {
+    called = true;
+    return bound_plan{};
+  };
+  streaming_fragment rejected(*con->context, std::move(late));
+  REQUIRE_THROWS_AS(con->context->RunFunctionInTransaction([&] { rejected.build(); }),
+                    duckdb::InterruptException);
+  CHECK_FALSE(called);
+  std::atomic<int> calls{};
+  built.start([&](auto error) {
+    if (error) ++calls;
+  });
+  REQUIRE_THROWS_AS(built.wait(), duckdb::InterruptException);
+  CHECK(calls == 1);
+  check_idle(*runtime, *con->context);
+}
+
+TEST_CASE_METHOD(fragment_fixture,
+                 "Shared planning rejects a guarded writer and an open failure returns its lease",
+                 "[integration][streaming_fragment][shared_fragment]")
+{
+  auto runtime = sirius::test::get_registered_sirius_context(*con);
+  auto& ctx    = *con->context;
+  auto state   = duckdb::get_sirius_connection_state(ctx);
+  REQUIRE(state);
+  constexpr query_admission::attempt_key key{7, 8, 9};
+  auto owner  = runtime->acquire_shared_admission({key});
+  auto handle = owner.bind(key);
+  {
+    state->set_pinned_update_guard(runtime->acquire_pinned_update_guard(ctx));
+    absl::Cleanup release = [&] { state->set_pinned_update_guard({}); };
+    CHECK_THROWS_AS(duckdb::SiriusContext::SlotGuard(*runtime, ctx, query_access::planning, handle),
+                    duckdb::InvalidInputException);
+    CHECK(runtime->admission_counts().writers == 1);
+    CHECK(runtime->admission_counts().planners == 0);
+  }
+  {
+    absl::Cleanup reset = [&] { runtime->window_repository_hook_for_testing = {}; };
+    runtime->window_repository_hook_for_testing = [](auto) {
+      throw std::runtime_error("injected open failure");
+    };
+    CHECK_THROWS_AS(
+      query_window(*runtime, ctx, "failure", query_access::query, std::nullopt, handle),
+      duckdb::SiriusBeginWindowFailureException);
+  }
+  CHECK_FALSE(state->execution_window_active);
+  CHECK(runtime->get_query_lifecycle_registry().size() == 0);
+  CHECK(runtime->admission_counts().active_queries == 1);
+  owner.finish();
+  check_idle(*runtime, ctx);
+}
+
+TEST_CASE("Sharing requires thread-based reservations even at one logical slot",
+          "[isolated_context][shared_fragment]")
+{
+  sirius::test::scratch_dir scratch{"shared_reservations"};
+  auto const config = scratch.path() / "per_stream.yaml";
+  std::ofstream(config) << R"(sirius:
+  max_concurrent_queries: 1
+  topology: {num_gpus: 1}
+  space:
+    gpu: [{device_id: 0, memory_capacity: 2Gi, per_stream_reservation: true}]
+    host: [{numa_id: 0, memory_capacity: 4Gi}]
+)";
+  auto db = sirius::test::open_sirius_db(nullptr, config);
+  duckdb::Connection con(*db);
+  auto runtime = sirius::test::get_registered_sirius_context(con);
+  CHECK_THROWS_WITH(runtime->acquire_shared_admission({{1, 2, 3}}),
+                    ContainsSubstring("per_stream_reservation: false"));
+  CHECK(runtime->admission_counts().active_queries == 0);
+  auto independent = admission::acquire(*runtime);
+  CHECK(runtime->admission_counts().active_queries == 1);
+}
+
 TEST_CASE("FRAG-19: build on a second connection while a fragment runs with spare capacity",
           "[isolated_context][streaming_fragment]")
 {

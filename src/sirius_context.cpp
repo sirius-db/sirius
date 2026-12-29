@@ -113,6 +113,17 @@ static constexpr std::string_view EFFECTIVE_CONFIG_FILE_NAME = "effective_config
 /// yes): ~/.sirius/effective_config.yaml. Any other value is the path to write it to.
 static constexpr std::string_view EFFECTIVE_CONFIG_ENV_NAME = "SIRIUS_WRITE_EFFECTIVE_CONFIG";
 
+void check_concurrent_reservations(const sirius::sirius_config& config)
+{
+  for (auto const& space : config.get_memory_space_configs()) {
+    if (auto gpu = std::get_if<cucascade::memory::gpu_memory_space_config>(&space);
+        gpu && gpu->per_stream_reservation)
+      throw std::invalid_argument(
+        "Concurrent Sirius queries require per_stream_reservation: false (the default); "
+        "per-stream trackers cannot safely follow conversions across worker streams");
+  }
+}
+
 optional_ptr<TableCatalogEntry> find_update_target(PhysicalOperator const& op)
 {
   switch (op.type) {
@@ -761,8 +772,9 @@ void SiriusContext::drop_query_runtime_state_best_effort(sirius::query_id_t quer
 
 SiriusContext::SlotGuard::SlotGuard(SiriusContext& ctx,
                                     ClientContext& context,
-                                    sirius::exec::query_admission::access kind)
-  : permit_(ctx.acquire_query_lifecycle_slot(&context, kind))
+                                    sirius::exec::query_admission::access kind,
+                                    const std::optional<SharedAdmission>& shared)
+  : permit_(ctx.acquire_query_lifecycle_slot(&context, kind, nullptr, shared))
 {
 }
 SiriusContext::SlotGuard::~SlotGuard() noexcept = default;
@@ -935,14 +947,16 @@ SiriusContext::StandaloneQueryScope::StandaloneQueryScope(
   ClientContext& context,
   std::string_view label,
   sirius::exec::query_admission::access kind,
-  std::optional<sirius::exec::cancel_token> token)
-  : ActiveQuery(
-      AdmittedQuery(ctx,
-                    ctx.acquire_query_lifecycle_slot(&context, kind, token ? &*token : nullptr),
-                    [&context, token]() noexcept {
-                      return context.IsInterrupted() || (token && token->cancelled());
-                    })
-        .open(label, &context))
+  std::optional<sirius::exec::cancel_token> token,
+  const std::optional<SharedAdmission>& shared)
+  : ActiveQuery(AdmittedQuery(ctx,
+                              ctx.acquire_query_lifecycle_slot(
+                                &context, kind, token ? &*token : nullptr, shared),
+                              [&context, token, shared]() noexcept {
+                                return context.IsInterrupted() || (token && token->cancelled()) ||
+                                       (shared && shared->interrupted());
+                              })
+                  .open(label, &context))
 {
 }
 
@@ -1172,15 +1186,7 @@ void SiriusContext::initialize(const sirius::parsed_sirius_config& config)
   sirius::compression::apply_spill_compression_config(config_.get_compression_config());
   admission_ = sirius::exec::query_admission{};
   admission_.configure(config_.max_concurrent_queries());
-  if (config_.max_concurrent_queries() > 1) {
-    for (auto const& space : config_.get_memory_space_configs()) {
-      if (auto gpu = std::get_if<cucascade::memory::gpu_memory_space_config>(&space);
-          gpu && gpu->per_stream_reservation)
-        throw std::invalid_argument(
-          "Concurrent Sirius queries require per_stream_reservation: false (the default); "
-          "per-stream trackers cannot safely follow conversions across worker streams");
-    }
-  }
+  if (config_.max_concurrent_queries() > 1) check_concurrent_reservations(config_);
 
   rollback.owns_converter_registry = sirius::converter_registry::initialize(
     config_.get_downgrade_executor_config().copy_chunk_bytes);
@@ -2798,7 +2804,8 @@ void SiriusContext::throw_if_not_initialized() const
 sirius::exec::query_admission::permit SiriusContext::acquire_query_lifecycle_slot(
   ClientContext* context,
   sirius::exec::query_admission::access kind,
-  const sirius::exec::cancel_token* token)
+  const sirius::exec::cancel_token* token,
+  const std::optional<SharedAdmission>& shared)
 {
   const sirius::exec::query_admission::permit* writer = nullptr;
   if (context) {
@@ -2819,21 +2826,44 @@ sirius::exec::query_admission::permit SiriusContext::acquire_query_lifecycle_slo
     [context, token]() noexcept {
       return (context && context->IsInterrupted()) || (token && token->cancelled());
     },
-    writer);
+    writer,
+    shared);
+}
+
+SiriusContext::SharedAdmissionOwner SiriusContext::acquire_shared_admission(
+  SharedAdmissionRequest request)
+{
+  throw_if_not_initialized();
+  // Even a single shared slot permits concurrent worker streams.
+  check_concurrent_reservations(config_);
+  try {
+    return admission_.acquire_shared(std::move(request), [this] {
+      if (get_runtime_health() == runtime_health::UNAVAILABLE) throw_runtime_unavailable();
+    });
+  } catch (sirius::exec::query_admission::shared_cancelled const&) {
+    throw InterruptException();
+  }
 }
 
 sirius::exec::query_admission::permit SiriusContext::acquire_window_permit(
   sirius::exec::query_admission::access kind,
   const std::function<bool()>& interrupted,
-  const sirius::exec::query_admission::permit* writer)
+  const sirius::exec::query_admission::permit* writer,
+  const std::optional<SharedAdmission>& shared)
 {
-  return admission_.acquire(
-    kind,
-    [&] {
-      if (get_runtime_health() == runtime_health::UNAVAILABLE) throw_runtime_unavailable();
-      if (interrupted && interrupted()) throw InterruptException();
-    },
-    writer);
+  auto check = [&] {
+    if (get_runtime_health() == runtime_health::UNAVAILABLE) throw_runtime_unavailable();
+    if (interrupted && interrupted()) throw InterruptException();
+  };
+  if (shared) {
+    if (writer) throw InvalidInputException("Shared execution cannot join a guarded update");
+    try {
+      return admission_.continue_shared(*shared, kind, check);
+    } catch (sirius::exec::query_admission::shared_cancelled const&) {
+      throw InterruptException();
+    }
+  }
+  return admission_.acquire(kind, check, writer);
 }
 
 // ================= Free Functions ================= //

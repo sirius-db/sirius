@@ -216,6 +216,44 @@ reverse order. The last member, `_worker`, stops and joins first. Then `_session
 destroyed before the plan it borrows from. The repositories outlive both `_plan_root` and
 the engine. A result collector owns its prepared plan for as long as the collector lives.
 
+### Sharing admission
+
+An internal host can build and start dependent fragments incrementally on separate connections.
+Supply a unique attempt key and take one [logical slot](concurrent-queries.md#sharing-one-admission-across-local-fragments).
+The following assumes both specs are ready for planning and each connection is idle.
+
+```cpp
+using namespace sirius::exec;
+query_admission::attempt_key key{query_hi, query_lo, generation};
+auto owner = runtime.acquire_shared_admission({key, stop.get_token(), deadline});
+first_spec.admission = owner.bind(key);
+streaming_fragment first(a, std::move(first_spec));
+a.RunFunctionInTransaction([&] { first.build(); });
+first.start();
+second_spec.admission = owner.bind(key);
+streaming_fragment second(b, std::move(second_spec));
+b.RunFunctionInTransaction([&] { second.build(); });
+second.start();
+second.wait();
+first.wait();
+owner.finish();
+```
+
+Here `a` and `b` are separate DuckDB client contexts on the same runtime. Each build checks
+the credential before calling its plan source and holds planning access through physical
+planning. Avoid nested admission from that source. The usual closed-input requirement applies.
+A submitted worker can still be waiting to enter its window when `start()` returns. Calling
+`finish()` then would reject that late entry. Keep the owner open through the joins or until
+the host has established that all required windows entered.
+
+The example shows the success path. The host must arrange to stop peers on failure and bound
+the wait for missing work. Calling `cancel()`, abandoning an open owner, requesting the supplied
+stop or reaching the supplied steady-clock deadline interrupts current users and prevents new
+entries. Running windows poll for interruption. The admission monitor observes idle attempts
+on its next check, including while another caller waits for capacity or maintenance. There is
+no background timer. A successful `finish()` seals the attempt without interrupting its users.
+In both cases the slot stays charged until every guard and window releases it.
+
 ### Internal asynchronous execution
 
 After the build transaction ends and all inputs are closed, lend the fragment an idle
@@ -240,8 +278,8 @@ returns. Use the callback for notification only. It must never access, wait on o
 fragment. A callback exception cannot change the outcome. Call `wait()` once to join and
 rethrow any failure, then use `take_result()` or `pull()` as after a successful `run()`.
 
-After the join, the host can reuse the connection and the retired window's admission slot,
-including for another fragment built in the same transaction. Keep the owning connection,
+After the join, the host can reuse the connection, including for another fragment built in
+the same transaction. An independent window also returns its slot at retirement. Keep the owning connection,
 its DuckDB `ClientContext` and its registered `SiriusContext` alive through fragment destruction.
 The fragment keeps its output repositories and the engine that owns the plan. Its stream
 session is destroyed before the engine, whose destructor still accesses the runtime. The

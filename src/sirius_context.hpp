@@ -734,6 +734,14 @@ class SiriusContext : public ClientContextState {
   /// \brief Throw the stable runtime-unavailable error (non-invalidating).
   [[noreturn]] void throw_runtime_unavailable() const;
 
+  using SharedAdmission        = sirius::exec::query_admission::shared_handle;
+  using SharedAdmissionOwner   = sirius::exec::query_admission::shared_owner;
+  using SharedAdmissionRequest = sirius::exec::query_admission::shared_request;
+
+  /// Reserve one logical slot. Bind each member with the expected attempt identity.
+  /// Retain the owner until all intended windows have entered or the attempt is cancelled.
+  [[nodiscard]] SharedAdmissionOwner acquire_shared_admission(SharedAdmissionRequest request);
+
   /**
    * @brief Scoped planning or maintenance admission, without holding a mutex
    * across the work. Planning is shared; maintenance excludes resource users.
@@ -744,7 +752,8 @@ class SiriusContext : public ClientContextState {
     /// while waiting is polled promptly and checked before admission.
     SlotGuard(SiriusContext& ctx,
               ClientContext& context,
-              sirius::exec::query_admission::access kind);
+              sirius::exec::query_admission::access kind,
+              const std::optional<SharedAdmission>& shared = std::nullopt);
     ~SlotGuard() noexcept;
     SlotGuard(const SlotGuard&)            = delete;
     SlotGuard& operator=(const SlotGuard&) = delete;
@@ -845,7 +854,8 @@ class SiriusContext : public ClientContextState {
       ClientContext& context,
       std::string_view label,
       sirius::exec::query_admission::access kind = sirius::exec::query_admission::access::query,
-      std::optional<sirius::exec::cancel_token> token = std::nullopt);
+      std::optional<sirius::exec::cancel_token> token = std::nullopt,
+      const std::optional<SharedAdmission>& shared    = std::nullopt);
     StandaloneQueryScope(StandaloneQueryScope&&) = delete;
     RetiredQuery finish() &&;
     using ActiveQuery::query_id;
@@ -1122,11 +1132,13 @@ class SiriusContext : public ClientContextState {
   sirius::exec::query_admission::permit acquire_query_lifecycle_slot(
     ClientContext* context,
     sirius::exec::query_admission::access kind,
-    const sirius::exec::cancel_token* token = nullptr);
+    const sirius::exec::cancel_token* token      = nullptr,
+    const std::optional<SharedAdmission>& shared = std::nullopt);
   sirius::exec::query_admission::permit acquire_window_permit(
     sirius::exec::query_admission::access kind,
     const std::function<bool()>& interrupted,
-    const sirius::exec::query_admission::permit* writer = nullptr);
+    const sirius::exec::query_admission::permit* writer = nullptr,
+    const std::optional<SharedAdmission>& shared        = std::nullopt);
   /// Retire work and release query state inside the held admission permit; may throw. Only the
   /// mandatory steps (query/drain/repositories/scan/task resets) can throw out of it — telemetry
   /// and logging inside are best-effort and never abort the remaining steps. @p query_id selects

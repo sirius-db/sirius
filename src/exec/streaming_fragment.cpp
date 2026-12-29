@@ -262,6 +262,13 @@ void streaming_fragment::build()
                                             input.estimated_rows});
     }
 
+    // Reject a stale credential before invoking the host. Ordinary plan sources keep
+    // their existing scope and can do their own work before physical planning.
+    std::optional<duckdb::SiriusContext::SlotGuard> plan_slot;
+    auto admit_plan = [&] {
+      plan_slot.emplace(sirius_ctx, _context, query_admission::access::planning, _spec.admission);
+    };
+    if (_spec.admission) admit_plan();
     auto bound = _spec.plan_source(_context);
     if (!bound.plan) {
       throw sirius::invalid_input_exception("streaming_fragment: plan source produced no plan");
@@ -271,14 +278,14 @@ void streaming_fragment::build()
     {
       // Shared planning excludes pin changes without draining unrelated execution windows.
       // run() rechecks the epoch for changes between planning and execution.
-      duckdb::SiriusContext::SlotGuard plan_slot(
-        sirius_ctx, _context, sirius::exec::query_admission::access::planning);
+      if (!plan_slot) admit_plan();
       _planned_pin_epoch = sirius_ctx.get_scan_manager().pin_registry_epoch();
       sirius::planner::sirius_physical_plan_generator generator(_context);
       // A fragment publishes cuDF batches directly; it has no DuckDB host exporter.
       generator.contract_provenance.host_export_available = false;
       subtree = generator.create_plan(std::move(bound.plan));
     }
+    plan_slot.reset();
 
     _plan_root = is_result() ? make_result_collector(std::move(subtree), std::move(bound.prepared))
                              : make_streaming_sink(std::move(subtree));
@@ -419,8 +426,12 @@ void streaming_fragment::execute(duckdb::SiriusContext& runtime, std::optional<c
     execute_once(
       _plan_root,
       [&]() -> auto& {
-        return window.emplace(
-          runtime, _context, kFragmentQueryLabel, query_admission::access::query, token);
+        return window.emplace(runtime,
+                              _context,
+                              kFragmentQueryLabel,
+                              query_admission::access::query,
+                              token,
+                              _spec.admission);
       },
       [&](auto& active) -> sirius::sirius_engine& {
         if (runtime.get_scan_manager().pin_registry_epoch() != _planned_pin_epoch) {

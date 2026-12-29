@@ -17,6 +17,7 @@
 #pragma once
 
 #include "exec/cancel_token.hpp"
+#include "exec/query_admission.hpp"
 #include "exec/stream_bind_catalog.hpp"
 #include "exec/stream_session.hpp"
 #include "op/sirius_physical_streaming_sink.hpp"
@@ -77,6 +78,9 @@ struct fragment_spec {
   std::vector<stream_id_t> outputs;
   /// Absent = gather (single destination, no partitioning). Illegal when outputs.size() < 2.
   std::optional<op::partition_spec> partitioning;
+  /// Opt into a host-owned attempt for planning and execution on this runtime.
+  /// A credential alone does not retain its slot. Keep the owner open through admission.
+  std::optional<query_admission::shared_handle> admission{};
 };
 
 /// The execution window ends before run() or wait() returns. The fragment owns the
