@@ -250,6 +250,12 @@ requested by a table-function binder such as `sirius_knn_search`. Other connecti
 threads retain their usual admission rules. Do not dispatch work to another thread and wait
 for it if it needs the current attempt to release its slot.
 
+After the plan source returns, a shared build checks runtime health, the connection interrupt
+and the host's cancellation or deadline again before physical planning. The original guard
+remains held. A failed check prevents lowering and makes the fragment unusable. This check
+does not preempt a running host callback. The host must arrange for blocking callbacks to
+return when cancelled.
+
 A submitted worker can still be waiting to enter its window when `start()` returns. Calling
 `finish()` then would reject that late entry. Keep the owner open through the joins or until
 the host has established that all required windows entered.

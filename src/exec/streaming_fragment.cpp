@@ -279,8 +279,16 @@ void streaming_fragment::build()
       // Shared planning excludes pin changes without draining unrelated execution windows.
       // run() rechecks the epoch for changes between planning and execution.
       std::optional<duckdb::SiriusContext::SlotGuard> independent_plan;
-      if (!shared_plan)
+      if (shared_plan) {
+        // The host callback ran after admission. Check again without releasing
+        // the guard or queuing a second request behind pending maintenance.
+        if (sirius_ctx.get_runtime_health() == duckdb::SiriusContext::runtime_health::UNAVAILABLE)
+          sirius_ctx.throw_runtime_unavailable();
+        if (_context.IsInterrupted() || _spec.admission->interrupted())
+          throw duckdb::InterruptException();
+      } else {
         independent_plan.emplace(sirius_ctx, _context, query_admission::access::planning);
+      }
       _planned_pin_epoch = sirius_ctx.get_scan_manager().pin_registry_epoch();
       sirius::planner::sirius_physical_plan_generator generator(_context);
       // A fragment publishes cuDF batches directly; it has no DuckDB host exporter.

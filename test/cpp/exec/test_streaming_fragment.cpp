@@ -71,6 +71,7 @@
 #include <optional>
 #include <set>
 #include <stdexcept>
+#include <stop_token>
 #include <string>
 #include <thread>
 #include <tuple>
@@ -2714,6 +2715,66 @@ TEST_CASE("Shared planning rejects nested admission before it can wait on its ow
   streaming_fragment next(ctx, values_leaf());
   ctx.RunFunctionInTransaction([&] { next.build(); });
   check_reuse(*runtime, ctx, next);
+}
+
+TEST_CASE("Shared planning rechecks health and interruption before physical lowering",
+          "[isolated_context][streaming_fragment][shared_fragment][shared_planning]")
+{
+  auto db = open_single_slot_db();
+  duckdb::Connection con(*db);
+  auto runtime                         = sirius::test::get_registered_sirius_context(con);
+  auto& ctx                            = *con.context;
+  auto counters                        = runtime->physical_counters();
+  unsigned lowered                     = 0;
+  absl::Cleanup reset                  = [&] { counters->after_lowering_for_testing = {}; };
+  counters->after_lowering_for_testing = [&] { ++lowered; };
+
+  enum class signal { connection, cancel, stop, deadline, unavailable };
+  // Keep the irreversible failure last. Every other case must allow reuse.
+  for (auto mode :
+       {signal::connection, signal::cancel, signal::stop, signal::deadline, signal::unavailable}) {
+    CAPTURE(static_cast<int>(mode));
+    constexpr query_admission::attempt_key key{14, 15, 16};
+    std::stop_source stop;
+    auto const deadline =
+      mode == signal::deadline ? steady_clock::now() + 200ms : steady_clock::time_point::max();
+    auto owner       = runtime->acquire_shared_admission({key, stop.get_token(), deadline});
+    auto spec        = values_leaf();
+    spec.admission   = owner.bind(key);
+    bool called      = false;
+    spec.plan_source = [&, source = std::move(spec.plan_source)](auto& context) {
+      auto bound = source(context);
+      called     = true;
+      switch (mode) {
+        case signal::connection: con.Interrupt(); break;
+        case signal::cancel: owner.cancel(); break;
+        case signal::stop: stop.request_stop(); break;
+        case signal::deadline: std::this_thread::sleep_until(deadline); break;
+        case signal::unavailable: runtime->mark_runtime_unavailable(); break;
+      }
+      return bound;
+    };
+    streaming_fragment fragment(ctx, std::move(spec));
+    auto const before = lowered;
+    auto build        = [&] { ctx.RunFunctionInTransaction([&] { fragment.build(); }); };
+    if (mode == signal::unavailable) {
+      CHECK_THROWS_AS(build(), duckdb::SiriusRuntimeUnavailableException);
+    } else {
+      CHECK_THROWS_AS(build(), duckdb::InterruptException);
+    }
+    CHECK(called);
+    CHECK(lowered == before);
+    CHECK_THROWS_AS(fragment.sink_types(), sirius::invalid_input_exception);
+    owner.finish();
+    CHECK(runtime->admission_counts().planners == 0);
+    check_idle(*runtime, ctx);
+    if (mode == signal::unavailable) break;
+
+    streaming_fragment next(ctx, values_leaf());
+    ctx.RunFunctionInTransaction([&] { next.build(); });
+    CHECK(lowered > before);
+    check_reuse(*runtime, ctx, next);
+  }
 }
 
 TEST_CASE("Shared fragments build and execute behind pending maintenance at one slot",
