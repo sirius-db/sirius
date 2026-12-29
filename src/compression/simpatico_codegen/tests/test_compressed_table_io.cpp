@@ -735,6 +735,27 @@ void test_dictionary_cached_keys_hits()
   expect(stored_keys(hits) == key_strings(*cached), "cached_keys: hits store the cached keys");
   expect(simpatico::find_cached_dictionary_keys(token) == cached,
          "cached_keys: hits leave the cached keys");
+  auto const expect_key_metadata = [](char const* label,
+                                      simpatico::compressed_table const& ct,
+                                      std::vector<std::string> const& values) {
+    std::int64_t chars   = 0;
+    std::int32_t longest = 0;
+    for (auto const& v : values) {
+      chars += static_cast<std::int64_t>(v.size());
+      longest = std::max(longest, static_cast<std::int32_t>(v.size()));
+    }
+    auto const& node = ct.columns.front().plan_tree->nodes[1];
+    expect(node.dictionary_max_key_bytes == longest && node.dictionary_decoded_chars == chars,
+           (std::string(label) + ": records the longest key and decoded chars").c_str());
+  };
+  expect_key_metadata("cached_keys_hits", hits, cycled_keys(5000, 37));
+  auto const all_values = cycled_keys(5000, 37);
+  auto const sliced     = cudf::slice(t.view(), {1000, 3500}).front();
+  auto const slice_hits = expect_keyed_encode("cached_keys_slice_hits", sliced, token, false);
+  expect_key_metadata(
+    "cached_keys_slice_hits",
+    slice_hits,
+    std::vector<std::string>(all_values.begin() + 1000, all_values.begin() + 3500));
 
   auto const fixed = string_table(cycled_keys(5000, 10, "k"));
   simpatico::erase_cached_dictionary_keys(token);
