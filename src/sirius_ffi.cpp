@@ -289,21 +289,30 @@ sirius::exec::bound_plan lower_substrait(duckdb::Connection& conn,
   return {std::move(logical_plan), std::move(prepared)};
 }
 
-// Run `body` in a transaction on `conn`; a failed rollback does not replace body's error.
+// The body invokes commit after its work succeeds and before exposing its result.
+// Roll back a still-open transaction without replacing the original error.
 template <typename Body>
 void in_transaction(duckdb::Connection& conn, Body&& body)
 {
-  conn.BeginTransaction();
+  if (conn.HasActiveTransaction() || !conn.IsAutoCommit())
+    throw sirius::invalid_input_exception("FFI transaction requires an idle connection");
   try {
-    body();
+    conn.BeginTransaction();
+    body([&] {
+      sirius::exec::check_fragment_transaction(*conn.context);
+      conn.Commit();
+    });
   } catch (...) {
     try {
-      conn.Rollback();
+      // This owner has exclusive use of the connection. The statement path can fail
+      // allocating its lock before it clears the transaction. Use the worker's rollback
+      // path, which detaches the transaction before invoking fallible cleanup.
+      if (conn.HasActiveTransaction()) conn.context->transaction.Rollback(nullptr);
+      if (!conn.IsAutoCommit()) conn.SetAutoCommit(true);
     } catch (...) {  // NOLINT(bugprone-empty-catch)
     }
     throw;
   }
-  conn.Commit();
 }
 
 }  // namespace
@@ -326,7 +335,10 @@ struct Context::Impl {
   {
     run_transaction_entry_hook();
     std::lock_guard lock(conn_mutex);
-    in_transaction(connection, std::forward<Body>(body));
+    in_transaction(connection, [&](auto commit) {
+      std::forward<Body>(body)();
+      commit();
+    });
   }
 
   void bring_up(const sirius::parsed_sirius_config& config)
@@ -739,7 +751,7 @@ void Fragment::run()
   impl_->require_built("run()");
   // Scans read DuckDB MVCC state through the active transaction.
   run_transaction_entry_hook();
-  in_transaction(*impl_->conn, [&] { impl_->fragment->run(); });
+  in_transaction(*impl_->conn, [&](auto commit) { impl_->fragment->run(commit); });
 }
 
 std::unique_ptr<Cancellation> Fragment::start()

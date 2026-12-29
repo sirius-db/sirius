@@ -71,6 +71,10 @@ struct bound_plan {
 /// stream_bind_catalog, so the plan can bind `sirius_stream_source(<id>)`.
 using logical_plan_source = std::function<bound_plan(duckdb::ClientContext&)>;
 
+/// Check the current transaction before committing a fragment or its bindings.
+/// A connection COMMIT can silently roll back, while a direct commit skips this check.
+void check_fragment_transaction(duckdb::ClientContext& context);
+
 struct fragment_spec {
   logical_plan_source plan_source;
   std::map<stream_id_t, stream_input_spec> inputs;
@@ -109,13 +113,15 @@ class streaming_fragment {
   void build();
 
   /// Open the query window, execute, and block; the window closes before this returns. Every
-  /// input must already be closed. On failure, poisons every output before the window closes.
+  /// input must already be closed. Execution failure poisons outputs before window cleanup.
+  /// An adapter owning the transaction can commit after retirement and before publication.
+  /// A failed commit also poisons outputs and discards any materialized result.
   /// @throws sirius::invalid_input_exception before build(), when an input is still open (the
   ///         fragment stays runnable), when already run, after a failed run() (create a new
   ///         fragment), or when a table was pinned or unpinned since build().
   /// @throws the result's error for a result fragment whose query failed.
   /// @throws whatever the engine's execution raises.
-  void run();
+  void run(std::function<void()> commit = {});
 
   /// Lend an idle connection exclusively from start() through the join in wait() or
   /// destruction. Submission resets the previous query's interrupt state. After acceptance

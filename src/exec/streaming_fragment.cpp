@@ -29,7 +29,9 @@
 
 #include <cudf/types.hpp>
 
+#include <duckdb/common/exception/transaction_exception.hpp>
 #include <duckdb/main/query_result.hpp>
+#include <duckdb/transaction/meta_transaction.hpp>
 
 #include <algorithm>
 #include <memory>
@@ -323,9 +325,25 @@ duckdb::SiriusContext& streaming_fragment::claim_execution(const char* operation
   return sirius_ctx;
 }
 
-void streaming_fragment::run()
+void check_fragment_transaction(duckdb::ClientContext& context)
+{
+  auto& validity = context.ActiveTransaction().transaction_validity;
+  if (validity.IsInvalidated()) {
+    throw duckdb::TransactionException("Cannot commit: %s", validity.InvalidatedMessage());
+  }
+}
+
+void streaming_fragment::run(std::function<void()> commit)
 {
   execute(claim_execution("run()"), std::nullopt);
+  if (commit) {
+    try {
+      commit();
+    } catch (...) {
+      fail(std::current_exception());
+      throw;
+    }
+  }
   _phase = phase::ran;
 }
 
@@ -357,6 +375,7 @@ void streaming_fragment::start(std::function<void(std::exception_ptr)> on_comple
         try {
           transaction.BeginTransaction();
           execute(runtime, local);
+          check_fragment_transaction(_context);
           transaction.Commit();
         } catch (...) {
           if (transaction.HasActiveTransaction()) {

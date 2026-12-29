@@ -734,3 +734,154 @@ TEST_CASE("FFI preserves the opening cause when allocating its diagnostic fails"
   CHECK_FALSE(client.transaction.HasActiveTransaction());
   CHECK(runtime->admission_counts().active_queries == 0);
 }
+
+TEST_CASE("FFI failed commits make results and relays inaccessible",
+          "[isolated_context][sirius_ffi][ffi_commit]")
+{
+  using sirius::ffi::ExecutionStatus;
+  using sirius::ffi::testing::context_access;
+  struct fail_commit final : duckdb::ClientContextState {
+    void TransactionCommit(duckdb::MetaTransaction&, duckdb::ClientContext&) override
+    {
+      throw std::runtime_error("injected commit failure");
+    }
+  };
+  sirius::test::scratch_dir scratch("ffi_failed_commit");
+  auto const path = scratch.file("ids.parquet");
+  write_ids_parquet(path);
+  auto const plan = local_files_plan(path);
+  auto ctx        = sirius::ffi::make_context_from_config(isolated_memory_config_path().string());
+  for (bool async : {false, true}) {
+    for (bool intermediate : {false, true}) {
+      CAPTURE(async, intermediate);
+      auto source = make_fragment(*ctx);
+      if (intermediate) source->declare_output(0);
+      source->build(plan);
+      auto& client = context_access::client(*source);
+      client.registered_state->Insert("ffi_commit", duckdb::make_shared_ptr<fail_commit>());
+      if (async) {
+        auto stop = source->start();
+        REQUIRE(source->wait() == ExecutionStatus::kFailed);
+        CHECK(source->execution_error().find("injected commit failure") != std::string::npos);
+      } else {
+        REQUIRE_THROWS_WITH(source->run(),
+                            Catch::Matchers::ContainsSubstring("injected commit failure"));
+      }
+      CHECK_FALSE(client.transaction.HasActiveTransaction());
+      if (intermediate) {
+        auto receiver = make_fragment(*ctx);
+        receiver->declare_input_column(0, "a", "BIGINT");
+        receiver->build(stream_read_plan(0));
+        CHECK_THROWS(receiver->relay_from(*source, 0, 0, 0));
+        CHECK_THROWS(receiver->start());
+      } else {
+        CHECK_THROWS(result_i64s(*source));
+      }
+    }
+  }
+  auto next = make_fragment(*ctx);
+  next->build(plan);
+  next->run();
+  CHECK(result_i64s(*next) == std::vector<std::int64_t>{1, 2, 3, 4, 5});
+}
+
+TEST_CASE("FFI transaction errors restore an idle connection",
+          "[isolated_context][sirius_ffi][ffi_commit]")
+{
+  using sirius::ffi::testing::context_access;
+  struct begin_failure final : duckdb::ClientContextState {
+    void TransactionBegin(duckdb::MetaTransaction&, duckdb::ClientContext&) override
+    {
+      throw std::runtime_error("injected begin failure");
+    }
+  };
+  sirius::test::scratch_dir scratch("ffi_failed_transaction");
+  auto const path = scratch.file("ids.parquet");
+  write_ids_parquet(path);
+  auto ctx      = sirius::ffi::make_context_from_config(isolated_memory_config_path().string());
+  auto fragment = make_fragment(*ctx);
+  fragment->build(local_files_plan(path));
+  auto& client = context_access::client(*fragment);
+  SECTION("BEGIN failed after creating the transaction")
+  {
+    client.registered_state->Insert("ffi_begin", duckdb::make_shared_ptr<begin_failure>());
+    CHECK_THROWS_WITH(fragment->run(),
+                      Catch::Matchers::ContainsSubstring("injected begin failure"));
+    CHECK_FALSE(client.transaction.HasActiveTransaction());
+    CHECK(client.transaction.IsAutoCommit());
+    client.registered_state->Remove("ffi_begin");
+    fragment->run();
+    CHECK(result_i64s(*fragment) == std::vector<std::int64_t>{1, 2, 3, 4, 5});
+  }
+  SECTION("DuckDB would silently roll back an invalidated transaction")
+  {
+    auto runtime        = client.registered_state->Get<duckdb::SiriusContext>("sirius_state");
+    absl::Cleanup reset = [&] { runtime->window_repository_hook_for_testing = {}; };
+    runtime->window_repository_hook_for_testing = [&](auto) {
+      client.ActiveTransaction().transaction_validity.Invalidate("invalidated before commit");
+    };
+    SECTION("synchronous")
+    {
+      CHECK_THROWS_WITH(fragment->run(),
+                        Catch::Matchers::ContainsSubstring("invalidated before commit"));
+    }
+    SECTION("asynchronous")
+    {
+      auto stop = fragment->start();
+      CHECK(fragment->wait() == sirius::ffi::ExecutionStatus::kFailed);
+      CHECK(fragment->execution_error().find("invalidated before commit") != std::string::npos);
+    }
+    CHECK_THROWS(result_i64s(*fragment));
+    CHECK_FALSE(client.transaction.HasActiveTransaction());
+    CHECK(client.transaction.IsAutoCommit());
+    CHECK(runtime->admission_counts().active_queries == 0);
+    CHECK(runtime->get_query_lifecycle_registry().size() == 0);
+    runtime->window_repository_hook_for_testing = {};
+    auto next                                   = make_fragment(*ctx);
+    next->build(local_files_plan(path));
+    next->run();
+    CHECK(result_i64s(*next) == std::vector<std::int64_t>{1, 2, 3, 4, 5});
+  }
+}
+
+TEST_CASE("FFI restores its connection when rollback also encounters an allocation failure",
+          "[.][isolated_context][host_allocation_fault][ffi_rollback_fault]")
+{
+  using fault = sirius::test::scoped_host_allocation_fault;
+  using sirius::ffi::testing::context_access;
+  REQUIRE(fault::available());
+  struct begin_failure final : duckdb::ClientContextState {
+    std::exception_ptr error =
+      std::make_exception_ptr(std::runtime_error("original begin failure"));
+    std::optional<fault> inject;
+    void TransactionBegin(duckdb::MetaTransaction&, duckdb::ClientContext&) override
+    {
+      inject.emplace(fault::every_allocation_scope, 1);
+      std::rethrow_exception(error);
+    }
+  };
+  sirius::test::scratch_dir scratch("ffi_rollback_fault");
+  auto const path = scratch.file("ids.parquet");
+  write_ids_parquet(path);
+  auto ctx      = sirius::ffi::make_context_from_config(isolated_memory_config_path().string());
+  auto fragment = make_fragment(*ctx);
+  fragment->build(local_files_plan(path));
+  auto& client = context_access::client(*fragment);
+  auto state   = duckdb::make_shared_ptr<begin_failure>();
+  client.registered_state->Insert("ffi_rollback_fault", state);
+  std::exception_ptr caught;
+  try {
+    fragment->run();
+  } catch (...) {
+    caught = std::current_exception();
+  }
+  auto const fired = state->inject && state->inject->fired();
+  state->inject.reset();
+  client.registered_state->Remove("ffi_rollback_fault");
+  CHECK(fired);
+  CHECK(caught == state->error);
+  CHECK_FALSE(client.transaction.HasActiveTransaction());
+  CHECK(client.transaction.IsAutoCommit());
+  REQUIRE_NOTHROW(fragment->run());
+  CHECK(result_i64s(*fragment) == std::vector<std::int64_t>{1, 2, 3, 4, 5});
+}

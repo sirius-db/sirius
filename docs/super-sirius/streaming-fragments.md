@@ -274,7 +274,9 @@ the single transaction of `execute_substrait()`, including its inline execution.
 serializes changes to shared views through commit. Fragment execution and destruction do
 not need this mutex.
 
-`run()` executes synchronously in a fresh transaction. For asynchronous execution,
+`run()` executes synchronously in a fresh transaction. Both execution modes publish results
+and enable relay only after commit. A failed commit discards any materialized result and
+poisons intermediate output. For asynchronous execution,
 use `start()` followed by one `wait()`. Both paths require closed inputs and each
 execution holds a query permit through retirement. With one query slot, independent
 executions still queue. Build and submission can proceed while another fragment runs.
