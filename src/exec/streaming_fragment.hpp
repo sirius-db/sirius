@@ -132,6 +132,14 @@ class streaming_fragment {
   /// Dropping an outstanding fragment requests stop and joins before destroying either.
   void wait();
 
+  /// Owner-thread access for adapters that distinguish join errors from worker failures.
+  /// The connection remains lent until join() returns, even if the worker has finished.
+  [[nodiscard]] bool joinable() const noexcept { return _worker.joinable(); }
+  [[nodiscard]] std::exception_ptr join();
+
+  /// Embedders with a private connection per fragment can opt in to relay within one runtime.
+  enum class relay_scope { connection, runtime };
+
   /// Move every parked batch on `source`'s output `source_stream_id` into this fragment's
   /// input `input_stream_id`, then close `sender_id` on it. Checks schema, shared context,
   /// sender, and phase (source ran, this fragment built but not run) before any data moves.
@@ -139,7 +147,8 @@ class streaming_fragment {
   std::size_t relay_from(streaming_fragment& source,
                          stream_id_t source_stream_id,
                          stream_id_t input_stream_id,
-                         sender_id_t sender_id);
+                         sender_id_t sender_id,
+                         relay_scope scope = relay_scope::connection);
 
   /// @throws sirius::invalid_input_exception before build(), or on an unknown id or sender.
   void close_input(stream_id_t id, sender_id_t sender);

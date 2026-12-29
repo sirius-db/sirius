@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-// Public sirius::ffi Context and Fragment methods only.
+// Exercise the embedder API. Async tests also inspect admission and worker transactions.
 // Builds Substrait in the test because the FFI has no SQL helper.
 // Covers a result fragment, a relay_from chain, several fragments built before any runs (on one
 // and on two threads), build() and run()/drop on different threads, drop after build(), a build()
@@ -22,17 +22,25 @@
 // test_streaming_fragment.cpp and test_sirius_ffi_fragment.cpp.
 
 #include "sirius/ffi.hpp"
+#include "sirius_context.hpp"
+#include "sirius_ffi_testing.hpp"
+#include "transparent/replay_admission.hpp"
 #include "utils/parquet_fixture_utils.hpp"
 
+#include <absl/cleanup/cleanup.h>
 #include <catch.hpp>
 #include <duckdb.hpp>  // IWYU pragma: keep
 #include <duckdb/common/arrow/arrow.hpp>
 #include <substrait/plan.pb.h>
 
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
 #include <future>
 #include <memory>
+#include <optional>
 #include <source_location>
 #include <string>
 #include <thread>
@@ -333,7 +341,7 @@ TEST_CASE("FFI a hash key on a single output is rejected at build()",
   REQUIRE(result_i64s(*next) == std::vector<std::int64_t>{1, 2, 3, 4, 5});
 }
 
-TEST_CASE("FFI concurrent run() and execute_substrait on one Context wait for each other",
+TEST_CASE("FFI concurrent run() and execute_substrait on one Context use isolated transactions",
           "[isolated_context][sirius_ffi]")
 {
   sirius::test::scratch_dir scratch("ffi_embedder_concurrent_calls");
@@ -341,8 +349,6 @@ TEST_CASE("FFI concurrent run() and execute_substrait on one Context wait for ea
   write_ids_parquet(path);
   auto const plan = local_files_plan(path);
 
-  // Every Fragment shares the Context's one DuckDB connection, so overlapping transactions
-  // would fail with "cannot start a transaction within a transaction" if not serialized.
   auto ctx    = sirius::ffi::make_context_from_config(isolated_memory_config_path().string());
   auto first  = sirius::ffi::make_fragment(*ctx);
   auto second = sirius::ffi::make_fragment(*ctx);
@@ -364,4 +370,242 @@ TEST_CASE("FFI concurrent run() and execute_substrait on one Context wait for ea
   REQUIRE(result_i64s(*first) == expected);
   REQUIRE(result_i64s(*second) == expected);
   REQUIRE(collect_i64_column(direct) == expected);
+}
+
+TEST_CASE("FFI queued cancellation and drop retire only their own submissions",
+          "[isolated_context][sirius_ffi][ffi_async]")
+{
+  using namespace std::chrono_literals;
+  using sirius::ffi::ExecutionStatus;
+  using sirius::ffi::testing::context_access;
+  sirius::test::scratch_dir scratch("ffi_queued");
+  auto const path = scratch.file("ids.parquet");
+  write_ids_parquet(path);
+  auto const plan = local_files_plan(path);
+  auto ctx        = sirius::ffi::make_context_from_config(isolated_memory_config_path().string());
+  auto first      = make_fragment(*ctx);
+  auto& client    = context_access::client(*first);
+  auto runtime    = client.registered_state->Get<duckdb::SiriusContext>("sirius_state");
+  REQUIRE(runtime->get_config().max_concurrent_queries() == 1);
+  auto& registry    = runtime->get_query_lifecycle_registry();
+  auto const before = registry.completed_count();
+  auto queued       = [&](std::size_t count) {
+    auto const deadline = std::chrono::steady_clock::now() + 5s;
+    while (runtime->admission_counts().queued_queries != count) {
+      if (std::chrono::steady_clock::now() >= deadline) return false;
+      std::this_thread::yield();
+    }
+    return true;
+  };
+
+  first->build(plan);
+  auto sibling = make_fragment(*ctx);
+  REQUIRE(&client != &context_access::client(*sibling));
+  {
+    std::optional holder{duckdb::SiriusContext::AdmittedQuery::acquire(*runtime)};
+    auto submitted      = std::async(std::launch::async, [&] { return first->start(); });
+    auto const accepted = submitted.wait_for(5s);
+    if (accepted != std::future_status::ready) holder.reset();
+    REQUIRE(accepted == std::future_status::ready);
+    auto cancel = submitted.get();
+    REQUIRE(queued(1));
+    CHECK_THROWS(first->start());
+    CHECK_THROWS(first->run());
+    CHECK_THROWS(first->output_batch_count(0));
+    CHECK_THROWS(result_i64s(*first));
+    auto waiter = std::async(std::launch::async, [&] { return first->wait(); });
+
+    absl::Cleanup release = [&] { holder.reset(); };
+    // A waiting owner must not block another connection's build, start or drop.
+    sibling->build(plan);
+    auto live      = sibling->start();
+    auto abandoned = make_fragment(*ctx);
+    abandoned->build(plan);
+    struct rollback_gate final : duckdb::ClientContextState {
+      std::promise<void> entered, release;
+      void TransactionRollback(duckdb::MetaTransaction&, duckdb::ClientContext&) override
+      {
+        entered.set_value();
+        release.get_future().wait_for(std::chrono::seconds(10));
+      }
+    };
+    auto gate = duckdb::make_shared_ptr<rollback_gate>();
+    context_access::client(*abandoned).registered_state->Insert("ffi_drop", gate);
+    auto stale = abandoned->start();
+    REQUIRE(queued(3));
+    auto dropping                 = std::async(std::launch::async, [&] { abandoned.reset(); });
+    auto const rolling_back       = gate->entered.get_future().wait_for(5s);
+    auto const while_rolling_back = dropping.wait_for(0s);
+    gate->release.set_value();
+    if (rolling_back != std::future_status::ready) holder.reset();
+    dropping.get();
+    REQUIRE(rolling_back == std::future_status::ready);
+    CHECK(while_rolling_back == std::future_status::timeout);
+    stale->cancel();
+    CHECK(queued(2));
+    cancel->cancel();
+    cancel->cancel();
+    auto const stopped = waiter.wait_for(5s);
+    if (stopped != std::future_status::ready) holder.reset();
+    REQUIRE(stopped == std::future_status::ready);
+    REQUIRE(waiter.get() == ExecutionStatus::kCancelled);
+    CHECK_FALSE(client.transaction.HasActiveTransaction());
+    CHECK_THROWS(first->wait());
+    CHECK_THROWS(first->start());
+    CHECK(queued(1));
+    CHECK(runtime->admission_counts().active_queries == 1);
+    CHECK(registry.size() == 0);
+    CHECK(registry.completed_count() == before);
+  }
+  REQUIRE(sibling->wait() == ExecutionStatus::kSuccess);
+  CHECK(result_i64s(*sibling) == std::vector<std::int64_t>{1, 2, 3, 4, 5});
+  CHECK(registry.completed_count() == before + 1);
+  CHECK(registry.size() == 0);
+  CHECK(runtime->admission_counts().active_queries == 0);
+  CHECK(runtime->admission_counts().queued_queries == 0);
+}
+
+TEST_CASE("FFI asynchronous relay requires a join and supports retry after rejection",
+          "[isolated_context][sirius_ffi][ffi_async]")
+{
+  using sirius::ffi::ExecutionStatus;
+  sirius::test::scratch_dir scratch("ffi_async_relay");
+  auto const path = scratch.file("ids.parquet");
+  write_ids_parquet(path);
+  auto ctx      = sirius::ffi::make_context_from_config(isolated_memory_config_path().string());
+  auto sender   = make_fragment(*ctx);
+  auto receiver = make_fragment(*ctx);
+  sender->declare_output(0);
+  sender->build(local_files_plan(path));
+  receiver->declare_input_column(0, "a", "BIGINT");
+  receiver->build(stream_read_plan(0));
+  REQUIRE_THROWS(receiver->start());
+  REQUIRE_THROWS(receiver->wait());
+
+  auto handle = sender->start();
+  REQUIRE_THROWS(receiver->relay_from(*sender, 0, 0, 0));
+  REQUIRE(sender->wait() == ExecutionStatus::kSuccess);
+  REQUIRE(receiver->relay_from(*sender, 0, 0, 0) > 0);
+  sender.reset();
+  handle->cancel();
+  auto stop = receiver->start();
+  REQUIRE(receiver->wait() == ExecutionStatus::kSuccess);
+  ArrowArrayStream stream{};
+  receiver->result_to_arrow(reinterpret_cast<std::uintptr_t>(&stream));
+  receiver.reset();
+  ctx.reset();
+  stop->cancel();
+  REQUIRE(collect_i64_column(stream) == std::vector<std::int64_t>{1, 2, 3, 4, 5});
+}
+
+TEST_CASE("FFI wait preserves the first error without relying on diagnostic text",
+          "[isolated_context][sirius_ffi][ffi_async]")
+{
+  using sirius::ffi::ExecutionStatus;
+  using sirius::ffi::testing::context_access;
+  struct transaction_failure final : duckdb::ClientContextState {
+    ExecutionStatus cause;
+    std::thread::id began_on, rolled_back_on;
+    std::promise<void> rolling_back;
+    void TransactionBegin(duckdb::MetaTransaction&, duckdb::ClientContext&) override
+    {
+      began_on = std::this_thread::get_id();
+      using namespace sirius::transparent;
+      if (cause == ExecutionStatus::kAllocationFailure)
+        throw classified_execution_error(late_failure_cause::allocation_failure, "");
+      if (cause == ExecutionStatus::kSourceError)
+        throw classified_execution_error(late_failure_cause::reader_io, "");
+      throw std::runtime_error("Query interrupted");
+    }
+    void TransactionRollback(duckdb::MetaTransaction&, duckdb::ClientContext&) override
+    {
+      rolled_back_on = std::this_thread::get_id();
+      rolling_back.set_value();
+      throw std::runtime_error("secondary rollback failure");
+    }
+  };
+  sirius::test::scratch_dir scratch("ffi_async_failure");
+  auto const path = scratch.file("ids.parquet");
+  write_ids_parquet(path);
+  auto const plan = local_files_plan(path);
+  auto ctx        = sirius::ffi::make_context_from_config(isolated_memory_config_path().string());
+  for (auto status : {ExecutionStatus::kAllocationFailure,
+                      ExecutionStatus::kSourceError,
+                      ExecutionStatus::kFailed}) {
+    auto fragment = make_fragment(*ctx);
+    fragment->build(plan);
+    auto probe   = duckdb::make_shared_ptr<transaction_failure>();
+    probe->cause = status;
+    auto& client = context_access::client(*fragment);
+    client.registered_state->Insert("ffi_failure", probe);
+    auto stop = fragment->start();
+    REQUIRE(probe->rolling_back.get_future().wait_for(std::chrono::seconds(5)) ==
+            std::future_status::ready);
+    stop->cancel();
+    CHECK(fragment->wait() == status);
+    CHECK(probe->began_on == probe->rolled_back_on);
+    CHECK(probe->began_on != std::this_thread::get_id());
+    CHECK_FALSE(client.transaction.HasActiveTransaction());
+    CHECK(fragment->execution_error() ==
+          (status == ExecutionStatus::kFailed ? "Query interrupted" : ""));
+  }
+  auto next = make_fragment(*ctx);
+  next->build(plan);
+  next->run();
+  CHECK(result_i64s(*next) == std::vector<std::int64_t>{1, 2, 3, 4, 5});
+}
+
+TEST_CASE("FFI can build and finish a sibling while an execution window is held",
+          "[isolated_context][sirius_ffi][ffi_async]")
+{
+  using namespace std::chrono_literals;
+  using sirius::ffi::ExecutionStatus;
+  sirius::test::scratch_dir scratch("ffi_async_overlap");
+  auto const path = scratch.file("ids.parquet");
+  write_ids_parquet(path);
+  auto const plan   = local_files_plan(path);
+  auto const config = scratch.file("two.yaml");
+  {
+    std::ifstream input(isolated_memory_config_path());
+    std::string root;
+    REQUIRE(std::getline(input, root));
+    std::ofstream(config) << root << "\n  max_concurrent_queries: 2\n" << input.rdbuf();
+  }
+  auto ctx = sirius::ffi::make_context_from_config(config);
+  using sirius::ffi::testing::context_access;
+  std::promise<void> entered, release;
+  std::atomic<int> opened{};
+  auto first = make_fragment(*ctx);
+  auto runtime =
+    context_access::client(*first).registered_state->Get<duckdb::SiriusContext>("sirius_state");
+  REQUIRE(runtime->get_config().max_concurrent_queries() == 2);
+  auto& registry    = runtime->get_query_lifecycle_registry();
+  auto const before = registry.completed_count();
+  first->build(plan);
+  runtime->window_repository_hook_for_testing = [&](auto) {
+    if (++opened != 1) return;
+    entered.set_value();
+    if (release.get_future().wait_for(std::chrono::seconds(15)) != std::future_status::ready)
+      throw std::runtime_error("window gate timed out");
+  };
+  auto stop = first->start();
+  REQUIRE(entered.get_future().wait_for(5s) == std::future_status::ready);
+  auto sibling = make_fragment(*ctx);
+  sibling->build(plan);
+  auto live           = sibling->start();
+  auto pending        = std::async(std::launch::async, [&] { return sibling->wait(); });
+  auto const finished = pending.wait_for(10s);
+  auto const active   = runtime->admission_counts().active_queries;
+  stop->cancel();
+  release.set_value();
+  CHECK(first->wait() == ExecutionStatus::kCancelled);
+  REQUIRE(pending.get() == ExecutionStatus::kSuccess);
+  runtime->window_repository_hook_for_testing = {};
+  CHECK(finished == std::future_status::ready);
+  CHECK(active == 1);
+  CHECK(opened == 2);
+  CHECK(registry.size() == 0);
+  CHECK(registry.completed_count() == before + 2);
+  CHECK(runtime->admission_counts().active_queries == 0);
+  CHECK(result_i64s(*sibling) == std::vector<std::int64_t>{1, 2, 3, 4, 5});
 }

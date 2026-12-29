@@ -14,9 +14,9 @@ The **embedder** is the process that embeds Sirius through `sirius::ffi::Context
 |---|---|---|
 | **Files** | `src/exec/streaming_fragment.{hpp,cpp}` | `include/sirius/ffi.hpp`, `src/sirius_ffi.cpp` |
 | **Caller** | C++ with a live `duckdb::ClientContext`: `sirius::ffi` and tests | Code that must not include DuckDB or cuDF headers, such as the Rust bindings |
-| **Connection** | Borrows the caller's `ClientContext` | `Context` owns an embedded `duckdb::DuckDB` and `Connection` |
+| **Connection** | Borrows the caller's `ClientContext` | One connection per fragment on the embedded database |
 | **Transaction** | The caller supplies one for `build()` and `run()` | `build()` and `run()` each run in their own |
-| **Query window** | `run()` opens and closes it | Same; `Fragment` forwards to `streaming_fragment` |
+| **Query window** | Opened by `run()` or the worker submitted by `start()` | Same driver and admission limit |
 
 `sirius::ffi::Fragment` and `Context::execute_substrait` hold no plan of their own: both lower
 Substrait and hand it to one `streaming_fragment`, which builds either terminal.
@@ -58,7 +58,7 @@ drain(frag, 0);                        // pull() until drained
 ```
 
 ```cpp
-// Embedder: owns the connection.
+// Each FFI fragment owns a connection.
 auto ctx = make_context();
 auto sender = make_fragment(*ctx);
 sender->declare_output(0);
@@ -198,7 +198,8 @@ execution window on the same connection. Moving the call to another thread is no
 **`relay_from(source, source_stream, input_stream, sender)`** moves every batch parked on
 `source`'s output into this fragment's input, then closes `sender`. Before anything moves it
 checks: both fragments built, the source has run successfully, this fragment has not run, a shared
-`ClientContext`, the source is not a result fragment, the input is declared, the sender is in the
+`ClientContext` (or a shared `SiriusContext` when the caller requests `relay_scope::runtime`),
+the source is not a result fragment, the input is declared, the sender is in the
 input's expected set (when one is declared), and column count and types match
 `source.sink_types()`. The source must have run because "nothing parked" on an open stream looks
 the same as "ended"; relaying early would close the input after zero batches. One failure comes
@@ -258,39 +259,45 @@ still executes inline in the caller's transaction, including calls from the embe
 
 **Files:** `include/sirius/ffi.hpp`, `src/sirius_ffi.cpp`
 
-`Context` owns one engine (`duckdb::SiriusContext`), an embedded `duckdb::DuckDB` plus
-`Connection`, and a `stream_bind_catalog`, shared by every `Fragment` from `make_fragment()`.
-`Fragment` is a PIMPL around one `streaming_fragment` and keeps only its declarations; built, run,
-and result state, the relay checks, and output poisoning all live in `streaming_fragment`. No
-declared output means a result fragment, drained with `result_to_arrow()`.
+`Context` owns an embedded database and a shared `SiriusContext`. Direct
+`execute_substrait()` calls use the primary connection. Each `make_fragment()` opens
+a private connection with its own stream bindings, interrupt state and transaction.
+Keep the context alive through fragment destruction. Rust holds a share of the engine
+and drops the C++ fragment first.
 
-```
-build():  ┌─ in_transaction ──────────────────────────────────────────────────┐
-          │ resolve_inputs()           type-name parsing needs a catalog lookup
-          │ streaming_fragment ctor    validates outputs and partition mode
-          │ streaming_fragment::build()
-          │   declare inputs; plan source: create_stream_views(), lower_substrait()
-          │   create_plan under shared planning access; erase the declared ids
-          └───────────────────────────────────────────────────────────────────┘
-run():    ┌─ in_transaction ─ streaming_fragment::run() ───────────────────────┐
-          └───────────────────────────────────────────────────────────────────┘
-```
+### Binding and execution
 
-- **One transaction each.** Type-name parsing, `CREATE VIEW`, lowering, and scans (which read
-  DuckDB MVCC state) need one. `execute_substrait` wraps build, run, and `take_result()` in a single
-  transaction. Views are created after `build()` declares the streams, so they bind against the
-  real schemas.
-- **Rollback on failure.** `in_transaction(serial, conn, body)` commits on success and otherwise
-  rolls back and rethrows the original error, even if the rollback fails. Rolling back discards
-  views a failed `build()` already created. The `streaming_fragment` is handed to `Fragment` only
-  after the commit, so a failed FFI `build()` leaves the `Fragment` unbuilt and retryable.
-- **One transaction at a time per `Context`.** `conn_mutex` serializes the transactions for
-  `build()`, `run()`, and `execute_substrait` on the shared connection. This does not make
-  concurrent mutation of the same `Fragment` safe.
+`build()` parses types and declares streams before creating the catalog views and lowering
+the Substrait plan. It publishes the built fragment and object-store capture after commit.
+A failed build rolls back and can be retried. The binding mutex covers a full build or
+the single transaction of `execute_substrait()`, including its inline execution. This
+serializes changes to shared views through commit. Fragment execution and destruction do
+not need this mutex.
 
-`run()` holds a query admission permit through execution and retirement. `build()` does not
-retain one. The FFI Context still serializes its connection; concurrent SQL admission does not
-establish a concurrent streaming producer/consumer contract.
+`run()` executes synchronously in a fresh transaction. For asynchronous execution,
+use `start()` followed by one `wait()`. Both paths require closed inputs and each
+execution holds a query permit through retirement. With one query slot, independent
+executions still queue. Build and submission can proceed while another fragment runs.
+
+1. `start()` prepares an independent cancellation handle before starting the worker.
+   A throw rejects submission. On success the worker owns the transaction and may
+   already have finished or still be waiting for admission.
+2. Give the returned handle to any thread. `cancel()` is idempotent and touches only
+   this submission. Dropping the handle allows execution to continue. A late cancellation
+   cannot change a completed outcome or affect another execution.
+3. The owner calls `wait()` to join through transaction cleanup, including failed
+   admission. An unmatched wait throws. A joined worker returns an `ExecutionStatus`
+   and may supply diagnostic text through `execution_error()`. Destroying the fragment
+   with a join outstanding requests a local stop and joins before destroying the plan,
+   connection or captured resources.
+4. After successful completion use `result_to_arrow()` for results or `relay_from()`
+   for intermediate output. The FFI checks that both fragments belong to the same
+   `Context` before requesting a same-runtime relay. The default internal relay still
+   requires a single `ClientContext`.
+
+The fragment itself has one owner at a time. While the worker owns the connection, the
+owner can wait or destroy the fragment. Only the independent cancellation handle can
+be shared with a concurrent waiter.
 
 ## Tests
 
@@ -300,7 +307,7 @@ establish a concurrent streaming producer/consumer contract.
 | `test/cpp/exec/test_streaming_fragment.cpp` | `[integration][streaming_fragment]`, `[integration][streaming_fragment_control]` | Spec errors; relay preconditions (FRAG-7); failed runs and single-use calls (FRAG-8); hash partitioning (FRAG-9), with INTEGER and BIGINT senders (FRAG-9b); out-of-order builds and runs (FRAG-10); a window between `build()` and `run()` (FRAG-11); `run()` guards (FRAG-12); runs from two threads (FRAG-13) |
 | `test/cpp/exec/test_streaming_fragment.cpp` | `[isolated_context][streaming_fragment]` | Build during execution on another connection with the same input stream ID and different data (FRAG-19); unpin waits for planning, invalidates the plan, and a rebuilt fragment returns the expected rows (FRAG-20) |
 | `test/cpp/integration/test_pin_table_mvcc_update.cpp` | `[pin_table_mvcc_update]` | A guarded writer builds a fragment while maintenance waits for the writer to finish |
-| `test/cpp/exec/test_sirius_ffi_embedder.cpp` | `[isolated_context][sirius_ffi]` | Public FFI with Substrait built in the test: leaf result, `relay_from` chain, builds before runs (one and two threads), `build()` and `run()` on different threads, drop after `build()`, a failed `build()`, a hash key on one output, concurrent `run()` and `execute_substrait` |
+| `test/cpp/exec/test_sirius_ffi_embedder.cpp` | `[isolated_context][sirius_ffi]` | Public FFI with Substrait built in the test: leaf result, `relay_from` chain, builds before runs (one and two threads), `build()` and `run()` on different threads, drop after `build()`, a failed `build()`, a hash key on one output, concurrent `run()` and `execute_substrait`. The `[ffi_async]` subset covers queued cancellation and drop, rollback, two-slot overlap and asynchronous relay |
 | `test/cpp/exec/test_sirius_ffi_fragment.cpp` | `[isolated_context][sirius_ffi]` | Rollback of a `build()` that fails while resolving input types |
 
 `[isolated_context]` tests bring up their own `SiriusContext` and GPU pools; the listener in
@@ -330,10 +337,8 @@ SIRIUS_HOST_FAULT_SHELL_RANGE="$pc:1" \
 SH
 ```
 
-## Not yet ported
+## Remaining stream operations
 
-`Fragment::run()` blocks until `sirius_engine::execute()` finishes, so fragments run
-store-and-forward and every input must be closed first. `relay_from()` only moves batches parked
-on a finished local source. Remote senders need `push_arrow`, `pull_arrow`, and `drained` on
-`sirius::ffi::Fragment`, plus non-blocking execution, tracked in
-[#1590](https://github.com/sirius-db/sirius/issues/1590).
+Asynchronous execution retains store-and-forward relay. Every declared input must close
+before submission. Live Exchange edges and remote worker binding remain separate
+[FFI work](https://github.com/sirius-db/sirius/issues/2989).

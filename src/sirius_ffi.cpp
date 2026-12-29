@@ -33,6 +33,7 @@
 #include "duckdb/parser/statement/relation_statement.hpp"  // duckdb::RelationStatement
 #include "duckdb/planner/planner.hpp"                      // duckdb::Planner
 #include "exec/arrow_result_stream.hpp"
+#include "exec/cancel_token.hpp"
 #include "exec/stream_bind_catalog.hpp"   // sirius::exec::stream_bind_catalog
 #include "exec/stream_plan_bindings.hpp"  // sirius::exec::register_stream_source_function
 #include "exec/streaming_fragment.hpp"    // sirius::exec::streaming_fragment, fragment_spec
@@ -48,9 +49,11 @@
 #include "planner/substrait_scan_ranges.hpp"  // sirius::planner::scan_byte_ranges_state
 #include "planner/unsupported_optimizers.hpp"
 #include "sirius/ffi.hpp"
+#include "sirius/message_exception.hpp"
 #include "sirius_config.hpp"   // sirius::sirius_config
 #include "sirius_context.hpp"  // duckdb::SiriusContext
 #include "sirius_ffi_testing.hpp"
+#include "transparent/replay_admission.hpp"
 
 #include <algorithm>
 #include <array>
@@ -286,13 +289,9 @@ sirius::exec::bound_plan lower_substrait(duckdb::Connection& conn,
 }
 
 // Run `body` in a transaction on `conn`; a failed rollback does not replace body's error.
-// `serial` is held throughout because every Fragment of a Context shares `conn`, and a second
-// BEGIN on it fails (and invalidates the open transaction) instead of waiting.
 template <typename Body>
-void in_transaction(std::mutex& serial, duckdb::Connection& conn, Body&& body)
+void in_transaction(duckdb::Connection& conn, Body&& body)
 {
-  run_transaction_entry_hook();
-  std::lock_guard<std::mutex> lock(serial);
   conn.BeginTransaction();
   try {
     body();
@@ -314,12 +313,20 @@ struct Context::Impl {
   duckdb::shared_ptr<duckdb::SiriusContext> context;
   duckdb::unique_ptr<duckdb::DuckDB> db;
   duckdb::unique_ptr<duckdb::Connection> conn;
-  // Serializes transactions on `conn`; see in_transaction().
+  // Serialize binding through commit, including the single-transaction direct API.
   std::mutex conn_mutex;
   // The published scope set. An execution captures the current set when its binding begins,
   // inside the connection transaction; object-store I/O routing is not implemented here. No
   // registry lock is held while conn_mutex is taken.
   sirius::object_store_scope::registry object_store;
+
+  template <typename Body>
+  void bind_transaction(duckdb::Connection& connection, Body&& body)
+  {
+    run_transaction_entry_hook();
+    std::lock_guard lock(conn_mutex);
+    in_transaction(connection, std::forward<Body>(body));
+  }
 
   void bring_up(const sirius::parsed_sirius_config& config)
   {
@@ -340,24 +347,11 @@ struct Context::Impl {
     // This DuckDB instance is private to the engine, and the cache validates file mtimes.
     duckdb::DBConfig::GetConfig(*db->instance)
       .SetOptionByName("parquet_metadata_cache", duckdb::Value::BOOLEAN(true));
-    conn = duckdb::make_uniq<duckdb::Connection>(*db);
-    // Register the engine on the connection and disable DuckDB optimizer rewrites this
-    // no-fallback FFI path cannot safely execute.
-    auto& client = *conn->context;
-    client.registered_state->Insert(kSiriusStateKey, context);
-    // Per-connection Sirius state (guard depths, capture bookkeeping) for the
-    // embedded connection, mirroring OnConnectionOpened on the transparent path.
-    client.registered_state->Insert("sirius_connection_state",
-                                    duckdb::make_shared_ptr<duckdb::SiriusConnectionState>());
-
-    // Fragment bind path: register catalog + sirius_stream_source before any plan binds.
-    client.registered_state->Insert(sirius::exec::stream_bind_catalog::kStateKey,
-                                    duckdb::make_shared_ptr<sirius::exec::stream_bind_catalog>());
     sirius::exec::register_stream_source_function(*db->instance);
     sirius::planner::register_lake_scan_function(*db->instance);
-    duckdb::Settings::Set<duckdb::EnableOptimizerSetting>(
-      client, duckdb::SetScope::LOCAL, duckdb::Value::BOOLEAN(true));
-    auto& disabled = duckdb::DBConfig::GetConfig(client).options.disabled_optimizers;
+    // Optimizer exclusions belong to the database. Set them once before publishing the engine.
+    conn           = open_connection();
+    auto& disabled = duckdb::DBConfig::GetConfig(*db->instance).options.disabled_optimizers;
     disabled.insert(duckdb::OptimizerType::IN_CLAUSE);
     disabled.insert(duckdb::OptimizerType::COMPRESSED_MATERIALIZATION);
     disabled.insert(sirius::planner::unsupported_optimizers.begin(),
@@ -369,6 +363,20 @@ struct Context::Impl {
     // Rewrites an ORDER BY ... LIMIT parquet scan into a semi-join on virtual
     // file_index/file_row_number columns the GPU scan drops.
     disabled.insert(duckdb::OptimizerType::LATE_MATERIALIZATION);
+  }
+
+  duckdb::unique_ptr<duckdb::Connection> open_connection()
+  {
+    auto connection = duckdb::make_uniq<duckdb::Connection>(*db);
+    auto& client    = *connection->context;
+    client.registered_state->Insert(kSiriusStateKey, context);
+    client.registered_state->Insert("sirius_connection_state",
+                                    duckdb::make_shared_ptr<duckdb::SiriusConnectionState>());
+    client.registered_state->Insert(sirius::exec::stream_bind_catalog::kStateKey,
+                                    duckdb::make_shared_ptr<sirius::exec::stream_bind_catalog>());
+    duckdb::Settings::Set<duckdb::EnableOptimizerSetting>(
+      client, duckdb::SetScope::LOCAL, duckdb::Value::BOOLEAN(true));
+    return connection;
   }
 };
 
@@ -444,7 +452,7 @@ void Context::execute_substrait(const std::string& plan, std::uintptr_t out_stre
   // only sees the total, and the query window in the telemetry covers execution alone.
   double lower_ms = 0, plan_ms = 0, execute_ms = 0;
   std::shared_ptr<const sirius::object_store_scope::scope_set> snapshot;
-  in_transaction(impl_->conn_mutex, *impl_->conn, [&] {
+  impl_->bind_transaction(*impl_->conn, [&] {
     // Captured once the transaction is held and before any binding consumes credentials: a
     // call still queued before this boundary may observe a later publication.
     snapshot = impl_->object_store.capture();
@@ -502,11 +510,28 @@ std::unique_ptr<Context> make_context_from_config(const std::string& config_path
 // Fragment
 // ---------------------------------------------------------------------------
 
+struct Cancellation::Impl {
+  exec::cancel_token token;
+};
+
+Cancellation::Cancellation() : impl_(std::make_unique<Impl>()) {}
+Cancellation::~Cancellation() = default;
+void Cancellation::cancel() const noexcept { impl_->token.cancel(); }
+
 // PIMPL around one streaming_fragment.
 struct Fragment::Impl {
-  explicit Impl(Context::Impl& ctx) : ctx(ctx) {}
+  explicit Impl(Context::Impl& ctx) : ctx(ctx), conn(ctx.open_connection()) {}
 
   Context::Impl& ctx;
+  duckdb::unique_ptr<duckdb::Connection> conn;
+  std::string error;
+
+  void require_idle() const
+  {
+    if (fragment && fragment->joinable()) {
+      throw sirius::invalid_input_exception("Fragment: call wait() before using the fragment");
+    }
+  }
 
   // An input stream declared before build(). type_names are parsed at build(), inside a
   // transaction, because parsing may need a catalog lookup.
@@ -522,11 +547,11 @@ struct Fragment::Impl {
   bool broadcast_outputs{false};
   std::vector<int> hash_key_columns;
 
-  // One streaming_fragment for both terminals. Empty outputs is a RESULT_COLLECTOR.
-  std::unique_ptr<sirius::exec::streaming_fragment> fragment;
   // Scope set captured for this execution. An empty set is unconfigured; a null handle
   // means no capture has been stored.
   std::shared_ptr<const sirius::object_store_scope::scope_set> object_store;
+  // Destruction stops and joins the worker before releasing the snapshot or connection.
+  std::unique_ptr<sirius::exec::streaming_fragment> fragment;
 
   void require_not_built(const char* what) const
   {
@@ -538,6 +563,7 @@ struct Fragment::Impl {
 
   void require_built(const char* what) const
   {
+    require_idle();
     if (!fragment) {
       throw sirius::invalid_input_exception(std::string("Fragment: build() must run before ") +
                                             what);
@@ -553,7 +579,7 @@ struct Fragment::Impl {
       spec.types.reserve(declared.type_names.size());
       for (const auto& type_name : declared.type_names) {
         spec.types.push_back(
-          sirius::from_duckdb(duckdb::TransformStringToLogicalType(type_name, *ctx.conn->context)));
+          sirius::from_duckdb(duckdb::TransformStringToLogicalType(type_name, *conn->context)));
       }
       spec.expected_senders = declared.expected_senders;
       if (spec.expected_senders.empty()) { spec.expected_senders.insert(0); }
@@ -574,7 +600,7 @@ struct Fragment::Impl {
       const auto sql       = "CREATE OR REPLACE VIEW main." + view_name + " AS SELECT * FROM " +
                        std::string(sirius::exec::kStreamSourceFunctionName) + "(" +
                        std::to_string(id) + ")";
-      auto res = ctx.conn->Query(sql);
+      auto res = conn->Query(sql);
       if (res->HasError()) { res->ThrowError(); }
     }
   }
@@ -648,7 +674,7 @@ void Fragment::build(const std::string& substrait_plan)
   std::shared_ptr<const sirius::object_store_scope::scope_set> captured;
   // Type-name parsing, CREATE VIEW, and Substrait lowering all need an active transaction. A
   // failure rolls back the views, so a half-declared fragment leaves nothing behind.
-  in_transaction(impl_->ctx.conn_mutex, *impl_->ctx.conn, [&] {
+  impl_->ctx.bind_transaction(*impl_->conn, [&] {
     // Captured once the transaction is held and before any binding consumes credentials.
     captured = impl_->ctx.object_store.capture();
     run_capture_pause_hook();
@@ -657,7 +683,7 @@ void Fragment::build(const std::string& substrait_plan)
     spec.outputs     = impl_->outputs;
     spec.plan_source = [this, &substrait_plan, captured](duckdb::ClientContext&) {
       impl_->create_stream_views();
-      return lower_substrait(*impl_->ctx.conn, substrait_plan, *captured);
+      return lower_substrait(*impl_->conn, substrait_plan, *captured);
     };
     // streaming_fragment rejects a partition mode on fewer than two outputs.
     if (impl_->broadcast_outputs) {
@@ -672,8 +698,8 @@ void Fragment::build(const std::string& substrait_plan)
       spec.partitioning = std::move(hash);
     }
 
-    fragment = std::make_unique<sirius::exec::streaming_fragment>(*impl_->ctx.conn->context,
-                                                                  std::move(spec));
+    fragment =
+      std::make_unique<sirius::exec::streaming_fragment>(*impl_->conn->context, std::move(spec));
     fragment->build();
   });
   impl_->object_store = std::move(captured);
@@ -686,12 +712,19 @@ std::size_t Fragment::relay_from(Fragment& source,
                                  std::uint32_t sender_id)
 {
   impl_->require_built("relay_from()");
+  source.impl_->require_idle();
+  if (&source.impl_->ctx != &impl_->ctx) {
+    throw sirius::invalid_input_exception("Fragment: relay_from() requires the same Context");
+  }
   if (!source.impl_->fragment) {
     throw sirius::invalid_input_exception(
       "Fragment: relay_from() requires the source fragment to have been built");
   }
-  return impl_->fragment->relay_from(
-    *source.impl_->fragment, source_stream_id, input_stream_id, sender_id);
+  return impl_->fragment->relay_from(*source.impl_->fragment,
+                                     source_stream_id,
+                                     input_stream_id,
+                                     sender_id,
+                                     exec::streaming_fragment::relay_scope::runtime);
 }
 
 void Fragment::close_input(std::uint64_t stream_id, std::uint32_t sender_id)
@@ -704,8 +737,64 @@ void Fragment::run()
 {
   impl_->require_built("run()");
   // Scans read DuckDB MVCC state through the active transaction.
-  in_transaction(impl_->ctx.conn_mutex, *impl_->ctx.conn, [&] { impl_->fragment->run(); });
+  run_transaction_entry_hook();
+  in_transaction(*impl_->conn, [&] { impl_->fragment->run(); });
 }
+
+std::unique_ptr<Cancellation> Fragment::start()
+{
+  impl_->require_built("start()");
+  // Thread creation commits submission. Only nonthrowing operations may follow it.
+  auto handle = std::unique_ptr<Cancellation>(new Cancellation());
+  impl_->fragment->start({}, handle->impl_->token);
+  return handle;
+}
+
+ExecutionStatus Fragment::wait()
+{
+  if (!impl_->fragment) {
+    throw sirius::invalid_input_exception("Fragment: wait() needs an outstanding start()");
+  }
+  auto outcome = impl_->fragment->join();
+  if (!outcome) { return ExecutionStatus::kSuccess; }
+  auto failure = [&](ExecutionStatus status, const std::exception& error) noexcept {
+    try {
+      impl_->error = error.what();
+    } catch (...) {  // Diagnostics must never replace the execution outcome.
+    }
+    return status;
+  };
+  try {
+    std::rethrow_exception(outcome);
+  } catch (const duckdb::InterruptException& e) {
+    return failure(ExecutionStatus::kCancelled, e);
+  } catch (const sirius::query_interrupted& e) {
+    return failure(ExecutionStatus::kCancelled, e);
+  } catch (const std::bad_alloc& e) {
+    return failure(ExecutionStatus::kAllocationFailure, e);
+  } catch (const duckdb::OutOfMemoryException& e) {
+    return failure(ExecutionStatus::kAllocationFailure, e);
+  } catch (const duckdb::IOException& e) {
+    return failure(ExecutionStatus::kSourceError, e);
+  } catch (const transparent::classified_execution_error& e) {
+    using enum transparent::late_failure_cause;
+    switch (e.cause) {
+      case cancelled: return failure(ExecutionStatus::kCancelled, e);
+      case oom_exhausted:
+      case allocation_failure: return failure(ExecutionStatus::kAllocationFailure, e);
+      case physical_input:
+      case reader_io:
+      case object_changed: return failure(ExecutionStatus::kSourceError, e);
+      default: return failure(ExecutionStatus::kFailed, e);
+    }
+  } catch (const std::exception& e) {
+    return failure(ExecutionStatus::kFailed, e);
+  } catch (...) {
+    return ExecutionStatus::kFailed;
+  }
+}
+
+const std::string& Fragment::execution_error() const noexcept { return impl_->error; }
 
 void Fragment::result_to_arrow(std::uintptr_t out_stream_addr)
 {
@@ -717,6 +806,7 @@ void Fragment::result_to_arrow(std::uintptr_t out_stream_addr)
 
 std::size_t Fragment::output_batch_count(std::uint64_t stream_id) const
 {
+  impl_->require_idle();
   if (!impl_->fragment) { return 0; }
   return impl_->fragment->output_batch_count(stream_id);
 }
@@ -753,6 +843,11 @@ std::unique_ptr<std::string> stream_view_name(std::uint64_t stream_id)
 }
 
 namespace testing {
+
+duckdb::ClientContext& context_access::client(Fragment& fragment)
+{
+  return *fragment.impl_->conn->context;
+}
 
 void set_capture_pause_hook(std::function<void()> hook)
 {

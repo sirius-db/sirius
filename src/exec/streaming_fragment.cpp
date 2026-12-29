@@ -396,12 +396,17 @@ void streaming_fragment::start(std::function<void(std::exception_ptr)> on_comple
 
 void streaming_fragment::wait()
 {
-  if (!_worker.joinable()) {
+  if (auto error = join()) { std::rethrow_exception(error); }
+}
+
+std::exception_ptr streaming_fragment::join()
+{
+  if (!joinable()) {
     throw sirius::invalid_input_exception(
       "streaming_fragment: wait() needs an outstanding start()");
   }
   _worker.join();
-  if (_error) { std::rethrow_exception(_error); }
+  return _error;
 }
 
 void streaming_fragment::fail(std::exception_ptr error) noexcept
@@ -446,7 +451,8 @@ void streaming_fragment::execute(duckdb::SiriusContext& runtime, std::optional<c
 std::size_t streaming_fragment::relay_from(streaming_fragment& source,
                                            stream_id_t source_stream_id,
                                            stream_id_t input_stream_id,
-                                           sender_id_t sender_id)
+                                           sender_id_t sender_id,
+                                           relay_scope scope)
 {
   require_built("relay_from()");
   auto const source_phase = source._phase.load();
@@ -468,9 +474,11 @@ std::size_t streaming_fragment::relay_from(streaming_fragment& source,
     throw sirius::invalid_input_exception(
       "streaming_fragment: relay_from() must run before this fragment's run()");
   }
-  if (&source._context != &_context) {
+  if (&source._context != &_context &&
+      (scope != relay_scope::runtime ||
+       &sirius_context_of(source._context) != &sirius_context_of(_context))) {
     throw sirius::invalid_input_exception(
-      "streaming_fragment: relay_from() requires both fragments to share a ClientContext");
+      "streaming_fragment: relay_from() requires both fragments to share the requested context");
   }
   if (source.is_result()) {
     throw sirius::invalid_input_exception(
