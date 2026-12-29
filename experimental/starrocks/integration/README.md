@@ -94,15 +94,16 @@ a non-blocking filter. Multiple files and row groups only provide opportunities 
 
 ### Evidence boundary
 
-See [local Gather evidence](local-evidence.md) for read-only replay of single-CN archives.
+See [local Gather evidence](local-evidence.md) for read-only replay and the
+[local observer](local-observer.md) for gated runs with an instrumented CN.
 
 Without `--observer`, concurrent, planning and streaming cases can probe SQL but cannot pass.
 Only the specific `ERROR 1064` for an exchange node without a bound input stream qualifies for
 XFAIL (both clients for a concurrent probe). Sequential `tpch` records that gap per query.
-Fault and cross-order cases require gates before submission. Real lifecycle sources and scheduling
-control are not provided by this test PR. Before injection, an SQL error is unexpected. The runner
+Fault and cross-order cases require gates before submission. Native lifecycle sources and scheduling
+control require a separately instrumented build. Before injection, an SQL error is unexpected. The runner
 checks both clients before reporting a missed gate: a watchdog timeout takes precedence over an
-unexpected failure, and either takes precedence over BLOCKED. Self-tests exercise only the verdict logic.
+unexpected failure, and either takes precedence over BLOCKED. Self-tests exercise the verifier and the foreground adapter using synthetic records.
 
 `--observer` names a trusted foreground adapter executable launched with the fresh run directory
 as its only argument. Read `manifest.json`, arm gates and create `observer-ready` before clients start.
