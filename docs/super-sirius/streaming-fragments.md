@@ -157,8 +157,8 @@ physical plan, and roots it in a `sirius_physical_streaming_sink` or
   those transactions through commit or rollback.
 - **Queued maintenance blocks new planning.** Even with a spare query slot, ordinary planning
   waits behind pending exclusive maintenance. An existing guarded writer or an admitted
-  attempt with a valid shared handle can continue planning to finish its work. See [Admission, planning and
-  maintenance](concurrent-queries.md#admission-planning-and-maintenance).
+  attempt with a valid shared handle can continue planning to finish its work.
+  See [Admission, planning and maintenance](concurrent-queries.md#admission-planning-and-maintenance).
 - **Planning resource limitation.** The [fragment planning target (#2987)](https://github.com/sirius-db/sirius/issues/2987)
   is to require neither remote reads nor GPU allocations. Shared access alone does not meet that
   target. Iceberg equality deletes can require remote reads and GPU tables, and distributed
@@ -222,7 +222,8 @@ the engine. A result collector owns its prepared plan for as long as the collect
 ### Sharing admission
 
 An internal host can build and start dependent fragments incrementally on separate connections.
-Supply a unique attempt key and take one [logical slot](concurrent-queries.md#sharing-one-admission-across-local-fragments).
+The host supplies a unique attempt key and chooses a steady-clock deadline, if needed.
+Each attempt takes one [logical slot](concurrent-queries.md#sharing-one-admission-across-local-fragments).
 The following assumes both specs are ready for planning and each connection is idle.
 
 ```cpp

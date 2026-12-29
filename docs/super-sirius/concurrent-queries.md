@@ -50,7 +50,11 @@ after all owners have sealed and the last planning guard or execution window has
 A handle by itself holds no resources that block maintenance. A guarded writer cannot use
 a shared handle to enter a window.
 
-The host controls membership, deadlines, peer cancellation and the amount of work submitted.
+The host chooses the members, the amount of work, the deadline and when to cancel peers.
+It can supply a stop token and a steady-clock deadline on the first admission request.
+Omitting the deadline leaves the attempt without a time limit. The runtime tracks active
+attempts and the number of outstanding guards and windows. It does not keep a fragment
+roster, choose a timeout or decide which failure should stop the other fragments.
 A logical slot does not bound the number of windows, GPU bytes or retained results. Existing
 worker limits, memory reservations and spill still apply. This contract does not guarantee
 progress under memory pressure or across runtimes. See the [fragment host example](streaming-fragments.md#sharing-admission).
@@ -78,8 +82,9 @@ startup latency for each query.
 
 Planning takes shared access and stable configuration/pin snapshots. Pin/unpin, cache reset and
 resource-changing index operations take exclusive maintenance access. ANN operations remain
-conservative maintenance users. Once maintenance is waiting, new query/planning admissions stop;
-existing queries retire before maintenance begins. Update-producing statements retain a writer
+conservative maintenance users. Pending maintenance blocks new queries and independent planning.
+An admitted attempt can continue with its shared handle until the host seals it. Existing
+queries retire before maintenance begins. Update-producing statements retain a writer
 permit from pin validation through statement completion, preventing pin changes during the update.
 Maintenance waits for those writers in the same cancellable admission queue. An existing writer's
 GPU execution or planning can pass pending maintenance and unrelated queries blocked behind it,
