@@ -872,8 +872,34 @@ void test_dictionary32_column()
     memory_roundtrip("dictionary32_memory", t.view(), plan);
   }
 
+  memory_roundtrip("dictionary32_identity", t.view(), "input -> identity\n");
   auto const sliced = cudf::slice(t.view(), {1000, 5500}).front();
   memory_roundtrip("dictionary32_sliced", sliced, "input -> dictionary\n");
+
+  // store_column adopts a null-free STRING DICTIONARY32 column zero-copy and falls back through
+  // identity for a nullable one; both serialize and decode back to DICTIONARY32.
+  auto mr = rmm::mr::get_current_device_resource_ref();
+  for (bool nullable : {false, true}) {
+    auto const src_strings =
+      make_strings_column(values, nullable ? valid : std::vector<bool>{}, stream);
+    auto col = cudf::dictionary::encode(
+      src_strings->view(), cudf::data_type{cudf::type_id::INT32}, stream, mr);
+    auto const expected_view = cudf::dictionary::encode(
+      src_strings->view(), cudf::data_type{cudf::type_id::INT32}, stream, mr);
+    simpatico::compressed_table ct;
+    ct.columns.push_back(simpatico::store_column(col, stream, mr));
+    std::string rerr;
+    auto ct2 = memory_reread(nullable ? "dictionary32_store_null" : "dictionary32_store", ct, rerr);
+    expect(rerr.empty(), ("dictionary32 store read error: " + rerr).c_str());
+    auto out = simpatico::decompress(ct2, stream, mr);
+    expect(out != nullptr && out->num_columns() == 1 &&
+             out->get_column(0).type().id() == cudf::type_id::DICTIONARY32,
+           "dictionary32 store: decoded type is DICTIONARY32");
+    auto const dec_in  = cudf::dictionary::decode(expected_view->view(), stream, mr);
+    auto const dec_out = cudf::dictionary::decode(out->get_column(0).view(), stream, mr);
+    expect(strings_equal(dec_in->view(), dec_out->view(), stream),
+           "dictionary32 store: decoded strings match");
+  }
 }
 
 // PlanNode::dictionary_key_width_hint is never serialized: both readers derive it from the stored

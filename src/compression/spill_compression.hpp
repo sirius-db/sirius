@@ -130,6 +130,8 @@ void apply_spill_compression_config(compression_config const& config);
 /// Pinned bytes a released batch whose columns hold @p column_bytes on the device claims to
 /// stage them in, before it is released.
 [[nodiscard]] std::size_t spill_staging_bytes(std::vector<std::size_t> const& column_bytes);
+[[nodiscard]] std::size_t spill_staging_bytes(cudf::table_view const& view,
+                                              std::vector<std::size_t> const& column_bytes);
 
 /**
  * @brief Automatic per-column plan for spilling, chosen from type and sample.

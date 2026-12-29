@@ -354,7 +354,12 @@ std::unique_ptr<dictionary_compressed_representation> encode_with_cached_diction
   ::cuda::mr::device_resource_ref mr)
 {
   nvtx_scoped_range r{"dictionary_encode_cached_keys"};
-  auto const rows     = column.size();
+  auto const rows = column.size();
+  if (rows == 0) {
+    auto empty_dict = cudf::make_empty_column(cudf::data_type(cudf::type_id::DICTIONARY32));
+    return dictionary_compressed_representation::from_encoded_column(
+      std::move(empty_dict), stream, mr);
+  }
   auto const max_keys = max_cached_dictionary_keys(static_cast<std::size_t>(rows));
   if (seed.size() > max_keys) {
     throw std::invalid_argument("dictionary keys: the seed exceeds the column's key cap");
@@ -428,7 +433,8 @@ std::unique_ptr<dictionary_compressed_representation> encode_with_cached_diction
       std::array<std::int64_t, 2> chars_span{};
       auto const offset_bytes = cudf::size_of(strings.offsets().type());
       auto const* const first_offset =
-        strings.offsets().head<char>() + static_cast<std::size_t>(strings.offset()) * offset_bytes;
+        strings.offsets().head<char>() +
+        static_cast<std::size_t>(strings.offsets().offset() + strings.offset()) * offset_bytes;
       std::array<device_read, 3> const reads{
         device_read{counters.data(),
                     reinterpret_cast<std::uint32_t const*>(table) + kCounterWordsAt,

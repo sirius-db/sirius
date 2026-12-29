@@ -26,6 +26,7 @@
 
 #include <cudf/column/column_factories.hpp>
 #include <cudf/dictionary/dictionary_column_view.hpp>
+#include <cudf/dictionary/dictionary_factories.hpp>
 #include <cudf/strings/strings_column_view.hpp>
 
 #include <cuda/memory_resource>
@@ -777,15 +778,26 @@ std::unique_ptr<PlanTree> store_owned_column(std::unique_ptr<cudf::column>& colu
                                              std::string* error_out)
 {
   nvtx_scoped_range nvtx_range{"simpatico::store_owned_column"};
-  constexpr std::string_view kIdentityPlan = "input -> identity\n";
-  auto const view                          = column->view();
-  bool const is_string                     = view.type().id() == cudf::type_id::STRING;
-  // What compress_column's identity leaf would copy: the column's data, or a compact string
-  // column's offsets and chars.
+  constexpr std::string_view kIdentityPlan   = "input -> identity\n";
+  constexpr std::string_view kDictionaryPlan = "input -> dictionary\n";
+  auto const view                            = column->view();
+  bool const is_string                       = view.type().id() == cudf::type_id::STRING;
+  bool const is_dictionary                   = view.type().id() == cudf::type_id::DICTIONARY32;
+  auto const adoptable_dictionary            = [&] {
+    if (!is_dictionary || view.null_count() != 0) return false;
+    cudf::dictionary_column_view const dv(view);
+    return dv.keys().type().id() == cudf::type_id::STRING && dv.keys().size() > 0 &&
+           dv.keys().null_count() == 0 && dv.keys().offset() == 0 &&
+           dv.indices().type().id() == cudf::type_id::INT32 && dv.indices().offset() == 0 &&
+           !borrow_str_split_channels(dv.keys(), stream).empty();
+  };
+  // What compress_column's identity leaf would copy: the column's data, a compact string
+  // column's offsets and chars, or a null-free STRING DICTIONARY32 column's keys and INT32 codes.
   bool const adoptable =
     view.size() > 0 && view.offset() == 0 &&
-    (is_string ? !borrow_str_split_channels(view, stream).empty()
-               : cudf::is_fixed_width(view.type()) && view.num_children() == 0);
+    (is_string       ? !borrow_str_split_channels(view, stream).empty()
+     : is_dictionary ? adoptable_dictionary()
+                     : cudf::is_fixed_width(view.type()) && view.num_children() == 0);
   if (!adoptable) { return compress_column(view, kIdentityPlan, stream, mr, error_out); }
   std::int64_t const chars_bytes =
     is_string ? cudf::strings_column_view(view).chars_size(stream) : 0;
@@ -802,7 +814,7 @@ std::unique_ptr<PlanTree> store_owned_column(std::unique_ptr<cudf::column>& colu
     }
   } wait_on_exit{stream};
 
-  auto tree = plan_tree_from_dsl(kIdentityPlan, error_out);
+  auto tree = plan_tree_from_dsl(is_dictionary ? kDictionaryPlan : kIdentityPlan, error_out);
   if (!tree) return nullptr;
   auto plan_tree  = std::make_unique<PlanTree>(std::move(*tree));
   NodeId identity = 0;
@@ -832,6 +844,13 @@ std::unique_ptr<PlanTree> store_owned_column(std::unique_ptr<cudf::column>& colu
       0);
     rep = std::make_unique<str_split_compressed_representation>(
       rows, std::move(contents.children.front()), std::move(chars));
+  } else if (is_dictionary) {
+    auto dict = cudf::make_dictionary_column(
+      std::move(contents.children[cudf::dictionary_column_view::keys_column_index]),
+      std::move(contents.children[cudf::dictionary_column_view::indices_column_index]),
+      cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr),
+      0);
+    rep = std::make_unique<dictionary_compressed_representation>(std::move(dict));
   } else {
     rep = std::make_unique<identity_compressed_representation>(std::make_unique<cudf::column>(
       type,

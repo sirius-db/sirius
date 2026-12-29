@@ -2299,3 +2299,123 @@ TEST_CASE("spill compression: string dictionaries reuse the keys of earlier batc
   spill([](std::size_t i) { return "ROW_" + std::to_string(i % 50'000); });
   spill(flags);
 }
+
+TEST_CASE("spill compression: unsupported dictionary columns spill uncompressed",
+          "[compression][spill]")
+{
+  if (!has_gpu()) { return; }
+  scoped_settings settings(enabled_settings());
+  auto stream                = utils::default_stream();
+  auto mr                    = utils::get_resource_ref(*env().gpu);
+  constexpr std::size_t rows = 100'000;
+
+  // Non-STRING dictionary keys cannot be stored in the spill format and decline cleanly.
+  {
+    std::vector<std::int64_t> nums(rows);
+    for (std::size_t i = 0; i < rows; ++i) {
+      nums[i] = static_cast<std::int64_t>(i % 17);
+    }
+    auto num_col = numeric_column(cudf::data_type{cudf::type_id::INT64}, nums, stream);
+    std::vector<std::unique_ptr<cudf::column>> columns;
+    columns.push_back(
+      cudf::dictionary::encode(num_col->view(), cudf::data_type{cudf::type_id::INT32}, stream, mr));
+    auto batch = gpu_batch(std::make_unique<cudf::table>(std::move(columns)));
+    move_to(batch, env().host);
+    CHECK_FALSE(holds<sirius::compressed_host_representation>(*batch));
+    move_to(batch, env().gpu);
+    REQUIRE(holds<cucascade::gpu_table_representation>(*batch));
+    CHECK(batch->to_read_only()
+            .get_data()
+            ->cast<cucascade::gpu_table_representation>()
+            .get_table_view()
+            .column(0)
+            .type()
+            .id() == cudf::type_id::DICTIONARY32);
+  }
+
+  // An all-null STRING dictionary has zero keys and declines cleanly instead of failing.
+  {
+    std::vector<std::string> empty(rows);
+    auto str_col = utils::make_string_column(empty, stream, mr);
+    str_col->set_null_mask(
+      cudf::create_null_mask(
+        static_cast<cudf::size_type>(rows), cudf::mask_state::ALL_NULL, stream, mr),
+      static_cast<cudf::size_type>(rows));
+    std::vector<std::unique_ptr<cudf::column>> columns;
+    columns.push_back(
+      cudf::dictionary::encode(str_col->view(), cudf::data_type{cudf::type_id::INT32}, stream, mr));
+    auto batch = gpu_batch(std::make_unique<cudf::table>(std::move(columns)));
+    move_to(batch, env().host);
+    CHECK_FALSE(holds<sirius::compressed_host_representation>(*batch));
+    move_to(batch, env().gpu);
+    REQUIRE(holds<cucascade::gpu_table_representation>(*batch));
+    CHECK(batch->to_read_only()
+            .get_data()
+            ->cast<cucascade::gpu_table_representation>()
+            .get_table_view()
+            .column(0)
+            .null_count() == static_cast<cudf::size_type>(rows));
+  }
+}
+
+TEST_CASE("spill compression: concurrent OnPair encodes survive token retirement",
+          "[compression][spill]")
+{
+  if (!has_gpu()) { return; }
+  scoped_settings settings(enabled_settings());
+  namespace detail = sirius::compression::detail;
+  int edge         = 0;
+  sirius::compression::spill_source const source{sirius::make_query_id(0xa46), &edge};
+
+  constexpr std::size_t rows = 200'000;
+  auto make_hex_batch        = [&](std::uint64_t seed) {
+    std::mt19937_64 rng{seed};
+    std::vector<std::string> text(rows);
+    std::vector<std::int64_t> keys(rows);
+    for (std::size_t i = 0; i < rows; ++i) {
+      for (int c = 0; c < 24; ++c) {
+        text[i] += "0123456789abcdef"[rng() % 16];
+      }
+      keys[i] = static_cast<std::int64_t>(i);
+    }
+    auto stream = utils::default_stream();
+    auto mr     = utils::get_resource_ref(*env().gpu);
+    std::vector<std::unique_ptr<cudf::column>> columns;
+    columns.push_back(utils::make_string_column(text, stream, mr));
+    columns.push_back(numeric_column(cudf::data_type{cudf::type_id::INT64}, keys, stream));
+    return gpu_batch(std::make_unique<cudf::table>(std::move(columns)));
+  };
+
+  auto first = make_hex_batch(1);
+  spill_from(first, env().host, source);
+  detail::wait_for_spill_onpair_training();
+  REQUIRE(detail::spill_onpair_dictionaries() == 1);
+
+  // Spill four batches concurrently right as the first OnPair batch retires the dictionary.
+  constexpr int kThreads = 4;
+  std::vector<std::shared_ptr<cucascade::data_batch>> batches(kThreads);
+  std::vector<table_digest> expected(kThreads);
+  for (int t = 0; t < kThreads; ++t) {
+    batches[t]  = make_hex_batch(static_cast<std::uint64_t>(t + 2));
+    expected[t] = digest(*batches[t]);
+  }
+  std::atomic<int> compressed{0};
+  std::vector<std::thread> workers;
+  workers.reserve(kThreads);
+  for (int t = 0; t < kThreads; ++t) {
+    workers.emplace_back([&, t] {
+      spill_from(batches[t], env().host, source);
+      if (holds<sirius::compressed_host_representation>(*batches[t])) { ++compressed; }
+    });
+  }
+  for (auto& w : workers) {
+    w.join();
+  }
+  CHECK(compressed.load() == kThreads);
+  CHECK(detail::spill_onpair_dictionaries() == 0);
+  for (int t = 0; t < kThreads; ++t) {
+    move_to(batches[t], env().gpu);
+    CHECK(digest(*batches[t]) == expected[t]);
+  }
+  sirius::compression::erase_spill_query_state(source.query);
+}

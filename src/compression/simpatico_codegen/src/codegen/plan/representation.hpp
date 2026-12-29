@@ -424,8 +424,8 @@ struct str_split_compressor : compressor {
                                                       ::cuda::mr::device_resource_ref mr) override;
 };
 
-// A STRING column has no single contiguous payload, so it decomposes via
-// str_split; any other type is copied verbatim into an identity leaf.
+// STRING and DICTIONARY32 columns have no single contiguous payload, so they decompose via
+// str_split / dictionary; any other type is copied verbatim into an identity leaf.
 inline std::unique_ptr<compressed_representation> identity_compressor::compress(
   cudf::column_view column_to_compress,
   ::cuda::stream_ref stream,
@@ -433,6 +433,9 @@ inline std::unique_ptr<compressed_representation> identity_compressor::compress(
 {
   if (column_to_compress.type().id() == cudf::type_id::STRING) {
     return str_split_compressor{}.compress(column_to_compress, stream, mr);
+  }
+  if (column_to_compress.type().id() == cudf::type_id::DICTIONARY32) {
+    return dictionary_compressor{}.compress(column_to_compress, stream, mr);
   }
   auto col_copy = std::make_unique<cudf::column>(column_to_compress, stream, mr);
   return std::make_unique<identity_compressed_representation>(std::move(col_copy));

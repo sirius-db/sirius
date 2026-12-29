@@ -1427,8 +1427,8 @@ std::unique_ptr<cudf::column> decode_request(column_decode_request const& reques
   // or the caller compacts the sidecar itself against the selection it supplied.
   if (!selection || !selection->caller_reattaches_validity)
     attach_validity(*output, tree.validity, frame.stream(), frame.mr());
-  // A stored DICTIONARY32 column whose walk could not hand back its dictionary (for example keys
-  // over the dictionary-output bound) is encoded again, so its type still round-trips.
+  // A stored DICTIONARY32 column whose walk could not hand back its dictionary (for example under
+  // a selection) is encoded again, so its type still round-trips.
   if (stored_dictionary && output->type().id() == cudf::type_id::STRING) {
     output = cudf::dictionary::encode(
       output->view(), cudf::data_type{cudf::type_id::INT32}, frame.stream(), frame.mr());
