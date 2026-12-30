@@ -67,7 +67,8 @@ class scoped_cuda_status_fault {
     synchronize_stream_unjoined = 12,
     synchronize_event           = 13,
     launch_kernel               = 14,
-    select_device               = 15
+    select_device               = 15,
+    destroy_event               = 16
   };
   // When the faulting call has a non-null stream, @p delay queues a host callback that sleeps for
   // that duration, holding up later work on the stream. Most wrappers queue the callback before

@@ -60,6 +60,7 @@ set(TEST_SOURCES
     test/cpp/creator/test_task_creator_schedule_validation.cpp
     test/cpp/memory/test_peer_islands.cpp
     test/cpp/memory/test_pool_peer_access.cpp
+    test/cpp/memory/test_runtime_event_pool.cpp
     test/cpp/memory/test_device_transfer.cpp
     test/cpp/memory/test_held_gpu_state_accounting.cpp
     test/cpp/downgrade/test_downgrade_acquisition_failure.cpp

@@ -21,12 +21,22 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
+#include <new>
 #include <span>
 #include <stdexcept>
 #include <vector>
 
 namespace {
+using sirius::op::detail::plan_union_chunks;
+using sirius::op::detail::union_chunk;
+using sirius::op::detail::union_chunk_plan;
 using sirius::op::detail::union_plan;
+using sirius::op::detail::union_schedule;
+using sirius::op::detail::union_shape;
+
+constexpr std::size_t kib = std::size_t{1} << 10;
+constexpr std::size_t mib = std::size_t{1} << 20;
 
 constexpr std::size_t max_members = 8;
 
@@ -75,11 +85,13 @@ std::size_t violations(plan_case const& input, union_plan const& plan)
   std::size_t broken = 0;
   auto const expect  = [&](bool holds) { broken += holds ? 0 : 1; };
   std::array<int, max_members> seen{};
-  std::size_t contributing_islands = 0;
+  std::size_t contributing_islands  = 0;
+  std::size_t max_members_in_island = 0;
   for (std::size_t position = 0; position < plan.islands.size(); ++position) {
     auto const& entry = plan.islands[position];
     expect(!entry.members.empty());
     if (entry.members.empty()) { continue; }
+    max_members_in_island          = std::max(max_members_in_island, entry.members.size());
     auto const id                  = input.ids[entry.members.front()];
     bool any                       = false;
     std::size_t first              = input.members;
@@ -180,6 +192,14 @@ std::size_t violations(plan_case const& input, union_plan const& plan)
   }
   expect(plan.sole_contributor() ==
          (total_contributors == 1 ? std::optional<std::uint8_t>{last_contributor} : std::nullopt));
+  expect(plan.max_island_members() == max_members_in_island);
+  auto const expected_schedule = [&]() {
+    if (contributing_islands == 0 || input.members == 1) { return union_schedule::NO_OP; }
+    if (distinct == 1) { return union_schedule::SINGLE_ISLAND; }
+    if (total_contributors == 1) { return union_schedule::SOLE_CONTRIBUTOR_BROADCAST; }
+    return union_schedule::MULTI_ISLAND;
+  }();
+  expect(plan.schedule() == expected_schedule);
   return broken;
 }
 }  // namespace
@@ -296,4 +316,412 @@ TEST_CASE("union_plan orders members and counts inputs on the measured machine s
       CHECK(wave1[contributor] == 1);
     }
   }
+}
+
+TEST_CASE("union_plan classifies schedules across all 16 4-GPU masks and topologies",
+          "[dynamic_filter][union_plan]")
+{
+  auto const mask_from = [](unsigned bits) {
+    std::array<bool, 4> contributed{};
+    for (std::size_t member = 0; member < 4; ++member) {
+      contributed[member] = ((bits >> member) & 1U) != 0U;
+    }
+    return contributed;
+  };
+
+  // Default-constructed empty plan.
+  union_plan const empty_plan{};
+  CHECK(empty_plan.max_island_members() == 0);
+  CHECK(empty_plan.schedule() == union_schedule::NO_OP);
+
+  // Single-GPU topology is always NO_OP.
+  std::array<std::uint8_t, 1> const single_gpu{0};
+  for (bool const contrib : {false, true}) {
+    std::array<bool, 1> const contributed{contrib};
+    auto const plan = union_plan::make(single_gpu, contributed, 0);
+    CHECK(plan.max_island_members() == 1);
+    CHECK(plan.schedule() == union_schedule::NO_OP);
+  }
+
+  // 4-GPU 2-island pairs {0, 0, 1, 1}: verify every one of the 16 masks across all roots.
+  std::array<std::uint8_t, 4> const pairs{0, 0, 1, 1};
+  std::array<union_schedule, 16> const expected_pairs{
+    union_schedule::NO_OP,                       // 0b0000
+    union_schedule::SOLE_CONTRIBUTOR_BROADCAST,  // 0b0001
+    union_schedule::SOLE_CONTRIBUTOR_BROADCAST,  // 0b0010
+    union_schedule::MULTI_ISLAND,                // 0b0011
+    union_schedule::SOLE_CONTRIBUTOR_BROADCAST,  // 0b0100
+    union_schedule::MULTI_ISLAND,                // 0b0101
+    union_schedule::MULTI_ISLAND,                // 0b0110
+    union_schedule::MULTI_ISLAND,                // 0b0111
+    union_schedule::SOLE_CONTRIBUTOR_BROADCAST,  // 0b1000
+    union_schedule::MULTI_ISLAND,                // 0b1001
+    union_schedule::MULTI_ISLAND,                // 0b1010
+    union_schedule::MULTI_ISLAND,                // 0b1011
+    union_schedule::MULTI_ISLAND,                // 0b1100
+    union_schedule::MULTI_ISLAND,                // 0b1101
+    union_schedule::MULTI_ISLAND,                // 0b1110
+    union_schedule::MULTI_ISLAND,                // 0b1111
+  };
+  for (unsigned mask = 0; mask < 16; ++mask) {
+    auto const contributed = mask_from(mask);
+    for (std::size_t root = 0; root < 4; ++root) {
+      auto const plan = union_plan::make(pairs, contributed, root);
+      CHECK(plan.max_island_members() == 2);
+      CHECK(plan.schedule() == expected_pairs[mask]);
+    }
+  }
+
+  // 4-GPU singletons {0, 1, 2, 3}: 0 -> NO_OP, 1 contributor -> SOLE_CONTRIBUTOR_BROADCAST,
+  // >= 2 contributors -> MULTI_ISLAND (max_island_members == 1, no intra-island P2P).
+  std::array<std::uint8_t, 4> const singles{0, 1, 2, 3};
+  for (unsigned mask = 0; mask < 16; ++mask) {
+    auto const contributed = mask_from(mask);
+    auto const popcount    = static_cast<unsigned>(std::ranges::count(contributed, true));
+    auto const expected    = popcount == 0   ? union_schedule::NO_OP
+                             : popcount == 1 ? union_schedule::SOLE_CONTRIBUTOR_BROADCAST
+                                             : union_schedule::MULTI_ISLAND;
+    auto const plan        = union_plan::make(singles, contributed, 0);
+    CHECK(plan.max_island_members() == 1);
+    CHECK(plan.schedule() == expected);
+  }
+
+  // 4-GPU single island {0, 0, 0, 0}: 0 -> NO_OP, all others -> SINGLE_ISLAND.
+  std::array<std::uint8_t, 4> const full{0, 0, 0, 0};
+  for (unsigned mask = 0; mask < 16; ++mask) {
+    auto const contributed = mask_from(mask);
+    auto const plan        = union_plan::make(full, contributed, 0);
+    CHECK(plan.max_island_members() == 4);
+    CHECK(plan.schedule() == (mask == 0 ? union_schedule::NO_OP : union_schedule::SINGLE_ISLAND));
+  }
+
+  // Asymmetric 3+1 topology {0, 0, 0, 1}: verify max_island_members() and schedule().
+  std::array<std::uint8_t, 4> const three_plus_one{0, 0, 0, 1};
+  {
+    auto const plan = union_plan::make(three_plus_one, mask_from(0b0010), 0);
+    CHECK(plan.max_island_members() == 3);
+    CHECK(plan.sole_contributor() == std::optional<std::uint8_t>{1});
+    CHECK(plan.schedule() == union_schedule::SOLE_CONTRIBUTOR_BROADCAST);
+  }
+  {
+    auto const plan = union_plan::make(three_plus_one, mask_from(0b1010), 0);
+    CHECK(plan.max_island_members() == 3);
+    CHECK(plan.sole_contributor() == std::nullopt);
+    CHECK(plan.schedule() == union_schedule::MULTI_ISLAND);
+  }
+  {
+    auto const plan = union_plan::make(three_plus_one, mask_from(0b0110), 0);
+    CHECK(plan.max_island_members() == 3);
+    CHECK(plan.sole_contributor() == std::nullopt);
+    CHECK(plan.schedule() == union_schedule::MULTI_ISLAND);
+  }
+  {
+    auto const plan = union_plan::make(three_plus_one, mask_from(0b1110), 0);
+    CHECK(plan.max_island_members() == 3);
+    CHECK(plan.sole_contributor() == std::nullopt);
+    CHECK(plan.schedule() == union_schedule::MULTI_ISLAND);
+  }
+}
+
+namespace {
+
+void check_chunk_plan_invariants(std::span<union_shape const> shapes,
+                                 union_chunk_plan const& plan,
+                                 bool allow_coalesce)
+{
+  std::size_t expected_total = 0;
+  for (auto const& shape : shapes) {
+    expected_total += shape.bytes;
+  }
+  CHECK(plan.total_bytes == expected_total);
+  if (!allow_coalesce) { CHECK_FALSE(plan.coalesced); }
+
+  std::size_t max_chunk_bytes = 0;
+  std::vector<std::size_t> cursor(shapes.size(), 0);
+  std::size_t prev_array = 0;
+  for (auto const& chunk : plan.chunks) {
+    REQUIRE(chunk.array < shapes.size());
+    CHECK(chunk.array >= prev_array);
+    prev_array = chunk.array;
+    CHECK(chunk.bytes > 0);
+    CHECK(chunk.offset % 16 == 0);
+    CHECK(chunk.bytes % 16 == 0);
+    CHECK(chunk.offset == cursor[chunk.array]);
+    cursor[chunk.array] += chunk.bytes;
+    CHECK(cursor[chunk.array] <= shapes[chunk.array].bytes);
+    max_chunk_bytes = std::max(max_chunk_bytes, chunk.bytes);
+    if (!plan.coalesced) { CHECK(chunk.bytes <= shapes[chunk.array].chunk_bytes); }
+  }
+  CHECK(plan.slot_bytes == max_chunk_bytes);
+  for (std::size_t array = 0; array < shapes.size(); ++array) {
+    CHECK(cursor[array] == shapes[array].bytes);
+  }
+}
+
+}  // namespace
+
+TEST_CASE("plan_union_chunks handles empty, zero-sized, and tiny shapes unchanged",
+          "[dynamic_filter][union_plan]")
+{
+  {
+    auto const plan = plan_union_chunks({}, 2, true);
+    check_chunk_plan_invariants({}, plan, true);
+    CHECK(plan.chunks.empty());
+    CHECK(plan.slot_bytes == 0);
+    CHECK(plan.total_bytes == 0);
+    CHECK_FALSE(plan.coalesced);
+    CHECK_FALSE(plan.subdivided);
+  }
+  {
+    std::array<union_shape, 2> const shapes{union_shape{0, 16}, union_shape{0, 8 * mib}};
+    auto const plan = plan_union_chunks(shapes, 2, true);
+    check_chunk_plan_invariants(shapes, plan, true);
+    CHECK(plan.chunks.empty());
+    CHECK(plan.slot_bytes == 0);
+    CHECK(plan.total_bytes == 0);
+    CHECK_FALSE(plan.coalesced);
+    CHECK_FALSE(plan.subdivided);
+  }
+  {
+    std::array<union_shape, 1> const shapes{union_shape{.bytes = 16, .chunk_bytes = 4 * mib}};
+    auto const plan = plan_union_chunks(shapes, 2, true);
+    check_chunk_plan_invariants(shapes, plan, true);
+    CHECK(plan.chunks == std::vector<union_chunk>{{0, 0, 16}});
+    CHECK(plan.slot_bytes == 16);
+    CHECK_FALSE(plan.coalesced);
+    CHECK_FALSE(plan.subdivided);
+  }
+  {
+    std::array<union_shape, 1> const shapes{union_shape{64 * kib, 8 * mib}};
+    auto const plan = plan_union_chunks(shapes, 2, true);
+    check_chunk_plan_invariants(shapes, plan, true);
+    CHECK(plan.chunks == std::vector<union_chunk>{{0, 0, 64 * kib}});
+    CHECK(plan.slot_bytes == 64 * kib);
+    CHECK_FALSE(plan.coalesced);
+    CHECK_FALSE(plan.subdivided);
+  }
+}
+
+TEST_CASE(
+  "plan_union_chunks subdivides medium-small payloads toward 2*M chunks down to 1 MiB floor",
+  "[dynamic_filter][union_plan]")
+{
+  struct subdivide_case {
+    std::size_t bytes;
+    std::size_t chunk_bytes;
+    std::size_t max_members;
+    bool crosses_host;
+    std::size_t expected_chunks;
+    std::size_t expected_slot;
+    bool expected_subdivided;
+  };
+  std::array<subdivide_case, 11> const cases{{
+    {2 * mib, 8 * mib, 2, true, 2, 1 * mib, true},
+    {4 * mib, 8 * mib, 2, true, 4, 1 * mib, true},
+    {8 * mib, 8 * mib, 2, true, 4, 2 * mib, true},
+    {16 * mib, 16 * mib, 2, true, 4, 4 * mib, true},
+    {16 * mib, 8 * mib, 2, true, 4, 4 * mib, true},
+    {32 * mib, 32 * mib, 2, true, 4, 8 * mib, true},
+    {32 * mib, 8 * mib, 2, true, 4, 8 * mib, false},
+    {2 * mib, 1 * mib, 2, true, 2, 1 * mib, false},
+    // Topology gating: single-GPU (M=1, !crosses_host) does not subdivide; M=1 with crosses_host
+    // subdivides toward 2 chunks; single multi-GPU island (M=2, !crosses_host) subdivides toward 4.
+    {4 * mib, 8 * mib, 1, false, 1, 4 * mib, false},
+    {4 * mib, 8 * mib, 1, true, 2, 2 * mib, true},
+    {4 * mib, 8 * mib, 2, false, 4, 1 * mib, true},
+  }};
+  for (auto const& tc : cases) {
+    std::array<union_shape, 1> const shapes{union_shape{tc.bytes, tc.chunk_bytes}};
+    auto const plan = plan_union_chunks(shapes, tc.max_members, tc.crosses_host);
+    check_chunk_plan_invariants(shapes, plan, true);
+    CHECK(plan.chunks.size() == tc.expected_chunks);
+    CHECK(plan.slot_bytes == tc.expected_slot);
+    CHECK_FALSE(plan.coalesced);
+    CHECK(plan.subdivided == tc.expected_subdivided);
+  }
+}
+
+TEST_CASE("plan_union_chunks coalesces tiny caller chunks on large arrays with fallback",
+          "[dynamic_filter][union_plan]")
+{
+  // 1.25 MiB with 256 KiB chunks: below 8 MiB coalesce threshold and >= 4 chunks -> unchanged.
+  {
+    std::array<union_shape, 1> const shapes{union_shape{5 * 256 * kib + 32, 256 * kib}};
+    auto const plan = plan_union_chunks(shapes, 2, true, /*allow_coalesce=*/true);
+    check_chunk_plan_invariants(shapes, plan, true);
+    CHECK(plan.chunks.size() == 6);
+    CHECK(plan.slot_bytes == 256 * kib);
+    CHECK_FALSE(plan.coalesced);
+    CHECK_FALSE(plan.subdivided);
+  }
+
+  // 8 MiB with 256 KiB chunks, M=2, crosses_host=true:
+  // - allow_coalesce=true: coalesces to 8 MiB then subdivides to 4 x 2 MiB.
+  // - allow_coalesce=false: preserves 32 x 256 KiB.
+  {
+    std::array<union_shape, 1> const shapes{union_shape{8 * mib, 256 * kib}};
+    auto const coalesced_plan = plan_union_chunks(shapes, 2, true, /*allow_coalesce=*/true);
+    check_chunk_plan_invariants(shapes, coalesced_plan, true);
+    CHECK(coalesced_plan.chunks.size() == 4);
+    CHECK(coalesced_plan.slot_bytes == 2 * mib);
+    CHECK(coalesced_plan.coalesced);
+    CHECK(coalesced_plan.subdivided);
+
+    auto const fallback_plan = plan_union_chunks(shapes, 2, true, /*allow_coalesce=*/false);
+    check_chunk_plan_invariants(shapes, fallback_plan, false);
+    CHECK(fallback_plan.chunks.size() == 32);
+    CHECK(fallback_plan.slot_bytes == 256 * kib);
+    CHECK_FALSE(fallback_plan.coalesced);
+    CHECK_FALSE(fallback_plan.subdivided);
+  }
+
+  // 1024 MiB with 256 KiB chunks: coalesces to 128 x 8 MiB; fallback keeps 4096 x 256 KiB.
+  {
+    std::array<union_shape, 1> const shapes{union_shape{1024 * mib, 256 * kib}};
+    auto const coalesced_plan = plan_union_chunks(shapes, 2, true, /*allow_coalesce=*/true);
+    check_chunk_plan_invariants(shapes, coalesced_plan, true);
+    CHECK(coalesced_plan.chunks.size() == 128);
+    CHECK(coalesced_plan.slot_bytes == 8 * mib);
+    CHECK(coalesced_plan.coalesced);
+    CHECK_FALSE(coalesced_plan.subdivided);
+
+    auto const fallback_plan = plan_union_chunks(shapes, 2, true, /*allow_coalesce=*/false);
+    check_chunk_plan_invariants(shapes, fallback_plan, false);
+    CHECK(fallback_plan.chunks.size() == 4096);
+    CHECK(fallback_plan.slot_bytes == 256 * kib);
+    CHECK_FALSE(fallback_plan.coalesced);
+    CHECK_FALSE(fallback_plan.subdivided);
+  }
+
+  // chunk_bytes == 4 MiB is at the threshold (not < 4 MiB), so no coalescing occurs.
+  {
+    std::array<union_shape, 1> const shapes{union_shape{16 * mib, 4 * mib}};
+    auto const plan = plan_union_chunks(shapes, 2, true, /*allow_coalesce=*/true);
+    check_chunk_plan_invariants(shapes, plan, true);
+    CHECK(plan.chunks.size() == 4);
+    CHECK(plan.slot_bytes == 4 * mib);
+    CHECK_FALSE(plan.coalesced);
+    CHECK_FALSE(plan.subdivided);
+  }
+}
+
+TEST_CASE("plan_union_chunks handles multi-array mixed sizes and non-16-aligned division rounding",
+          "[dynamic_filter][union_plan]")
+{
+  // Multi-array mixed sizes with zero-sized and tiny arrays interspersed.
+  {
+    std::array<union_shape, 4> const shapes{
+      union_shape{0, 16},
+      union_shape{16, 16 * mib},
+      union_shape{2 * mib, 16 * mib},
+      union_shape{10 * mib, 16 * mib},
+    };
+    auto const plan = plan_union_chunks(shapes, 2, true);
+    check_chunk_plan_invariants(shapes, plan, true);
+    CHECK(plan.chunks.size() >= 4);
+    CHECK(plan.subdivided);
+    CHECK_FALSE(plan.coalesced);
+    CHECK(plan.chunks.front() == union_chunk{1, 0, 16});
+  }
+
+  // Two 2 MiB arrays with M=2 subdivide evenly to 4 x 1 MiB.
+  {
+    std::array<union_shape, 2> const shapes{
+      union_shape{2 * mib, 8 * mib},
+      union_shape{2 * mib, 8 * mib},
+    };
+    auto const plan = plan_union_chunks(shapes, 2, true);
+    check_chunk_plan_invariants(shapes, plan, true);
+    CHECK(plan.chunks.size() == 4);
+    CHECK(plan.slot_bytes == 1 * mib);
+    CHECK(plan.subdivided);
+  }
+
+  // Three 1 MiB arrays with M=2 cannot subdivide below the 1 MiB floor -> subdivided=false.
+  {
+    std::array<union_shape, 3> const shapes{
+      union_shape{1 * mib, 8 * mib},
+      union_shape{1 * mib, 8 * mib},
+      union_shape{1 * mib, 8 * mib},
+    };
+    auto const plan = plan_union_chunks(shapes, 2, true);
+    check_chunk_plan_invariants(shapes, plan, true);
+    CHECK(plan.chunks.size() == 3);
+    CHECK(plan.slot_bytes == 1 * mib);
+    CHECK_FALSE(plan.subdivided);
+  }
+
+  // Mixed coalescing: small array stays at 256 KiB, large array coalesces to 8 MiB.
+  {
+    std::array<union_shape, 2> const shapes{
+      union_shape{1 * mib, 256 * kib},
+      union_shape{16 * mib, 256 * kib},
+    };
+    auto const plan = plan_union_chunks(shapes, 2, true, /*allow_coalesce=*/true);
+    check_chunk_plan_invariants(shapes, plan, true);
+    CHECK(plan.chunks.size() == 6);  // 4 x 256 KiB + 2 x 8 MiB
+    CHECK(plan.slot_bytes == 8 * mib);
+    CHECK(plan.coalesced);
+    CHECK_FALSE(plan.subdivided);
+  }
+
+  // Non-16-aligned division rounding across M=2 (target=4) and M=3 (target=6).
+  for (std::size_t const bytes :
+       {2 * mib + 16, 3 * mib + 32, 4 * mib + 48, 5 * mib + 16, 8 * mib + 16, 15 * mib + 48}) {
+    for (std::size_t const max_members : {std::size_t{2}, std::size_t{3}}) {
+      std::array<union_shape, 1> const shapes{union_shape{bytes, 32 * mib}};
+      auto const plan = plan_union_chunks(shapes, max_members, true);
+      check_chunk_plan_invariants(shapes, plan, true);
+      CHECK(plan.subdivided);
+      CHECK(plan.chunks.size() >= 2);
+      if (bytes >= 2 * max_members * mib) { CHECK(plan.chunks.size() == 2 * max_members); }
+    }
+  }
+}
+
+TEST_CASE("plan_union_chunks rejects invalid shapes and guards against overflow",
+          "[dynamic_filter][union_plan]")
+{
+  std::array<union_shape, 1> const zero_chunk{union_shape{16, 0}};
+  std::array<union_shape, 1> const unaligned_chunk{union_shape{32, 24}};
+  std::array<union_shape, 1> const unaligned_bytes{union_shape{24, 16}};
+  CHECK_THROWS_AS(plan_union_chunks(zero_chunk, 2, true), std::invalid_argument);
+  CHECK_THROWS_AS(plan_union_chunks(unaligned_chunk, 2, true), std::invalid_argument);
+  CHECK_THROWS_AS(plan_union_chunks(unaligned_bytes, 2, true), std::invalid_argument);
+
+  constexpr std::size_t max_aligned = (std::numeric_limits<std::size_t>::max() / 16) * 16;
+  std::array<union_shape, 2> const byte_overflow{
+    union_shape{max_aligned, max_aligned},
+    union_shape{16, 16},
+  };
+  CHECK_THROWS_AS(plan_union_chunks(byte_overflow, 2, true), std::overflow_error);
+
+  std::array<union_shape, 1> const huge_chunks{union_shape{max_aligned, 16}};
+  CHECK_THROWS_AS(plan_union_chunks(huge_chunks, 2, true, /*allow_coalesce=*/false),
+                  std::bad_alloc);
+
+  // Near-SIZE_MAX single array subdivides cleanly without wraparound in ceil_div or align_up.
+  {
+    std::array<union_shape, 1> const near_max{union_shape{max_aligned, max_aligned}};
+    auto const plan = plan_union_chunks(near_max, 2, true);
+    check_chunk_plan_invariants(near_max, plan, true);
+    CHECK(plan.chunks.size() == 4);
+    CHECK(plan.subdivided);
+    CHECK_FALSE(plan.coalesced);
+  }
+
+  // max_island_members == 0 must never divide by zero or subdivide.
+  std::array<union_shape, 1> const four_mib{union_shape{4 * mib, 8 * mib}};
+  auto const zero_m_plan = plan_union_chunks(four_mib, 0, true);
+  check_chunk_plan_invariants(four_mib, zero_m_plan, true);
+  CHECK(zero_m_plan.chunks == std::vector<union_chunk>{{0, 0, 4 * mib}});
+  CHECK_FALSE(zero_m_plan.subdivided);
+
+  // max_island_members == SIZE_MAX must not overflow 2 * max_island_members.
+  auto const huge_m_plan =
+    plan_union_chunks(four_mib, std::numeric_limits<std::size_t>::max(), true);
+  check_chunk_plan_invariants(four_mib, huge_m_plan, true);
+  CHECK(huge_m_plan.chunks.size() == 4);
+  CHECK(huge_m_plan.slot_bytes == 1 * mib);
+  CHECK(huge_m_plan.subdivided);
 }

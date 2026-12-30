@@ -25,10 +25,11 @@
  *   @c sirius::op::detail::unite).
  * - Converts failing CUDA runtime status codes into @c accumulation_cuda_error (declared in
  *   @c accumulated_bloom_builder.hpp) via @c check_cuda.
- * - Provides @c scoped_device_noexcept (non-throwing, for destructors and failure-cleanup paths)
- *   and @c scoped_device (checked, throwing @c accumulation_cuda_error on failure), and wraps
- *   @c cucascade::cuda::cuda_event via @c make_event_on and @c device_event so multi-GPU events are
- *   created and destroyed with their owning GPU current.
+ * - Re-exports @c sirius::memory::scoped_device_noexcept (non-throwing, for destructors and
+ *   failure-cleanup paths) and provides @c scoped_device (checked, throwing
+ *   @c accumulation_cuda_error on failure), and wraps @c cucascade::cuda::cuda_event via
+ *   @c make_event_on and @c device_event so multi-GPU events are created and destroyed with their
+ *   owning GPU current.
  */
 
 #pragma once
@@ -36,6 +37,7 @@
 #include <cuda_runtime_api.h>
 
 #include <cucascade/cuda/event.hpp>
+#include <memory/scoped_cuda_device.hpp>
 #include <op/dynamic_filter/detail/accumulated_bloom_builder.hpp>
 
 #include <cassert>
@@ -65,56 +67,7 @@ inline void check_cuda(cudaError_t status, char const* call, bool kernel_launch 
   throw accumulation_cuda_error{status, kernel_launch, call};
 }
 
-/**
- * @brief RAII guard that switches the current CUDA device without throwing
- *
- * Records any CUDA runtime failure in @c status instead of throwing. This keeps destructors (such
- * as @c ~device_event and workspace cleanup in @c union_transfer.cu) and stack-unwinding paths
- * @c noexcept even when a sticky CUDA error is already active.
- */
-class scoped_device_noexcept {
- public:
-  /**
-   * @brief Queries the current CUDA device and switches to @p device if it differs
-   *
-   * If querying the current device or switching to @p device fails, the failing @c cudaError_t is
-   * stored in @c status and the destructor will not attempt to restore the previous device.
-   *
-   * @param[in] device Target CUDA device ID to select for the lifetime of this guard
-   */
-  explicit scoped_device_noexcept(int device) noexcept
-  {
-    _status = cudaGetDevice(&_previous);
-    if (_status == cudaSuccess && _previous != device) {
-      _status = cudaSetDevice(device);
-      if (_status == cudaSuccess) { _switched = true; }
-    }
-  }
-
-  /**
-   * @brief Restores the previous CUDA device if construction switched devices
-   */
-  ~scoped_device_noexcept() noexcept
-  {
-    if (_switched) { (void)cudaSetDevice(_previous); }
-  }
-
-  /**
-   * @brief Returns the CUDA status of querying or switching to the target device
-   *
-   * @return @c cudaSuccess if the target device is current, or the failing @c cudaError_t from
-   *         @c cudaGetDevice or @c cudaSetDevice
-   */
-  [[nodiscard]] cudaError_t status() const noexcept { return _status; }
-
-  scoped_device_noexcept(scoped_device_noexcept const&)            = delete;
-  scoped_device_noexcept& operator=(scoped_device_noexcept const&) = delete;
-
- private:
-  int _previous       = 0;            ///< CUDA device ID active before construction
-  bool _switched      = false;        ///< Whether @c cudaSetDevice switched to a new device
-  cudaError_t _status = cudaSuccess;  ///< Status of querying or switching devices on construction
-};
+using sirius::memory::scoped_device_noexcept;
 
 /**
  * @brief RAII guard that switches the current CUDA device and checks the switch status

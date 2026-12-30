@@ -25,42 +25,71 @@
  * - @c sirius::memory::peer_islands computes the peer-accessible island identifiers passed via
  *   @c union_request::island_ids.
  * - @c sirius::op::detail::union_plan (declared in @c union_plan.hpp) groups members into
- *   peer-accessible islands, assigns chunk ownership and rotated peer-copy order, and splits
- *   islands if device scratch is refused.
+ *   peer-accessible islands, classifies the execution schedule (@c union_schedule), plans
+ *   normalized internal chunks via @c plan_union_chunks, assigns chunk ownership and rotated
+ *   peer-copy order, and splits islands only if device scratch is refused and zero-scratch GPU
+ *   kernels cannot be used (either peer arrays are not directly readable from the chunk owner's
+ *   GPU or Stage 2 requires GPU-OR on unmapped host memory).
  * - @c sirius::op::detail::unite (implemented in @c union_transfer.cu) acquires device scratch and
- *   transfer streams from each member's @c cucascade::memory::memory_space (or from
+ *   pooled transfer streams/events from each member's @c cucascade::memory::memory_space (or from
  *   @c union_request::root_scratch and @c union_request::root_stream for the root member) and
- *   pinned host staging blocks from @c union_request::host.
+ *   pinned host staging blocks from @c union_request::host (coalescing same-slab contiguous blocks
+ *   into host runs).
  *
- * Three-stage execution (using the vocabulary of @c union_plan.hpp and the Sirius glossary):
- * @c sirius::op::detail::unite numbers chunks across all non-empty arrays in
- * @c union_request::shapes and executes up to three sequential stages, assigning global chunk `s`
- * inside an island of `M` members to `members[s % M]`:
+ * Execution schedules (using the vocabulary of @c union_plan.hpp and the Sirius glossary):
+ * @c sirius::op::detail::unite builds normalized transfer chunks via @c plan_union_chunks (which
+ * coalesces tiny caller chunks on large arrays, subdivides oversized chunks, and retries without
+ * coalescing if coalesced scratch or the full pinned host window is refused) and executes the
+ * schedule selected by @c union_plan::schedule:
  *
- * 1. Stage 1 (intra-island reduce-scatter): inside each island, each contributing member other
- *    than the chunk owner copies chunk `s` device-to-device into the owner's device scratch in
- *    rotated ring order (@c union_plan::island::sources_for), and the owner computes the bitwise
- *    OR of those scratch slots into its chunk on the GPU. When only one member of an island
- *    contributes, the other chunk owners copy directly from that contributor into their
- *    destination chunk without device scratch or an OR kernel.
- * 2. Stage 2 (cross-island host exchange): across islands, each contributing island's chunk owner
- *    copies chunk `s` into its pinned host slot. When multiple islands contribute, each island's
- *    chunk owner copies the remote contributing slots from pinned host memory into its device
- *    scratch and computes their bitwise OR into its chunk on the GPU; when only one island
- *    contributes, the other islands' chunk owners copy that host slot directly into their chunk.
- * 3. Stage 3 (intra-island all-gather): inside each island, every member other than the chunk
- *    owner (and other than a sole global contributor reported by @c union_plan::sole_contributor,
- *    which already holds the final union) copies the finished chunk device-to-device from the
- *    owner in rotated ring order.
+ * - @c union_schedule::SOLE_CONTRIBUTOR_BROADCAST (sole global contributor across `K >= 2`
+ *   islands): zero Stage 1, zero device scratch, zero OR kernels. The sole contributor streams D2H
+ *   into host slot 0 while the first local peer (if the contributing island has `M >= 2` members)
+ *   and each remote island leader stream H2D from host slot 0 and chain source-driven P2P fanout
+ *   to any remaining peers in their island.
+ * - Sequential Stage 1 -> Stage 2 -> Stage 3 (@c union_schedule::SINGLE_ISLAND /
+ *   @c union_schedule::MULTI_ISLAND), assigning global chunk `s` inside an island of `M` members
+ *   to `members[s % M]`:
+ *   1. Stage 1 (intra-island reduce-scatter): inside each island, each contributing member other
+ *      than the chunk owner copies chunk `s` device-to-device into the owner's device scratch in
+ *      rotated ring order (@c union_plan::island::sources_for), and the owner computes the bitwise
+ *      OR of those scratch slots into its chunk on the GPU. When only one member of an island
+ *      contributes, the other chunk owners copy directly from that contributor into their
+ *      destination chunk without device scratch or an OR kernel. On tiny payloads (`<= 256 KiB`
+ *      when peer arrays are verified directly readable from the chunk owner's GPU and, if Stage 2
+ *      requires GPU-OR, pinned host blocks are device-mapped) or when a member's device scratch is
+ *      refused and its peer arrays are verified directly readable, that member uses zero-scratch
+ *      direct peer reads on the GPU instead of device scratch.
+ *   2. Stage 2 (cross-island host exchange): across islands, each contributing island's chunk
+ *      owner copies chunk `s` into its pinned host slot. When multiple islands contribute, each
+ *      island's chunk owner copies the remote contributing slots from pinned host memory into its
+ *      device scratch and computes their bitwise OR into its chunk on the GPU, or directly reads
+ *      device-mapped pinned host memory via zero-scratch fused GPU kernels on tiny payloads
+ *      (`<= 256 KiB`) or when device scratch is refused on a mapped host (provided peer arrays are
+ *      also directly readable if Stage 1 OR is needed); when device scratch is refused and either
+ *      peer arrays are not directly readable from the chunk owner's GPU or Stage 2 requires GPU-OR
+ *      on unmapped pinned host memory, it falls back to @c union_plan::split and calling-thread
+ *      host-side OR into an extra host slot. When only one island contributes, the other islands'
+ *      chunk owners copy that host slot directly into their chunk.
+ *   3. Stage 3 (intra-island all-gather): inside each island, every member other than the chunk
+ *      owner (and other than a sole global contributor reported by @c union_plan::sole_contributor,
+ *      which already holds the final union) copies the finished chunk device-to-device from the
+ *      owner in rotated ring order.
  *
  * Staging the three phases sequentially avoids contending peer-to-peer transfers with host DMA on
  * the same root complexes and lets Stages 1 and 2 share one double-buffered scratch allocation per
- * chunk owner. Any stage with nothing to do is skipped: GPUs in a single peer-accessible island
- * never touch host memory unless device scratch is refused, and GPUs in single-member islands run
- * only Stage 2.
+ * chunk owner. Any stage with nothing to do is skipped: GPUs in a single peer-accessible island do
+ * not touch host memory when device scratch succeeds or when device scratch is refused and all
+ * peer arrays are verified directly readable from the chunk owner's GPU (staying intact via
+ * zero-scratch peer-read GPU kernels); if device scratch is refused and peer arrays are not
+ * directly readable (for example, plain @c cudaMalloc buffers outside the mutually granted memory
+ * pool), the island splits via @c union_plan::split and reduces through pinned host memory in
+ * Stage 2. GPUs in single-member islands run only Stage 2.
  */
 
 #pragma once
+
+#include "op/dynamic_filter/detail/union_plan.hpp"
 
 #include <cuda/memory_resource>
 #include <cuda/stream>
@@ -119,15 +148,6 @@ struct union_member {
 };
 
 /**
- * @brief Byte size and transfer chunk size of one input array, identical across every
- *        @c union_member
- */
-struct union_shape {
-  std::size_t bytes;        ///< Total array size in bytes; must be a multiple of 16 (may be 0)
-  std::size_t chunk_bytes;  ///< Maximum transfer chunk size in bytes; non-zero multiple of 16
-};
-
-/**
  * @brief Input specification for one @c sirius::op::detail::unite call
  *
  * All @c std::span fields are borrowed for the duration of the @c sirius::op::detail::unite call.
@@ -170,8 +190,13 @@ struct union_request {
   ::cuda::mr::device_resource_ref root_scratch;
 
   /**
-   * @brief Pinned fixed-size host memory resource supplying Stage 2 staging blocks; may be null
-   *        when no cross-island host exchange occurs
+   * @brief Pinned fixed-size host memory resource supplying Stage 2 staging blocks
+   *
+   * May be null only when no Stage 2 host exchange occurs — that is, when all members belong to a
+   * single peer-accessible island and either device scratch succeeds or peer arrays are directly
+   * readable for zero-scratch GPU-OR. If device scratch is refused on an island whose peer arrays
+   * are not directly readable from the chunk owner's GPU, Stage 2 host fallback is required and a
+   * null @c host throws @c accumulation_invariant_error.
    */
   cucascade::memory::fixed_size_host_memory_resource* host;
 };
@@ -196,15 +221,27 @@ struct union_report {
  * Returns once every member's arrays hold the complete bitwise-OR union.
  *
  * Workspace is acquired before any array transfers or bitwise-OR kernels are submitted, and
- * refused allocations are replaced where possible rather than failing the call. When any member's
- * device scratch is refused, @c sirius::op::detail::unite splits that member's multi-member island
- * via @c union_plan::split into single-member islands and combines contributing chunks on the
- * calling thread in Stage 2 into one extra pinned host output slot instead of using device
- * scratch. The Stage 2 pinned host window starts sized for full-duplex overlap (two chunks in
- * flight per member of the largest island, capped at the total chunk count and at 16) and steps
- * down by one chunk at a time if refused, down to one chunk. Each replacement is logged and sets
- * @c union_report::degraded to @c true. When no member contributed, all arrays are zero-sized, or
- * there is only one member, no data is copied.
+ * refused allocations are replaced where possible rather than failing the call. Normalized chunks
+ * are planned via @c plan_union_chunks (coalescing tiny caller chunks on large arrays and
+ * subdividing oversized chunks); if coalesced scratch or the full pinned host window is refused,
+ * preparation retries automatically without coalescing before degrading. Two non-degraded
+ * zero-scratch fast paths avoid device scratch altogether: @c
+ * union_schedule::SOLE_CONTRIBUTOR_BROADCAST (sole global contributor across `K >= 2` islands,
+ * using zero-scratch, zero-kernel pipelined broadcast) and tiny payloads (`<= 256 KiB`, using
+ * zero-scratch GPU kernels when peer arrays are verified directly readable from the chunk owner's
+ * GPU and, if Stage 2 requires GPU-OR, pinned host blocks are verified device-mapped). When a
+ * member's device scratch is refused on an uncoalesced call, @c sirius::op::detail::unite keeps
+ * that member's island intact and switches only that member to zero-scratch fused GPU kernels
+ * whenever every required zero-scratch input is directly readable from that GPU (verified peer
+ * arrays for Stage 1 and device-mapped pinned host memory for Stage 2); if either peer arrays are
+ * not directly readable from that GPU or Stage 2 requires GPU-OR and pinned host blocks are not
+ * device-mapped, it splits the refused member's multi-member island via @c union_plan::split into
+ * single-member islands and combines contributing chunks on the calling thread in Stage 2 into one
+ * extra pinned host output slot. The Stage 2 pinned host window starts sized for full-duplex
+ * overlap (two chunks in flight per member of the largest island, capped at the total chunk count
+ * and at 16) and steps down by one chunk at a time if refused, down to one chunk. Each degradation
+ * replacement is logged and sets @c union_report::degraded to @c true. When no member contributed,
+ * all arrays are zero-sized, or there is only one member, no data is copied.
  *
  * On normal return, and on every exception except @c unjoined_gpu_work, all array copies and
  * bitwise-OR kernels submitted by the call have completed and all workspace has been returned to
@@ -217,13 +254,17 @@ struct union_report {
  *      all non-empty byte ranges referenced by @c union_member::arrays across all entries of
  *      @c union_request::members are writable and pairwise disjoint; every member's
  *      @c union_member::stream already orders all earlier writes to its @c union_member::arrays;
- *      no other thread accesses the arrays or streams during the call
+ *      no other thread accesses the arrays or streams during the call; if `request.host` is null,
+ *      the request must not require Stage 2 host exchange (either initially or via fallback when
+ *      device scratch is refused on an island whose peer arrays are not directly readable)
  *
  * @throw accumulation_invariant_error if @p request violates member, island, shape, or 16-byte
  *                                     alignment constraints, if byte counts overflow
- *                                     @c std::size_t, or if Stage 2 is needed and `request.host`
- *                                     is null or has no fixed-size blocks; no array transfers or
- *                                     kernels were submitted
+ *                                     @c std::size_t, or if Stage 2 is needed (including after
+ *                                     splitting a single island whose device scratch was refused
+ *                                     and whose peer arrays are not directly readable) and
+ *                                     `request.host` is null or has no fixed-size blocks; no array
+ *                                     transfers or kernels were submitted
  * @throw cucascade::cuda_error if a CUDA event cannot be created during workspace preparation; no
  *                              array transfers or kernels were submitted
  * @throw rmm::cuda_error if a CUDA stream cannot be acquired during workspace preparation; no
@@ -246,8 +287,10 @@ struct union_report {
  *         kernels submitted and all workspace returned to its allocators) if and only if the
  *         pinned host window was refused at one chunk in flight or any other host or device
  *         allocation during preparation threw @c std::bad_alloc. Refused device scratch does not
- *         return @c std::nullopt; it shifts reduction to pinned host memory with zero device
- *         scratch on the refused GPU
+ *         return @c std::nullopt; it switches the refused GPU to zero-scratch fused GPU kernels
+ *         (when required peer arrays are directly readable and, if Stage 2 GPU-OR is needed,
+ *         pinned host memory is device-mapped), or falls back to @c union_plan::split and
+ *         calling-thread host-side OR otherwise
  */
 [[nodiscard]] std::optional<union_report> unite(union_request const& request);
 

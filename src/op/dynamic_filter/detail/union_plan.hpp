@@ -25,14 +25,15 @@
  * - @c sirius::op::detail::unite (declared in @c union_transfer.hpp) calls @c union_plan::make
  *   during workspace preparation to group members into @c union_plan::island entries, determine
  *   chunk ownership (@c union_plan::island::owner, @c union_plan::island::owned_chunks) and
- *   intra-island peer-copy order (@c union_plan::island::sources_for), and decide whether any
- *   transfers or a cross-island pinned host memory exchange are needed
- *   (@c union_plan::moves_nothing, @c union_plan::crosses_host, @c union_plan::inputs,
- *   @c union_plan::sole_contributor).
- * - When a GPU in a multi-member island refuses device scratch during preparation,
- *   @c sirius::op::detail::unite calls @c union_plan::split to replace that island with
- *   single-member islands so those GPUs exchange chunks through pinned host memory instead of
- *   intra-island peer reduction.
+ *   intra-island peer-copy order (@c union_plan::island::sources_for), classify the execution
+ *   schedule (@c union_plan::schedule, @c union_plan::moves_nothing, @c union_plan::crosses_host,
+ *   @c union_plan::inputs, @c union_plan::sole_contributor, @c union_plan::max_island_members),
+ *   and normalize transfer chunks (@c plan_union_chunks).
+ * - When a GPU in a multi-member island refuses device scratch during preparation and zero-scratch
+ *   GPU kernels cannot be used (either peer arrays are not directly readable from the chunk
+ *   owner's GPU or Stage 2 requires GPU-OR on unmapped host memory), @c sirius::op::detail::unite
+ *   calls @c union_plan::split to replace that island with single-member islands so those GPUs
+ *   exchange chunks through pinned host memory instead of intra-island peer reduction.
  *
  * Vocabulary (following the Sirius glossary):
  * - **Member**: One GPU's copy of the equally shaped byte arrays, identified by its 0-based index
@@ -62,6 +63,16 @@
 #include <vector>
 
 namespace sirius::op::detail {
+
+/**
+ * @brief Execution schedule family selected from island topology and contributor sparsity
+ */
+enum class union_schedule : std::uint8_t {
+  NO_OP,                       ///< No transfers needed (zero inputs or single member)
+  SINGLE_ISLAND,               ///< All members share one peer-accessible island (no host exchange)
+  SOLE_CONTRIBUTOR_BROADCAST,  ///< Exactly one contributor across @c K >= 2 islands
+  MULTI_ISLAND,  ///< General sequential multi-island exchange across @c K >= 2 islands
+};
 
 /**
  * @brief Island groupings, roles, and chunk ownership for every member in one
@@ -190,9 +201,10 @@ struct union_plan {
    * Replaces `islands[index]` with one single-member @c island per entry in
    * `islands[index].members`, preserving that member order and each member's contribution status.
    * All other entries in @c islands remain unchanged. @c sirius::op::detail::unite uses this when
-   * a GPU in a multi-member island refuses device scratch so none of that island's members
-   * performs intra-island peer reduction and they instead exchange chunks through pinned host
-   * memory.
+   * a GPU in a multi-member island refuses device scratch and cannot use zero-scratch GPU kernels
+   * (for example, when peer arrays are not directly readable or Stage 2 requires GPU-OR on
+   * unmapped host memory), so none of that island's members performs intra-island peer reduction
+   * and they instead exchange chunks through pinned host memory.
    *
    * @pre `index < islands.size()`
    *
@@ -237,6 +249,90 @@ struct union_plan {
    *         multiple members contribute
    */
   [[nodiscard]] std::optional<std::uint8_t> sole_contributor() const noexcept;
+
+  /**
+   * @brief Returns the largest member count among all entries in @c islands
+   *
+   * @return Maximum `entry.members.size()` across @c islands, or `0` if @c islands is empty
+   */
+  [[nodiscard]] std::size_t max_island_members() const noexcept;
+
+  /**
+   * @brief Classifies this plan into its @c union_schedule execution family
+   *
+   * @return Closed-set @c union_schedule matching this plan's island topology and contributor mask
+   */
+  [[nodiscard]] union_schedule schedule() const noexcept;
 };
+
+/**
+ * @brief Byte size and transfer chunk size of one input array, identical across every
+ *        @c union_member
+ */
+struct union_shape {
+  std::size_t bytes;        ///< Total array size in bytes; must be a multiple of 16 (may be 0)
+  std::size_t chunk_bytes;  ///< Caller target chunk size in bytes; non-zero multiple of 16.
+                            ///< @c plan_union_chunks may coalesce tiny chunks upward or subdivide
+                            ///< oversized chunks downward, falling back to this size if coalesced
+                            ///< staging memory is refused.
+
+  constexpr bool operator==(union_shape const&) const = default;
+};
+
+/**
+ * @brief One contiguous, 16-byte-aligned chunk of one input array
+ */
+struct union_chunk {
+  std::size_t array;   ///< 0-based index into @c union_request::shapes
+  std::size_t offset;  ///< Byte offset within @c array (multiple of 16)
+  std::size_t bytes;   ///< Non-zero chunk size in bytes (multiple of 16)
+
+  constexpr bool operator==(union_chunk const&) const = default;
+};
+
+/**
+ * @brief Normalized chunk schedule and staging slot sizing produced by @c plan_union_chunks
+ */
+struct union_chunk_plan {
+  std::vector<union_chunk> chunks;  ///< Contiguous per-array transfer chunks
+  std::size_t slot_bytes  = 0;      ///< Maximum @c union_chunk::bytes across @c chunks (0 if empty)
+  std::size_t total_bytes = 0;      ///< Sum of @c union_shape::bytes across all input shapes
+  bool coalesced          = false;  ///< True if any tiny-chunk large array was coalesced
+  bool subdivided         = false;  ///< True if any array was subdivided to improve striping
+
+  bool operator==(union_chunk_plan const&) const = default;
+};
+
+/**
+ * @brief Plans normalized internal transfer chunks for @c sirius::op::detail::unite
+ *
+ * Applies two automatic, deterministic chunk-size normalizations while preserving exact 16-byte
+ * alignment and contiguous per-array coverage:
+ * 1. **Coalescing:** When @p allow_coalesce is @c true and a non-empty shape has
+ *    `shape.chunk_bytes < 4 MiB` and `shape.bytes >= 8 MiB`, lifts its effective chunk size to
+ *    `min(8 MiB, shape.bytes)` and sets @c union_chunk_plan::coalesced to @c true. Callers can
+ *    re-run with `allow_coalesce = false` if staging memory refuses the larger coalesced slot.
+ * 2. **Subdivision:** If the resulting chunk count is less than `2 * max_island_members`,
+ *    `total_bytes >= 2 MiB`, and `(crosses_host || max_island_members >= 2)`, subdivides non-empty
+ *    shapes internally toward `2 * max_island_members` chunks down to a `1 MiB` floor (rounded up
+ *    to 16 bytes, never exceeding a non-coalesced shape's `chunk_bytes`) and sets
+ *    @c union_chunk_plan::subdivided to @c true whenever chunk count increases.
+ *
+ * @throw std::invalid_argument if any shape has `chunk_bytes == 0` or a byte/chunk size that is
+ *                              not a multiple of 16
+ * @throw std::overflow_error if the sum of @c union_shape::bytes overflows @c std::size_t
+ * @throw std::bad_alloc if the total chunk count overflows @c std::size_t or chunk storage cannot
+ *                       be allocated
+ *
+ * @param[in] shapes             Array sizes and caller chunk-size hints
+ * @param[in] max_island_members Largest member count across all islands in the active @c union_plan
+ * @param[in] crosses_host       Whether transfers cross pinned host memory
+ * @param[in] allow_coalesce     Whether tiny caller chunks on large arrays may be coalesced
+ * @return Normalized @c union_chunk_plan covering every non-empty array contiguously
+ */
+[[nodiscard]] union_chunk_plan plan_union_chunks(std::span<union_shape const> shapes,
+                                                 std::size_t max_island_members,
+                                                 bool crosses_host,
+                                                 bool allow_coalesce = true);
 
 }  // namespace sirius::op::detail
