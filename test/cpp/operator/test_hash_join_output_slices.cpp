@@ -20,6 +20,7 @@
 #include "op/join/output_slices.hpp"
 #include "op/join/probe_ranges.hpp"
 #include "operator_test_utils.hpp"
+#include "utils/ambient_device_resource.hpp"
 #include "utils/test_physical_operator.hpp"
 
 #include <cudf/dictionary/dictionary_column_view.hpp>
@@ -514,6 +515,88 @@ TEST_CASE("plan_output_slices counts the NULL row an unmatched outer-join row ga
   REQUIRE(slices.size() == 7);
   CHECK(slices.front() == 315);
   CHECK(slices.back() == 2048);
+}
+
+TEST_CASE("plan_output_slices takes no memory per output row for rows of one size",
+          "[hash_join_output_slices]")
+{
+  auto& space                        = *get_default_gpu_space();
+  auto const s                       = default_stream();
+  constexpr cudf::size_type num_rows = 1 << 20;
+  auto const batch =
+    make_numeric_batch<int64_t>(space, std::vector<int64_t>(num_rows, 7), cudf::type_id::INT64);
+  auto const table = sirius::get_cudf_table_view(*batch);
+  std::vector<cudf::size_type> rows(num_rows);
+  std::iota(rows.begin(), rows.end(), 0);
+  std::unique_ptr<rmm::device_uvector<cudf::size_type>> storage;
+  auto const map = device_map(rows, storage);
+  using ends     = std::vector<cudf::size_type>;
+
+  // Running totals would take eight bytes per output row, 8 MiB here.
+  sirius::test::ambient_device_resource ambient;
+  ambient.install();
+  SECTION("an output that fits one slice")
+  {
+    CHECK(sirius::op::join::plan_output_slices(table, &map, table, nullptr, 16 << 20, s) ==
+          ends{num_rows});
+  }
+  SECTION("an output cut into slices")
+  {
+    // Eight bytes per row: 131,072 rows fit in 1 MiB.
+    ends expected;
+    for (cudf::size_type end = 1 << 17; end <= num_rows; end += 1 << 17) {
+      expected.push_back(end);
+    }
+    CHECK(sirius::op::join::plan_output_slices(table, &map, table, nullptr, 1 << 20, s) ==
+          expected);
+  }
+  SECTION("a slice smaller than a row takes one row")
+  {
+    std::unique_ptr<rmm::device_uvector<cudf::size_type>> few_storage;
+    auto const few = device_map({0, 1, 2}, few_storage);
+    CHECK(sirius::op::join::plan_output_slices(table, &few, table, nullptr, 4, s) == ends{1, 2, 3});
+  }
+  CHECK(ambient.peak_bytes() < num_rows);
+}
+
+TEST_CASE("plan_output_slices cuts fixed-width rows of two sizes by their running totals",
+          "[hash_join_output_slices]")
+{
+  auto& space  = *get_default_gpu_space();
+  auto const s = default_stream();
+  auto const left_batch =
+    make_numeric_batch<int32_t>(space, std::vector<int32_t>(2048, 7), cudf::type_id::INT32);
+  auto const right_batch =
+    make_numeric_batch<int64_t>(space, std::vector<int64_t>(3, 1), cudf::type_id::INT64);
+  // The first 1,000 rows gather a BIGINT (12 bytes with the left side); the others gather its
+  // NULL row, which adds a validity bit (13 bytes).
+  constexpr cudf::size_type matched = 1000;
+  std::vector<cudf::size_type> left_rows(2048), right_rows(2048, INT_MIN);
+  std::iota(left_rows.begin(), left_rows.end(), 0);
+  for (cudf::size_type i = 0; i < matched; ++i) {
+    right_rows[i] = i % 3;
+  }
+  std::unique_ptr<rmm::device_uvector<cudf::size_type>> left_storage, right_storage;
+  auto const left_map  = device_map(left_rows, left_storage);
+  auto const right_map = device_map(right_rows, right_storage);
+
+  std::vector<cudf::size_type> expected;
+  int64_t slice_bytes = 0;
+  for (cudf::size_type i = 0; i < 2048; ++i) {
+    auto const row_bytes = i < matched ? 12 : 13;
+    if (slice_bytes + row_bytes > 4096) {
+      expected.push_back(i);
+      slice_bytes = 0;
+    }
+    slice_bytes += row_bytes;
+  }
+  expected.push_back(2048);
+  CHECK(sirius::op::join::plan_output_slices(sirius::get_cudf_table_view(*left_batch),
+                                             &left_map,
+                                             sirius::get_cudf_table_view(*right_batch),
+                                             &right_map,
+                                             4096,
+                                             s) == expected);
 }
 
 TEST_CASE("average_row_bytes counts a dictionary column by its codes", "[hash_join_probe_ranges]")

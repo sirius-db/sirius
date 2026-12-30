@@ -53,6 +53,9 @@ class ambient_device_resource {
   /** @brief Bytes allocated from this resource and not yet freed. */
   [[nodiscard]] std::int64_t allocated_bytes() const { return _stats.get_bytes_counter().value; }
 
+  /** @brief The most bytes this resource has had allocated at one time. */
+  [[nodiscard]] std::int64_t peak_bytes() const { return _stats.get_bytes_counter().peak; }
+
  private:
   rmm::mr::statistics_resource_adaptor _stats{
     ::cuda::mr::any_device_resource{rmm::mr::cuda_memory_resource{}}};
