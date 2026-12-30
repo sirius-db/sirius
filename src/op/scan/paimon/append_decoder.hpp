@@ -146,6 +146,7 @@ class decoded_group {
 #ifdef SIRIUS_PAIMON_DV
   std::vector<file_deletions> take_deletions() { return std::move(input->deletions); }
 #endif
+  cudf::size_type num_rows() const { return columns->num_rows(); }
   cudf::table_view view() const { return columns->view(); }
 
  private:

@@ -757,11 +757,23 @@ class scheduled_group final : public scan_info {
   }
   bool consumed() const noexcept { return taken_.test(); }
   append_group_identity identity() const noexcept { return identity_; }
+  void publish_raw_decoded_rows(cudf::size_type rows) const noexcept
+  {
+    raw_decoded_rows_.store(rows, std::memory_order_release);
+  }
+  std::optional<uint64_t> take_raw_decoded_rows() const noexcept
+  {
+    auto rows = raw_decoded_rows_.exchange(-1, std::memory_order_acquire);
+    if (rows < 0) return std::nullopt;
+    return static_cast<uint64_t>(rows);
+  }
 
  private:
   size_t host_, decoded_;
   const append_group_identity identity_;
   mutable std::atomic_flag taken_{};
+  // take() admits a single producer. A negative count is never a valid cuDF row count.
+  mutable std::atomic<cudf::size_type> raw_decoded_rows_{-1};
   mutable std::unique_ptr<prepared_group> value_;
 };
 
@@ -814,6 +826,13 @@ bool append_input_consumed(operator_data const* input) noexcept
 std::optional<append_group_identity> append_identity(scan_info const& input) noexcept
 {
   if (auto batch = dynamic_cast<scheduled_group const*>(&input)) return batch->identity();
+  return std::nullopt;
+}
+
+std::optional<uint64_t> take_raw_decoded_rows(scan_info const& input) noexcept
+{
+  if (auto batch = dynamic_cast<scheduled_group const*>(&input))
+    return batch->take_raw_decoded_rows();
   return std::nullopt;
 }
 
@@ -1325,7 +1344,10 @@ std::unique_ptr<decoded_group> decode_scheduled(scan_info const& input,
     group->start_group(group->lease);
     guard.lease = group->lease;
   }
-  return decode(std::move(group), stream, mr, stop);
+  auto result = decode(std::move(group), stream, mr, stop);
+  if (result->source().split->admission == append_split::eligibility::independent_append)
+    batch->publish_raw_decoded_rows(result->num_rows());
+  return result;
 }
 
 // Keep partial outputs and scalars under the same stream retirement guard

@@ -141,8 +141,10 @@ TEST_CASE("Paimon append resumes bounded groups without skipping files under pre
     REQUIRE(info.contract_id() == 42);
     REQUIRE_THROWS_AS(decode_scheduled(info, 42, 18, stream, mr, {}), std::invalid_argument);
     REQUIRE_THROWS_AS(decode_scheduled(info, 43, 17, stream, mr, {}), std::invalid_argument);
+    REQUIRE_FALSE(take_raw_decoded_rows(info));
     auto batch = decode_scheduled(info, 42, 17, stream, mr, {});
     REQUIRE_THROWS_AS(decode_scheduled(info, 42, 17, stream, mr, {}), std::logic_error);
+    REQUIRE(take_raw_decoded_rows(info).value() == append_identity(info).value().rows);
     input.reset();
     if (!first) REQUIRE(run.pressure.try_acquire_for(10s));
     REQUIRE(run.live.load() == 1);
@@ -158,6 +160,38 @@ TEST_CASE("Paimon append resumes bounded groups without skipping files under pre
   REQUIRE_FALSE(run.runner.completion.has_error());
   REQUIRE(run.out->connector->is_closed());
   REQUIRE(run.live.load() == 0);
+}
+
+TEST_CASE("Paimon scheduled RAW exposes exact reader rows once after decode",
+          "[scan][paimon_append][paimon_append_schedule]")
+{
+  fixture f;
+  f.write(3, "ZSTD", "i*2");
+  auto& file   = f.split->files.front();
+  file.mapping = {{f.split->fields[0], f.split->fields[0]},
+                  {f.split->fields[1], f.split->fields[1]}};
+  // Both keys fall inside the same row group's min/max. Only 2 occurs.
+  auto const key = GENERATE(1, 2);
+  CAPTURE(key);
+  file.pushdown_filter =
+    filter_node{filter_node::op::equal, 41, {{filter_literal::kind::bigint, key}}, {}};
+  scheduled_scan run;
+  run.start(f.limits, {f.split});
+  auto input       = run.next();
+  auto const& info = metadata(*input);
+  REQUIRE_FALSE(take_raw_decoded_rows(info));
+  rmm::cuda_stream stream;
+  auto batch = decode_scheduled(info, 42, 17, stream, cudf::get_current_device_resource_ref(), {});
+  stream.synchronize();
+  auto const expected = key == 2 ? 1 : 0;
+  REQUIRE(batch->view().num_rows() == expected);
+  batch.reset();
+  REQUIRE(append_identity(info).value().rows == 3);
+  REQUIRE(take_raw_decoded_rows(info).value() == static_cast<uint64_t>(expected));
+  REQUIRE_FALSE(take_raw_decoded_rows(info));
+  input.reset();
+  run.runner.finish();
+  REQUIRE_FALSE(run.runner.completion.has_error());
 }
 
 TEST_CASE("Paimon publishes only settled claims and releases held work on stop",
@@ -884,6 +918,7 @@ TEST_CASE("Paimon append retires a stopped job and late device failure before re
       detail::read_retirement_test_hooks hooks(detail::read_checkpoint::BATCH);
       REQUIRE_THROWS_AS(decode_scheduled(metadata(*input), 42, 17, stream, mr, {}),
                         rmm::out_of_memory);
+      REQUIRE_FALSE(take_raw_decoded_rows(metadata(*input)));
       REQUIRE(hooks.checkpoint_reached);
       run.runner.finish();
     }

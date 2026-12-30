@@ -835,7 +835,8 @@ TEST_CASE("Paimon DV pruning fits both mask allocations before scheduled decode"
   auto mr = cudf::get_current_device_resource_ref();
   rmm::mr::limiting_resource_adaptor cap{cuda::mr::any_resource<cuda::mr::device_accessible>{mr},
                                          grant.reduction_bytes};
-  auto decoded  = decode_scheduled(*step.batch, 42, 17, stream, mr, {}, split.get());
+  auto decoded = decode_scheduled(*step.batch, 42, 17, stream, mr, {}, split.get());
+  REQUIRE_FALSE(take_raw_decoded_rows(*step.batch));
   auto const& g = decoded->source();
   REQUIRE(g.charge.device_bytes == grant.device_bytes);
   REQUIRE(g.charge.reduction_bytes == grant.reduction_bytes);

@@ -23,6 +23,9 @@ struct append_group_identity {
   uint64_t execution_bytes{};
 };
 std::optional<append_group_identity> append_identity(scan_info const&) noexcept;
+// Independent RAW only. After successful scheduled decode, one delivery can
+// claim the actual reader count (including zero). Identity rows stay pre-filter.
+std::optional<uint64_t> take_raw_decoded_rows(scan_info const&) noexcept;
 std::unique_ptr<batch_coalescer> make_append_coalescer(size_t bytes);
 
 #ifdef SIRIUS_PAIMON_NATIVE_SCAN
