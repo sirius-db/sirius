@@ -6,6 +6,7 @@
 #include "op/scan/detail/read_retirement.hpp"
 #include "op/scan/paimon/append_packed_source.hpp"
 #include "op/scan/paimon/append_packing.hpp"
+#include "op/scan/paimon/append_trace.hpp"
 #include "op/scan/sirius_gpu_scan_operator.hpp"
 #include "op/sirius_physical_sort_key_sample.hpp"
 #include "op/sirius_physical_sort_sample.hpp"
@@ -25,12 +26,10 @@
 #include <rmm/cuda_device.hpp>
 
 #include <cucascade/memory/memory_space.hpp>
-#include <fcntl.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <bit>
-#include <cerrno>
 #include <cstdlib>
 #include <mutex>
 #include <sstream>
@@ -70,43 +69,6 @@ void finish_event(std::ostringstream& line)
   if (!line) throw std::runtime_error("Cannot format Paimon trace");
 }
 
-void write_records(char const* path, std::string_view remaining)
-{
-  if (remaining.empty()) return;
-  // Other scan and SQL workers append to the same local file. Retry EINTR,
-  // and only continue partial writes that ended cleanly on a record newline.
-  int fd;
-  do {
-    fd = ::open(path, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0600);
-  } while (fd < 0 && errno == EINTR);
-  if (fd < 0) throw std::system_error(errno, std::generic_category(), "Open Paimon trace");
-  int write_errno  = 0;
-  bool short_write = false;
-  while (!remaining.empty()) {
-    ssize_t bytes;
-    do {
-      bytes = ::write(fd, remaining.data(), remaining.size());
-    } while (bytes < 0 && errno == EINTR);
-    if (bytes < 0) {
-      write_errno = errno;
-      break;
-    }
-    auto const count = static_cast<size_t>(bytes);
-    if (count == 0 || (count < remaining.size() && remaining[count - 1] != '\n')) {
-      short_write = true;
-      break;
-    }
-    remaining.remove_prefix(count);
-  }
-  int const closed      = ::close(fd);
-  int const close_errno = closed < 0 ? errno : 0;
-  if (write_errno)
-    throw std::system_error(write_errno, std::generic_category(), "Write Paimon trace");
-  if (short_write) throw std::runtime_error("Short Paimon trace write");
-  if (closed < 0)
-    throw std::system_error(close_errno, std::generic_category(), "Close Paimon trace");
-}
-
 void write_event(char const* path, std::ostringstream& line)
 {
   finish_event(line);
@@ -123,7 +85,7 @@ void trace_path(std::ostringstream& line, std::string const& path)
   }
 }
 
-void trace_decode(prepared_group const& g,
+void trace_decode(decoded_group const& decoded,
                   uint64_t scan_id,
                   read_layout const* layout,
                   group_limits const& limits,
@@ -132,6 +94,7 @@ void trace_decode(prepared_group const& g,
 {
   auto path = std::getenv("SIRIUS_PAIMON_TRACE");
   if (!path || !*path) return;
+  auto const& g     = decoded.source();
   auto const& split = *g.split;
   SIRIUS_LOG_DEBUG(
     "Paimon scan {} unit {} granted host {} device {} accepted host {} d {} r {} p {} partition {}",
@@ -152,14 +115,20 @@ void trace_decode(prepared_group const& g,
          << split.snapshot_id << R"(,"split_index":)" << split.split_index << R"(,"file_index":)"
          << g.first_file + i << R"(,"rows":)" << g.file_rows(i) << R"(,"file_rows":)"
          << f.row_count;
-    if (!i && !g.row_groups) line << R"(,"device_read_bytes":0)";
-    // One group measurement, never multiply it by the number of files.
-    if (!i && g.metrics.device_read_bytes) {
+    // rows is per-file, before reader filtering. Selection and decode totals
+    // are per group, before any deletion vector or merge reduction.
+    if (!i) {
       auto const& m = g.metrics;
       using ns      = std::chrono::nanoseconds;
-      line << R"(,"device_read_bytes":)" << m.device_read_bytes << R"(,"device_read_wall_ns":)"
-           << std::chrono::duration_cast<ns>(m.joined - m.issued).count() << R"(,"decode_join_ns":)"
-           << std::chrono::duration_cast<ns>(m.retired - m.decode_begin).count();
+      line << R"(,"selected_rows":)" << g.selected_rows << R"(,"decoded_rows":)"
+           << decoded.view().num_rows();
+      if (!g.row_groups) line << R"(,"device_read_bytes":0)";
+      if (m.device_read_bytes)
+        line << R"(,"device_read_bytes":)" << m.device_read_bytes << R"(,"device_read_wall_ns":)"
+             << std::chrono::duration_cast<ns>(m.joined - m.issued).count();
+      if (m.decode_begin != parquet_read_metrics::clock::time_point{} && m.retired > m.decode_begin)
+        line << R"(,"decode_join_ns":)"
+             << std::chrono::duration_cast<ns>(m.retired - m.decode_begin).count();
     }
     if (!g.timings.empty()) {
       auto const& t     = g.timings.at(i);
@@ -859,7 +828,7 @@ class append_source final : public gpu_ingestible {
                                    expected,
                                    &running);
     trace_decode(
-      result->source(),
+      *result,
       scan_id_,
       layout_.get(),
       limits_,

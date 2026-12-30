@@ -53,6 +53,8 @@ struct filter_literal {
   bool operator==(filter_literal const&) const = default;
 };
 struct filter_node {
+  // Same recursion limit before SDK construction and after SDK rewriting.
+  static constexpr std::size_t max_depth = 32;
   enum class op : uint8_t {
     and_op,
     or_op,

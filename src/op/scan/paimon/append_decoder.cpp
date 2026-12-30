@@ -111,8 +111,8 @@ void check_schema(parquet_metadata const& proof, append_split const& split, file
   // Only the unchanged binding has an authoritative complete field list.
   // Historical readers must check the SDK's writer fields instead.
   bool const historical = input.schema_id != split.schema_id;
-  // The C++ writer stores the key once, in the value row. Only the validated
-  // unpartitioned MERGE projection can omit Java's extra _KEY_<name> column.
+  // The pinned Paimon C++ writer (cf6f98e9) stores the key once, in the value row. Only the
+  // validated unpartitioned MERGE projection can omit Java's extra _KEY_<name> column.
   bool const cpp_merge = !historical && split.admission == append_split::eligibility::merge &&
                          split.partition.empty() && input.mapping.size() == 4 && schema.size() == 5;
   if (!historical && !cpp_merge &&
@@ -268,38 +268,6 @@ std::optional<key_range_selection> select_groups(append_split const& split,
   return {};
 }
 
-struct chunk_int64_bounds {
-  int64_t low{0};
-  int64_t high{0};
-};
-
-std::optional<int64_t> decode_plain_int64(std::optional<std::vector<uint8_t>> const& bytes)
-{
-  if (!bytes || bytes->size() != sizeof(int64_t)) return std::nullopt;
-  int64_t val = 0;
-  std::memcpy(&val, bytes->data(), sizeof(val));
-  return val;
-}
-
-std::optional<chunk_int64_bounds> int64_stats_bounds(pq::FileMetaData const& metadata,
-                                                     pq::Statistics const& stats,
-                                                     size_t chunk_idx)
-{
-  auto pair = [](auto const& lo_b, auto const& hi_b) -> std::optional<chunk_int64_bounds> {
-    auto const lo = decode_plain_int64(lo_b);
-    auto const hi = decode_plain_int64(hi_b);
-    if (!lo || !hi || *lo > *hi) return std::nullopt;
-    return chunk_int64_bounds{*lo, *hi};
-  };
-  bool const type_ordered =
-    metadata.column_orders.has_value() && chunk_idx < metadata.column_orders->size() &&
-    (*metadata.column_orders)[chunk_idx].type == pq::ColumnOrder::TYPE_ORDER;
-  if (type_ordered) {
-    if (auto cur = pair(stats.min_value, stats.max_value)) return cur;
-  }
-  return pair(stats.min, stats.max);
-}
-
 // Map logical field_id -> 0-based physical Parquet leaf chunk index for INT64-stored columns.
 std::unordered_map<int32_t, size_t> build_physical_chunk_map(pq::FileMetaData const& metadata,
                                                              append_split const& split,
@@ -355,7 +323,7 @@ bool row_group_may_match(filter_node const& node,
   }
   // If every value in this chunk is NULL, no SQL value comparison can evaluate to TRUE.
   if (stats.null_count.has_value() && *stats.null_count == col.num_values) return false;
-  auto const bounds = int64_stats_bounds(metadata, stats, chunk_idx);
+  auto const bounds = chunk_bounds(metadata, rg, chunk_idx);
   if (!bounds) return true;
   auto const low  = bounds->low;
   auto const high = bounds->high;
@@ -522,7 +490,6 @@ std::unique_ptr<prepared_group> prepare_reserved(group_owner owner,
     bool const can_split = packed && keep != 0;
     bool fits = !can_split || (src.metadata->schema == sources.front().metadata->schema &&
                                f.pushdown_filter == files.front().pushdown_filter);
-    bool const same_schema = fits;
     if (t) {
       t->schema = now_ns() - start;
       start     = now_ns();
@@ -550,8 +517,16 @@ std::unique_ptr<prepared_group> prepare_reserved(group_owner owner,
       range ? select_groups(*split, *range, order, *src.metadata, options) : std::nullopt;
     bool const allow_filter_prune =
       f.pushdown_filter.has_value() && split->admission != append_split::eligibility::merge;
-    auto const chunk_map   = allow_filter_prune ? build_physical_chunk_map(*src.metadata, *split, f)
-                                                : std::unordered_map<int32_t, size_t>{};
+    auto const chunk_map = allow_filter_prune ? build_physical_chunk_map(*src.metadata, *split, f)
+                                              : std::unordered_map<int32_t, size_t>{};
+    // The schema is shared by every row group in a file. Cache membership
+    // only when more than one pass will use it.
+    std::vector<uint8_t> projected;
+    if (src.metadata->row_groups.size() > 1 && names.size() > 1) {
+      projected.reserve(src.metadata->schema.size() - 1);
+      for (size_t i = 1; i < src.metadata->schema.size(); ++i)
+        projected.push_back(std::ranges::find(names, src.metadata->schema[i].name) != names.end());
+    }
     size_t selected_cursor = 0;
     cudf::size_type index  = 0;
     for (auto const& rg : src.metadata->row_groups) {
@@ -579,7 +554,8 @@ std::unique_ptr<prepared_group> prepare_reserved(group_owner owner,
         if (direct)
           direct = std::cmp_equal(leaves[i], i + 1) && field.parent_idx == 0 &&
                    field.children_idx.empty() && rg.columns[i].schema_idx == leaves[i];
-        if (std::find(names.begin(), names.end(), field.name) != names.end()) {
+        if (projected.empty() ? std::ranges::find(names, field.name) != names.end()
+                              : projected[i]) {
           if (direct) {
             // cuDF 26.12 get_input_column_chunk_byte_ranges treats zero as no dictionary.
             // Leave unusual or invalid metadata to the reader after group admission.
@@ -594,6 +570,8 @@ std::unique_ptr<prepared_group> prepare_reserved(group_owner owner,
           if (col.total_uncompressed_size <= 0)
             throw std::invalid_argument("Invalid Paimon uncompressed chunk size");
           auto const bytes = static_cast<uint64_t>(col.total_uncompressed_size);
+          // Even after a workspace cut, finish validating the descriptor
+          // and every chunk. Corruption must not turn into a pressure retry.
           if (read && fits) {
             fits = admit_chunk(bytes, workspace_left, can_split);
             account_chunk(aligned_chunks, col.total_compressed_size);
@@ -620,7 +598,7 @@ std::unique_ptr<prepared_group> prepare_reserved(group_owner owner,
       throw std::runtime_error("Paimon row count mismatch");
     if (t) t->row_groups = now_ns() - start;
     if (!fits) {
-      shorten(same_schema ? "workspace" : "schema");
+      shorten("workspace");
       break;
     }
     domain->files.push_back({f.path, offset});
@@ -1232,8 +1210,9 @@ static gpu_ingestible::preparation_source make_source(
                                  first,
                                  end = first + charge.files,
                                  tail,
-                                 chunks = group->projected_chunks] {
-            progress->publish({index, first, end}, tail, chunks);
+                                 chunks     = group->projected_chunks,
+                                 schema_cut = std::string_view{group->shrink} == "schema"] {
+            progress->publish({index, first, end}, tail, chunks, schema_cut);
           };
         }
         if (!group->timings.empty()) {
@@ -1390,6 +1369,9 @@ cudf::ast::expression const* build_cudf_reader_filter(
   using lit_kind = filter_literal::kind;
   using ast_op   = cudf::ast::ast_operator;
   if (node.operation == op::and_op || node.operation == op::or_op) {
+    // An AND can retain useful siblings of an unsupported OR. Discard that
+    // entire OR before allocating its first scalar on the stream resource.
+    if (node.operation == op::or_op && !reader_literals(node, cols)) return nullptr;
     cudf::ast::expression const* acc = nullptr;
     // SQL TRUE OR NULL must survive the reader. A residual cannot recover lost rows.
     auto const comb = node.operation == op::and_op ? ast_op::LOGICAL_AND : ast_op::NULL_LOGICAL_OR;
@@ -1508,7 +1490,8 @@ std::unique_ptr<decoded_group> decode(std::unique_ptr<prepared_group> group,
       if (data.split->admission == append_split::eligibility::independent_append &&
           first_input_file.pushdown_filter.has_value()) {
         auto const filter_cols = build_reader_filter_columns(data, mapping);
-        if (!filter_cols.empty()) {
+        auto const literals    = reader_literals(*first_input_file.pushdown_filter, filter_cols);
+        if (literals && literals <= max_reader_literals) {
           if (!result->pending) result->pending = std::make_unique<decoded_group::assembly>();
           if (auto const* root =
                 build_cudf_reader_filter(*first_input_file.pushdown_filter,

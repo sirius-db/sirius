@@ -196,6 +196,7 @@ class append_progress {
 
   struct cursor {
     size_t index, first, end;
+    size_t retry_limit{SIZE_MAX};
   };
   std::optional<cursor> next(physical_inputs const& inputs)
   {
@@ -222,14 +223,15 @@ class append_progress {
       if (tails_.empty() || tails_.front().index != selected.index ||
           tails_.front().first != selected.first || tails_.front().end != selected.end)
         throw std::logic_error("Stale Paimon pack suffix");
-      tails_.front().first = end;
+      tails_.front().first       = end;
+      tails_.front().retry_limit = SIZE_MAX;
       if (end == selected.end) tails_.pop_front();
     }
     remaining_.subtract(grant);
     ++pending_;
   }
 
-  void publish(cursor from, workload tail, uint64_t chunks)
+  void publish(cursor from, workload tail, uint64_t chunks, bool schema_cut = false)
   {
     auto accepted = from.end - from.first - tail.files;
     std::lock_guard lock(mutex_);
@@ -237,6 +239,9 @@ class append_progress {
       throw std::logic_error("Invalid Paimon pack progress");
     from.first += accepted;
     if (tail.files) {
+      // Only the next claim on this suffix should back off. Other jobs may
+      // publish in between, and a schema boundary says nothing about capacity.
+      if (!schema_cut) from.retry_limit = accepted;
       tails_.push_back(from);
       remaining_.bytes += tail.bytes;
       remaining_.rows += tail.rows;
@@ -245,8 +250,8 @@ class append_progress {
     }
     --pending_;
     // Projected bytes already sum all row groups. Budget files against bytes per file.
-    chunks_    = std::max<uint64_t>(1, chunks / accepted + (chunks % accepted != 0));
-    shortened_ = from.first < from.end ? accepted : SIZE_MAX;
+    // A fully pruned group provides no sample of the cost of reading a file.
+    if (chunks) chunks_ = chunks / accepted + (chunks % accepted != 0);
   }
 
   bool finished(size_t count)
@@ -258,8 +263,8 @@ class append_progress {
   size_t forecast(uint64_t workspace, size_t files)
   {
     std::lock_guard lock(mutex_);
-    return std::max<uint64_t>(
-      1, std::min({workspace / chunks_, uint64_t(files), uint64_t(shortened_)}));
+    if (!tails_.empty()) files = std::min(files, tails_.front().retry_limit);
+    return std::max<uint64_t>(1, std::min(workspace / chunks_, uint64_t(files)));
   }
 
  private:
@@ -267,7 +272,6 @@ class append_progress {
   workload remaining_;
   std::deque<cursor> tails_;
   size_t next_{}, first_{}, pending_{};
-  size_t shortened_{SIZE_MAX};
   uint64_t chunks_{1};
 };
 

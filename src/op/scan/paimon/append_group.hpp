@@ -16,6 +16,11 @@
 #include <vector>
 
 namespace sirius::op::scan::paimon_parquet {
+// Only deterministic admission failures on valid inputs are replayable before execution.
+struct decode_capacity_error final : public std::length_error {
+  using std::length_error::length_error;
+};
+
 struct group_limits {
   // Run limit for MOR only. Independent reads use resource limits.
   std::size_t files;
@@ -54,16 +59,18 @@ struct group_size {
 
 // Validate the whole hint before statistics can discard rows. A SQL residual
 // cannot recover a match lost by pruning with a malformed branch of an OR.
-inline bool valid_filter(filter_node const& node, std::span<field const> fields)
+inline bool valid_filter(filter_node const& node, std::span<field const> fields, size_t depth = 0)
 {
+  if (depth > filter_node::max_depth) return false;
   using op   = filter_node::op;
   using kind = filter_literal::kind;
   // Only known operations can safely apply the all-NULL row group shortcut.
   if (node.operation > op::is_not_null) return false;
   if (node.operation == op::and_op || node.operation == op::or_op) {
     return node.literals.empty() && !node.children.empty() &&
-           std::ranges::all_of(node.children,
-                               [&](auto const& child) { return valid_filter(child, fields); });
+           std::ranges::all_of(node.children, [&](auto const& child) {
+             return valid_filter(child, fields, depth + 1);
+           });
   }
   auto const col = std::ranges::find(fields, node.field_id, &field::id);
   if (col == fields.end() || !node.children.empty()) return false;
@@ -76,6 +83,24 @@ inline bool valid_filter(filter_node const& node, std::span<field const> fields)
     return col->scale == 2 && ((lit.type == kind::decimal12 && col->precision == 12) ||
                                (lit.type == kind::decimal15 && col->precision == 15));
   });
+}
+
+// Only a validated hint reaches the reader. Bound the left-folded cuDF AST
+// and its device scalars to one full SQL IN list. Larger hints still get
+// footer pruning and the SQL residual. Zero means no safe reader predicate.
+inline constexpr size_t max_reader_literals = 64;
+inline size_t reader_literals(filter_node const& node, auto const& columns)
+{
+  using op = filter_node::op;
+  if (node.children.empty()) return columns.contains(node.field_id) ? node.literals.size() : 0;
+  size_t count = 0;
+  for (auto const& child : node.children) {
+    auto const n = reader_literals(child, columns);
+    if (!n && node.operation == op::or_op) return 0;
+    if (n > max_reader_literals - count) return max_reader_literals + 1;
+    count += n;
+  }
+  return count;
 }
 
 inline void validate(append_split const& split,
@@ -254,6 +279,8 @@ inline group_size next_group(std::span<file const> files,
   if ((merge && (dv || columns != 4)) || !columns || !limits.workspace_bytes ||
       !limits.footer_bytes_per_file)
     throw std::invalid_argument("Missing Paimon decode limits");
+  if (columns > INT32_MAX || limits.partition_columns > INT32_MAX)
+    throw std::length_error("Invalid Paimon projection width");
   group_size g{};
   uint64_t metadata = 0;
   auto scalars =
@@ -264,7 +291,7 @@ inline group_size next_group(std::span<file const> files,
             return std::holds_alternative<partition_value>(m.from);
           });
   for (auto const& f : files) {
-    if (f.row_count <= 0 || f.file_size <= 0)
+    if (f.row_count <= 0 || f.file_size <= 12)
       throw std::invalid_argument("Invalid file dimensions");
     // Never apply the first file's projection or typed constants to a
     // different layout. A shortened MERGE is rejected by whole_merge_group.
@@ -272,6 +299,8 @@ inline group_size next_group(std::span<file const> files,
     if (f.schema_id != files.front().schema_id || f.mapping != files.front().mapping ||
         (!merge && f.pushdown_filter != files.front().pushdown_filter))
       break;
+    if (!g.files && uint64_t(f.file_size) > UINT64_MAX - limits.workspace_bytes)
+      throw std::overflow_error("Paimon workspace grant overflow");
     if ((merge && g.files >= limits.files) ||
         (!merge && limits.handle_share && g.files >= limits.handle_share / 2) ||
         uint64_t(f.row_count) > std::numeric_limits<int32_t>::max() - g.rows ||
@@ -333,8 +362,8 @@ inline group_size next_group(std::span<file const> files,
     auto const total = base + partition;
     if (limits.grant_limit && total > limits.grant_limit) {
       if (g.files) break;
-      throw std::length_error("Paimon group needs " + std::to_string(total) +
-                              " device bytes, available " + std::to_string(limits.grant_limit));
+      throw decode_capacity_error("Paimon group needs " + std::to_string(total) +
+                                  " device bytes, available " + std::to_string(limits.grant_limit));
     }
     metadata += footer;
     g = {g.files + 1,
@@ -354,10 +383,10 @@ inline group_size next_group(std::span<file const> files,
       auto mask     = dv ? (uint64_t(f.row_count) + 7) / 8 : 0;
       if (mask > UINT64_MAX - bytes) throw std::overflow_error("Paimon host grant overflow");
       if (bytes + mask > limits.host_bytes)
-        throw std::length_error("Paimon file needs " + std::to_string(bytes + mask) +
-                                " host bytes, available " + std::to_string(limits.host_bytes));
+        throw decode_capacity_error("Paimon file needs " + std::to_string(bytes + mask) +
+                                    " host bytes, available " + std::to_string(limits.host_bytes));
     }
-    throw std::length_error("Paimon file exceeds decode budget");
+    throw decode_capacity_error("Paimon file exceeds decode budget");
   }
   return g;
 }

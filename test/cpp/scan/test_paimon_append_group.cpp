@@ -1,5 +1,6 @@
 // Copyright 2026, Sirius Contributors. SPDX-License-Identifier: Apache-2.0
 #include "op/scan/paimon/append_packing.hpp"
+#include "op/scan/paimon/append_trace.hpp"
 #include "op/scan/paimon/field_mapping.hpp"
 #ifdef SIRIUS_PAIMON_MOR
 #include "op/scan/paimon/merge_admission.hpp"
@@ -7,7 +8,12 @@
 
 #include <catch.hpp>
 
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <string>
+#include <unordered_set>
 
 namespace {
 using namespace sirius::op::scan::paimon_parquet;
@@ -19,6 +25,39 @@ append_split example()
           {{7, "price", 12, 2, true}, {1, "key", 0, 0, false}},
           {{"/p/a", 90, 17, 4}, {"/p/b", 110, 11, 4}, {"/p/c", 95, 19, 4}},
           append_split::eligibility::independent_append};
+}
+
+TEST_CASE("Paimon trace appends only to regular files", "[scan][paimon_append_host]")
+{
+  namespace fs = std::filesystem;
+  auto dir     = (fs::temp_directory_path() / "paimon-trace-XXXXXX").string();
+  REQUIRE(::mkdtemp(dir.data()));
+  struct cleanup {
+    fs::path path;
+    ~cleanup()
+    {
+      std::error_code ec;
+      fs::remove_all(path, ec);
+    }
+  } tmp{dir};
+  auto path = tmp.path / "records";
+  auto link = tmp.path / "link";
+  auto fifo = tmp.path / "fifo";
+  write_records(path.c_str(), "one\n");
+  write_records(path.c_str(), "two\nthree\n");
+  fs::create_symlink(path, link);
+  CHECK_THROWS_AS(write_records(link.c_str(), "extra\n"), std::system_error);
+  CHECK(fs::file_size(path) == 14);
+  std::ifstream file(path);
+  CHECK(std::string(std::istreambuf_iterator<char>(file), {}) == "one\ntwo\nthree\n");
+  CHECK_THROWS_AS(write_records("/dev/null", "extra\n"), std::system_error);
+  REQUIRE(::mkfifo(fifo.c_str(), 0600) == 0);
+  // With a reader open O_NONBLOCK alone is insufficient.
+  int const reader = ::open(fifo.c_str(), O_RDONLY | O_NONBLOCK);
+  REQUIRE(reader >= 0);
+  CHECK_THROWS_AS(write_records(fifo.c_str(), "extra\n"), std::system_error);
+  CHECK(::close(reader) == 0);
+  CHECK_THROWS_AS(write_records(fifo.c_str(), "extra\n"), std::system_error);
 }
 
 TEST_CASE("Paimon admission separates historical schemas with equal projections",
@@ -79,9 +118,35 @@ TEST_CASE("Paimon admission validates every branch before row group pruning",
   }
   hint = filter_node{op::less_than, 1, {{kind::bigint, 7}, {kind::bigint, 8}}, {}};
   CHECK_THROWS_AS(validate(s), std::invalid_argument);
+  hint = equal;
+  for (size_t depth = 0; depth < filter_node::max_depth; ++depth)
+    hint = filter_node{op::and_op, -1, {}, {*hint}};
+  REQUIRE_NOTHROW(validate(s));
+  hint = filter_node{op::or_op, -1, {}, {equal, *hint}};
+  CHECK_THROWS_AS(validate(s), std::invalid_argument);
   equal.operation = static_cast<op>(255);
   hint            = equal;
   CHECK_THROWS_AS(validate(s), std::invalid_argument);
+}
+
+TEST_CASE("Paimon budgets only translatable reader predicates before building device literals",
+          "[scan][paimon_append_host]")
+{
+  using op = filter_node::op;
+  std::unordered_set<int32_t> cols{1};
+  filter_node list{op::in_list, 1, {{filter_literal::kind::bigint, 1}}, {}};
+  filter_node either{op::or_op, -1, {}, {list, {op::is_null, 1, {}, {}}}};
+  CHECK(reader_literals(either, cols) == 0);
+  CHECK(reader_literals(filter_node{op::and_op, -1, {}, {list, either}}, cols) == 1);
+  either.children.back()          = list;
+  either.children.back().field_id = 2;
+  CHECK(reader_literals(either, cols) == 0);
+  cols.insert(2);
+  CHECK(reader_literals(either, cols) == 2);
+  list.literals.resize(max_reader_literals);
+  CHECK(reader_literals(list, cols) == max_reader_literals);
+  CHECK(reader_literals(filter_node{op::and_op, -1, {}, {list, either}}, cols) >
+        max_reader_literals);
 }
 
 TEST_CASE("Paimon rejects empty footer envelopes at admission",
@@ -597,14 +662,14 @@ TEST_CASE("Paimon MERGE never schedules a prefix or borrows the delivery grant",
                         (files.front().file_size - 12) + limits.footer_bytes_per_file;
     REQUIRE(charge().host_bytes == limits.host_bytes);
     --limits.host_bytes;
-    REQUIRE_THROWS_AS(charge(), std::length_error);
+    REQUIRE_THROWS_AS(charge(), decode_capacity_error);
     ++limits.host_bytes;
     REQUIRE(charge().files == files.size());
   }
   SECTION("one byte short")
   {
     --limits.device_bytes;
-    REQUIRE_THROWS_AS(charge(), std::length_error);
+    REQUIRE_THROWS_AS(charge(), decode_capacity_error);
     ++limits.device_bytes;
     REQUIRE(charge().reduction_bytes == workspace);
   }
@@ -617,12 +682,35 @@ TEST_CASE("Paimon MERGE never schedules a prefix or borrows the delivery grant",
     REQUIRE(partitioned.decode_bytes() == q.decode_bytes());
     REQUIRE(partitioned.reduction_bytes == q.reduction_bytes);
     --limits.device_bytes;
-    REQUIRE_THROWS_AS(charge(), std::length_error);
+    REQUIRE_THROWS_AS(charge(), decode_capacity_error);
   }
   SECTION("only one compressed input fits")
   {
     limits.compressed_bytes = 8 * mib;
-    REQUIRE_THROWS_AS(charge(), std::length_error);
+    REQUIRE_THROWS_AS(charge(), decode_capacity_error);
+  }
+  SECTION("bad descriptors take precedence over capacity")
+  {
+    limits.host_bytes = 1;
+    SECTION("missing physical size")
+    {
+      layout.decoded_bounds = true;
+      for (auto& f : layout.files) {
+        f.min_key.reset();
+        f.max_key.reset();
+      }
+    }
+    SECTION("ordinal") { layout.groups.front().runs.back().front() = 0; }
+    SECTION("file order") { std::swap(files.front(), files.back()); }
+    SECTION("schema") { ++files.back().schema_id; }
+    SECTION("size") { layout.files.back().file_size = files.back().file_size + 1; }
+    SECTION("mapping") { files.back().mapping = {{example().fields[0], example().fields[0]}}; }
+    REQUIRE_THROWS_AS(charge(), std::invalid_argument);
+  }
+  SECTION("delivery exceeds total grant")
+  {
+    limits.grant_limit = q.device_bytes - 1;
+    REQUIRE_THROWS_AS(charge(), decode_capacity_error);
   }
   SECTION("missing run")
   {
@@ -652,6 +740,46 @@ TEST_CASE("Paimon MERGE never schedules a prefix or borrows the delivery grant",
 }
 
 #endif
+TEST_CASE("Paimon only reports capacity for valid pre-execution grants",
+          "[scan][paimon_append_host]")
+{
+  auto files = example().files;
+  group_limits limits{3, 4096, 4096, 1 << 20, 32, 512};
+  for (bool dv : {false, true}) {
+    auto grant             = [&](group_limits l) { return next_group(files, 2, l, dv); };
+    auto constrained       = limits;
+    constrained.host_bytes = 1;
+    REQUIRE_THROWS_AS(grant(constrained), decode_capacity_error);
+    constrained                  = limits;
+    constrained.compressed_bytes = 1;
+    REQUIRE_THROWS_AS(grant(constrained), decode_capacity_error);
+    constrained             = limits;
+    constrained.grant_limit = 1;
+    REQUIRE_THROWS_AS(grant(constrained), decode_capacity_error);
+    constrained              = limits;
+    constrained.device_bytes = 1;
+    REQUIRE_THROWS_AS(grant(constrained), decode_capacity_error);
+    files.front().file_size = 12;
+    REQUIRE_THROWS_AS(grant(constrained), std::invalid_argument);
+    files.front().file_size = 90;
+  }
+  auto hard_error = [](auto run) {
+    try {
+      run();
+    } catch (decode_capacity_error const&) {
+      return false;
+    } catch (std::length_error const&) {
+      return true;
+    }
+    return false;
+  };
+  CHECK(hard_error([&] { next_group(files, SIZE_MAX, limits); }));
+  limits.workspace_bytes = UINT64_MAX;
+  CHECK_THROWS_AS(next_group(files, 2, limits), std::overflow_error);
+  uint64_t remaining = 0;
+  CHECK(hard_error([&] { admit_chunk(1, remaining, false); }));
+}
+
 TEST_CASE("Paimon DV reserves aligned window descriptors, mask and both copies",
           "[scan][paimon_append_host][paimon_dv]")
 {
@@ -688,7 +816,7 @@ TEST_CASE("Paimon rejects an oversized later file before the first grant",
     DYNAMIC_SECTION(name)
     {
       change();
-      REQUIRE_THROWS_AS(validate_input(splits, limits), std::length_error);
+      REQUIRE_THROWS_AS(validate_input(splits, limits), decode_capacity_error);
     }
   };
   reject("same split", [&] { split->files.back().file_size = 111; });
@@ -756,6 +884,27 @@ TEST_CASE("Paimon packs independent splits and resumes exactly once at a chunk b
   REQUIRE_FALSE(admit_chunk(1, remaining, true));
   REQUIRE_THROWS_AS(admit_chunk(1, remaining, false), std::length_error);
   auto work = [](size_t n) { return workload{90 * n, 17 * n, 0, n}; };
+  // A schema boundary does not predict workspace pressure.
+  {
+    append_progress progress(work(9));
+    progress.claimed({0, 0, 9}, work(9));
+    progress.publish({0, 0, 9}, work(8), 128, true);
+    CHECK(progress.forecast(1024, 8) == 8);
+  }
+  // Pruning and out-of-order completion preserve workspace feedback.
+  {
+    append_progress progress(work(9));
+    progress.claimed({0, 0, 9}, work(4));
+    progress.claimed({0, 4, 9}, work(4));
+    progress.publish({0, 0, 4}, work(3), 128);
+    progress.publish({0, 4, 8}, {}, 0);
+    CHECK(progress.forecast(1024, 8) == 1);
+    auto suffix = progress.next(reads).value();
+    progress.claimed(suffix, work(1));
+    CHECK(progress.forecast(256, 8) == 2);
+    progress.publish({0, 1, 2}, {}, 128);
+    CHECK(progress.forecast(1024, 8) == 8);
+  }
   append_progress progress(work(9));
   auto a = progress.next(reads).value();
   REQUIRE(progress.next(reads)->first == a.first);

@@ -52,6 +52,7 @@
 #include <functional>
 #include <future>
 #include <memory>
+#include <mutex>
 #include <regex>
 #include <source_location>
 #include <stdexcept>
@@ -482,31 +483,46 @@ TEST_CASE("teardown does not wait out the drain on a gate that never armed",
   CHECK(std::chrono::steady_clock::now() - before < std::chrono::milliseconds{150});
 }
 
-TEST_CASE("stop interrupts an idle-polling eager worker without waiting out 10 ms",
+namespace sirius::scan_manager {
+struct readahead_idle_test {
+  static void start(readahead_scan_manager& m, std::chrono::milliseconds wait)
+  {
+    m.start_with_idle_wait(prefetch_strategy::eager, wait);
+  }
+  static void await_park(readahead_scan_manager& m)
+  {
+    // idle_polls is incremented with this mutex held. Its next release
+    // means the worker has entered the wait, not just returned its ticket.
+    std::lock_guard lock(m._idle_mutex);
+  }
+};
+}  // namespace sirius::scan_manager
+
+TEST_CASE("stop interrupts a parked eager worker before its first idle timeout",
           "[scan_manager][readahead]")
 {
+  using sirius::scan_manager::readahead_idle_test;
   single_scan_query query;
   auto sm = make_event_publisher();
   readahead_scan_manager m{*sm, 4};
   m.prepare_for_query(query.get());
-  m.start();
 
-  // Wait until the worker has entered at least one idle poll on the open operator.
-  auto const wait_deadline = std::chrono::steady_clock::now() + std::chrono::seconds{2};
-  while (m.counters().idle_polls.load(std::memory_order_relaxed) == 0 &&
-         std::chrono::steady_clock::now() < wait_deadline) {
+  // Make the idle wait longer than the entire lifecycle watchdog so the
+  // worker cannot time out naturally while the test thread is descheduled.
+  constexpr auto watchdog = std::chrono::seconds{2};
+  auto const start        = std::chrono::steady_clock::now();
+  readahead_idle_test::start(m, 2 * watchdog);
+  while (!m.counters().idle_polls.load() && std::chrono::steady_clock::now() - start < watchdog)
     std::this_thread::yield();
-  }
-  REQUIRE(m.counters().idle_polls.load(std::memory_order_relaxed) >= 1);
-  // Let the worker enter wait_for(k_idle_wait) after releasing the gate ticket.
-  std::this_thread::sleep_for(std::chrono::microseconds{200});
-
+  REQUIRE(m.counters().idle_polls.load() == 1);
+  readahead_idle_test::await_park(m);
   auto const before = std::chrono::steady_clock::now();
   m.stop();
-  auto const elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
-    std::chrono::steady_clock::now() - before);
-  INFO("stop() elapsed_us=" << elapsed.count());
-  CHECK(elapsed < std::chrono::milliseconds{5});
+  auto const end = std::chrono::steady_clock::now();
+  INFO("stop() elapsed_us="
+       << std::chrono::duration_cast<std::chrono::microseconds>(end - before).count());
+  CHECK(end - start < watchdog);
+  CHECK(m.counters().idle_polls.load() == 1);
   CHECK_FALSE(m.is_running());
 }
 

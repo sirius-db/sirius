@@ -302,6 +302,82 @@ TEST_CASE("Paimon append prunes Parquet row groups and applies reader pushdown f
   }
 }
 
+TEST_CASE("Paimon filters physical INT64 decimals and retains residual NULL rows",
+          "[scan][paimon_append][paimon_decimal_filter]")
+{
+  using op   = filter_node::op;
+  using kind = filter_literal::kind;
+  fixture f;
+  auto const precision = GENERATE(12, 15);
+  auto const bulk      = GENERATE(false, true);
+  CAPTURE(precision, bulk);
+  f.split->fields.front().precision = precision;
+  auto path                         = (fs::path(f.dir) / "decimal.parquet").string();
+  // One all-NULL group, one constant group, and four rows straddling zero.
+  auto result = f.con.Query(
+    "COPY (SELECT i::BIGINT AS k, (CASE WHEN i<2048 THEN NULL WHEN i<4096 THEN -1.25 "
+    "WHEN i=4096 THEN NULL WHEN i=4097 THEN -1.25 WHEN i=4098 THEN 0.00 ELSE 9.99 END)::DECIMAL(" +
+    std::to_string(precision) + ",2) AS v FROM range(4100) t(i)) TO " +
+    duckdb::Value(path).ToSQLString() +
+    " (FORMAT PARQUET, ROW_GROUP_SIZE 2048, FIELD_IDS {k:41,v:11})");
+  if (result->HasError()) FAIL(result->GetError());
+  f.split->files.push_back({path, static_cast<int64_t>(fs::file_size(path)), 4100, 4});
+  auto ctx = sirius::test::make_test_local_ioctx();
+  sirius::io::bulk_read_registration registration;
+  if (bulk) registration = sirius::io::bulk_read_registration(*ctx);
+  rmm::cuda_stream stream;
+  auto check = [&](
+                 filter_node hint, std::vector<cudf::size_type> groups, std::vector<int64_t> tail) {
+    CAPTURE(hint.operation);
+    f.split->files.front().pushdown_filter = std::move(hint);
+    auto prepared                          = f.open(0, ctx);
+    REQUIRE(prefers_bulk_materialize(prepared->sources, prepared->options) == bulk);
+    auto const& src = prepared->sources.front();
+    REQUIRE(src.metadata->schema.at(2).type == cudf::io::parquet::Type::INT64);
+    REQUIRE(src.row_group_indices == groups);
+    std::vector<int64_t> keys;
+    for (auto g : groups) {
+      if (g == 2) continue;
+      for (int i = 0; i < 2048; ++i)
+        keys.push_back(g * 2048 + i);
+    }
+    REQUIRE(prepared->selected_rows == keys.size() + 4);
+    keys.insert(keys.end(), tail.begin(), tail.end());
+    auto batch = decode(std::move(prepared), stream, cudf::get_current_device_resource_ref(), {});
+    auto view  = batch->view();
+    REQUIRE(download_required_int64(view.column(1)) == keys);
+    auto col = view.column(0);
+    REQUIRE(col.type() == cudf::data_type(cudf::type_id::DECIMAL64, -2));
+    auto cents = download<int64_t>(col.head(), keys.size());
+    std::vector<cudf::bitmask_type> mask;
+    if (col.nullable())
+      mask = download<cudf::bitmask_type>(col.null_mask(), (keys.size() + 31) / 32);
+    for (size_t i = 0; i < keys.size(); ++i) {
+      auto k     = keys[i];
+      bool valid = mask.empty() || ((mask[i / 32] >> (i % 32)) & 1);
+      if (valid != (k >= 2048 && k != 4096)) FAIL("Incorrect decimal validity at " << k);
+      if (valid && cents[i] != (k == 4099 ? 999 : k == 4098 ? 0 : -125))
+        FAIL("Incorrect unscaled decimal at " << k);
+    }
+  };
+  auto type = precision == 12 ? kind::decimal12 : kind::decimal15;
+  filter_literal lo{type, -125}, hi{type, 999};
+  check({op::equal, 11, {lo}, {}}, {1, 2}, {4097});
+  check({op::not_equal, 11, {lo}, {}}, {2}, {4098, 4099});
+  check({op::less_than, 11, {{type, 0}}, {}}, {1, 2}, {4097});
+  check({op::less_or_equal, 11, {lo}, {}}, {1, 2}, {4097});
+  check({op::greater_or_equal, 11, {hi}, {}}, {2}, {4099});
+  check({op::in_list, 11, {lo, hi}, {}}, {1, 2}, {4097, 4099});
+  check({op::not_in_list, 11, {lo, hi}, {}}, {2}, {4098});
+  // NULL tests are footer-only. The SQL residual must still see the entire mixed group.
+  filter_node nulls{op::is_null, 11, {}, {}};
+  check(nulls, {0, 2}, {4096, 4097, 4098, 4099});
+  check({op::is_not_null, 11, {}, {}}, {1, 2}, {4096, 4097, 4098, 4099});
+  check(
+    {op::or_op, -1, {}, {{op::not_equal, 11, {lo}, {}}, nulls}}, {0, 2}, {4096, 4097, 4098, 4099});
+  CHECK(f.lease.expired());
+}
+
 TEST_CASE("Paimon reader preserves SQL truth for nullable cross-column OR",
           "[scan][paimon_append][paimon_nullable_or]")
 {
@@ -350,6 +426,9 @@ TEST_CASE("Paimon reader preserves SQL truth for nullable cross-column OR",
   filter_node either{op::or_op, -1, {}, {a, b}};
   CHECK(read(either) == std::vector<int64_t>{0, 1, 5, 7});
   CHECK(read(filter_node{op::or_op, -1, {}, {b, a}}) == std::vector<int64_t>{0, 1, 5, 7});
+  a.operation = op::in_list;
+  a.literals.push_back({filter_literal::kind::bigint, 99});
+  CHECK(read(filter_node{op::or_op, -1, {}, {a, b}}) == std::vector<int64_t>{0, 1, 5, 7});
   filter_node tail{op::greater_than, 0, {{filter_literal::kind::bigint, 0}}, {}};
   CHECK(read(filter_node{op::and_op, -1, {}, {tail, either}}) == std::vector<int64_t>{1, 5, 7});
   CHECK(f.lease.expired());
@@ -370,6 +449,12 @@ TEST_CASE("Paimon append reads the name-bound fixed decimal fixture only with ex
   }
   REQUIRE_THROWS_AS(f.open(), std::invalid_argument);
   f.split->binding = append_split::mapping::same_schema_names;
+  // FLBA statistics and reader literals cannot be interpreted as signed INT64.
+  // Even a nonmatching file must reach the SQL residual.
+  if (GENERATE(false, true))
+    for (auto& file : f.split->files)
+      file.pushdown_filter =
+        filter_node{filter_node::op::equal, 1, {{filter_literal::kind::decimal12, 1000}}, {}};
   rmm::cuda_stream stream;
   auto ctx = sirius::test::make_test_local_ioctx();
   sirius::io::bulk_read_registration registration;
@@ -378,6 +463,10 @@ TEST_CASE("Paimon append reads the name-bound fixed decimal fixture only with ex
   CAPTURE(prepare_bulk, decode_bulk);
   if (prepare_bulk) registration = sirius::io::bulk_read_registration(*ctx);
   auto group = f.open(0, ctx);
+  for (auto const& src : group->sources) {
+    REQUIRE(src.metadata->schema.at(2).type == cudf::io::parquet::Type::FIXED_LEN_BYTE_ARRAY);
+    REQUIRE(src.row_group_indices == std::vector<cudf::size_type>{0});
+  }
   REQUIRE(prefers_bulk_materialize(group->sources, group->options) == prepare_bulk);
   if (!decode_bulk)
     registration.reset();
@@ -467,6 +556,38 @@ void publish_chunk_metadata(cucascade::io::datasource& source,
                                                          proof.original_logical_annotations,
                                                          proof.built_for_identity,
                                                          proof.original_required_fields)));
+}
+
+TEST_CASE("Paimon predicates only trust current INT64 statistics with type order",
+          "[scan][paimon_append][paimon_chunk_bounds]")
+{
+  namespace pq = cudf::io::parquet;
+  fixture f;
+  f.write(5000, "ZSTD", "i");
+  auto ctx    = sirius::test::make_test_local_ioctx();
+  auto seed   = f.open(0, ctx);
+  auto source = seed->sources.front().datasource;
+  auto proof  = std::dynamic_pointer_cast<sirius::op::scan::parquet_metadata>(source->metadata());
+  REQUIRE(proof);
+  auto meta   = std::make_shared<pq::FileMetaData>(*proof->file_metadata());
+  auto& stats = meta->row_groups.front().columns.front().meta_data.statistics;
+  REQUIRE(stats.max.has_value());
+  REQUIRE(stats.min.has_value());
+  REQUIRE(stats.min_value.has_value());
+  stats.max_value = stats.min_value;
+  REQUIRE(meta->column_orders.has_value());
+  REQUIRE(meta->column_orders->at(0).type == pq::ColumnOrder::TYPE_ORDER);
+  std::vector<cudf::size_type> expected{0};
+  SECTION("type order") { expected.clear(); }
+  SECTION("no order") { meta->column_orders.reset(); }
+  SECTION("undefined order") { meta->column_orders->at(0).type = pq::ColumnOrder::UNDEFINED; }
+  publish_chunk_metadata(*source, *proof, meta);
+  seed.reset();
+  f.split->files.front().pushdown_filter =
+    filter_node{filter_node::op::equal, 41, {{filter_literal::kind::bigint, 1000}}, {}};
+  auto prepared = f.open(0, ctx);
+  REQUIRE(prepared->sources.at(0).metadata.get() == meta.get());
+  CHECK(prepared->sources.at(0).row_group_indices == expected);
 }
 
 TEST_CASE("Paimon projected chunks stay between the leading magic and the serialized footer",

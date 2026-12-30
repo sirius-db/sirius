@@ -416,7 +416,9 @@ class readahead_scan_manager : public std::enable_shared_from_this<readahead_sca
   void notify_work_available() noexcept;
 
   /// Fill speculative capacity; abandon a candidate after bounded eviction attempts.
-  void worker_loop(const std::stop_token& st);
+  friend struct readahead_idle_test;
+  void start_with_idle_wait(prefetch_strategy strategy, std::chrono::milliseconds idle_wait);
+  void worker_loop(const std::stop_token& st, std::chrono::milliseconds idle_wait);
 
   prefetch_strategy _strategy{prefetch_strategy::eager};
 };
