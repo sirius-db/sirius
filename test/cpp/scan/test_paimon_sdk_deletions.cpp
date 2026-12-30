@@ -128,6 +128,11 @@ TEST_CASE("Paimon descriptor distinguishes missing decisions from a file with no
   REQUIRE(plan->GetReadType() == descriptor::ReadType::RAW_FILE);
   auto const& files = plan->Files();
   REQUIRE(files.size() == 3);
+  // Snapshot 6 supersedes all four original rows. Verify the SDK decision
+  // separately: a packed byte of 0x0f alone cannot distinguish NONE from EXCLUDE.
+  auto deleted = take(files.front().ReadRowSelection());
+  CHECK(deleted.type == paimon::RowSelection::Type::NONE);
+  CHECK_FALSE(deleted.bitmap.has_value());
   auto a         = files[0].FileMeta().file_path;
   auto b         = files[1].FileMeta().file_path;
   auto c         = files[2].FileMeta().file_path;

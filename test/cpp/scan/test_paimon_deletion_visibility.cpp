@@ -1,6 +1,6 @@
 /* Copyright 2026, Sirius Contributors. SPDX-License-Identifier: Apache-2.0 */
 #include "op/scan/detail/read_retirement.hpp"
-#include "op/scan/paimon/deletion_visibility.hpp"
+#include "op/scan/paimon/deletion_mask_plan.hpp"
 #if defined(SIRIUS_PAIMON_SPLIT_DESCRIPTOR)
 #include "op/scan/paimon/sdk_row_selection.hpp"
 #endif
@@ -153,6 +153,10 @@ TEST_CASE("Paimon deletion vectors require a decision for each original file",
     CHECK(dv::pack_selection(selection_input{type::NONE, std::nullopt}, 11, 2, noop) ==
           bitmap{0xff, 0x07});
 
+    CHECK(dv::pack_selection(make(type::INCLUDE, {}), 5, 1, noop) == bitmap{0x1f});
+    CHECK(dv::pack_selection(make(type::EXCLUDE, {0, 1, 2, 3, 4}), 5, 1, noop) == bitmap{0x1f});
+    CHECK_THROWS_AS(dv::pack_selection(make(type::EXCLUDE, {0, 1, 2, 3, 5}), 5, 1, noop),
+                    std::invalid_argument);
     CHECK_FALSE(dv::pack_selection(make(type::EXCLUDE, {}), 10, 0, noop));
     CHECK_THROWS_AS(dv::pack_selection(make(type::EXCLUDE, {0}, 0), 10, 2, noop),
                     std::invalid_argument);
@@ -216,6 +220,31 @@ TEST_CASE("Paimon deletion vectors require a decision for each original file",
 TEST_CASE("Paimon charges only selected deletion bytes across disjoint batches",
           "[scan][paimon_dv][paimon_dv_host]")
 {
+  // Two hits share each byte. Skip the following byte and decode in reverse
+  // physical order, with a second file at the front of the output.
+  constexpr int64_t windows = 1024;
+  std::vector<file_deletions> fragmented{{{"first", 16 * windows}, bitmap(2 * windows, 0x81)},
+                                         {{"second", 1}, bitmap{1}}};
+  std::vector<lineage_domain::file_run> runs{{1, 0, 1}};
+  for (auto i = windows; i > 0; --i) {
+    runs.push_back({0, 16 * (i - 1) + 7, 1});
+    runs.push_back({0, 16 * (i - 1), 1});
+  }
+  auto plan = dv::plan_masks(original(fragmented, runs), 2 * windows + 1, fragmented, {});
+  REQUIRE(plan.windows.size() == windows + 1);
+  REQUIRE(plan.runs.size() == runs.size());
+  CHECK(plan.runs.front().bit == 8 * windows);
+  auto const& bits = std::get<bitmap>(fragmented.front().mask);
+  for (int64_t i = 0; i < windows; ++i) {
+    REQUIRE(plan.windows[i].size() == 1);
+    REQUIRE(plan.windows[i].data() == bits.data() + 2 * i);
+    REQUIRE(plan.runs[2 * i + 1].bit == 8 * (windows - i - 1) + 7);
+    REQUIRE(plan.runs[2 * i + 2].bit == 8 * (windows - i - 1));
+  }
+  runs.back().first = 7;
+  CHECK_THROWS_AS(measure_deletion_masks(original(fragmented, runs), 2 * windows + 1, fragmented),
+                  std::invalid_argument);
+
   std::vector<file_deletions> files{{{"large", 100000000}, bitmap(12500000, 0x55)}};
   std::size_t total = 0;
   for (int64_t first = 0; first < 100000000; first += 1000000) {
@@ -412,12 +441,8 @@ TEST_CASE("Paimon deletion vectors keep nullable payloads aligned across thread 
   CHECK(actual[1] == 1255);
   CHECK(actual[3] == 1257);
 
-  // Verify high-survival 1M-row compaction under tight limiting_resource_adaptor caps on both
-  // explicit mr (rounded mask + exact surviving output bytes, zero CUB scratch margin) and
-  // cudf::get_current_device_resource_ref() (bounded transient stream-compaction scratch).
-  constexpr int64_t large_rows        = 1 << 20;
-  constexpr std::size_t scratch_bound = 16ULL << 20;
-  auto const round256                 = [](std::size_t n) { return ((n + 255) / 256) * 256; };
+  // Cap the explicit allocations separately from cuDF's default-MR scratch.
+  auto const round256 = [](std::size_t n) { return ((n + 255) / 256) * 256; };
   struct default_mr_guard {
     cuda::mr::any_resource<cuda::mr::device_accessible> previous;
     explicit default_mr_guard(rmm::device_async_resource_ref replacement)
@@ -426,17 +451,18 @@ TEST_CASE("Paimon deletion vectors keep nullable payloads aligned across thread 
     }
     ~default_mr_guard() { (void)cudf::set_current_device_resource(std::move(previous)); }
   };
-  values large_host(large_rows);
-  std::iota(large_host.begin(), large_host.end(), int64_t{0});
-  for (uint8_t pattern : {uint8_t{0x01}, uint8_t{0x00}}) {
-    CAPTURE(pattern);
-    bitmap large_bits(large_rows / 8, pattern);
+  auto check_peak = [&](int64_t large_rows, uint8_t pattern, std::size_t scratch_bound) {
+    CAPTURE(large_rows, pattern);
+    values large_host(large_rows);
+    std::iota(large_host.begin(), large_host.end(), int64_t{0});
+    bitmap large_bits((large_rows + 7) / 8, pattern);
     large_bits.front() = 0x01;
     std::vector<file_deletions> large_files{
       {{"large_nullable", large_rows}, std::move(large_bits)}};
-    auto large_pos           = original(large_files, {{0, 0, large_rows}});
-    auto large_budget        = measure_deletion_masks(large_pos, large_rows, large_files);
-    auto const expected_rows = pattern == 0x01 ? (large_rows / 8) * 7 : (large_rows - 1);
+    auto large_pos    = original(large_files, {{0, 0, large_rows}});
+    auto large_budget = measure_deletion_masks(large_pos, large_rows, large_files);
+    auto const expected_rows =
+      pattern == 0x01 ? large_rows - (large_rows + 7) / 8 : (large_rows - 1);
     auto const mask_cap =
       round256(large_budget.device - large_rows) + round256(static_cast<std::size_t>(large_rows));
     auto const out_cap = round256(static_cast<std::size_t>(expected_rows) * sizeof(int64_t)) +
@@ -444,7 +470,8 @@ TEST_CASE("Paimon deletion vectors keep nullable payloads aligned across thread 
     auto col = gpu.upload_column(large_host);
     col->set_null_mask(
       cudf::create_null_mask(large_rows, cudf::mask_state::ALL_VALID, gpu.stream, gpu.mr), 1);
-    cudf::set_null_mask(col->mutable_view().null_mask(), 1, 2, false, gpu.stream);
+    auto null_row = large_rows == 1 ? 0 : 1;
+    cudf::set_null_mask(col->mutable_view().null_mask(), null_row, null_row + 1, false, gpu.stream);
     gpu.stream.synchronize();
     std::vector<std::unique_ptr<cudf::column>> large_cols;
     large_cols.push_back(std::move(col));
@@ -475,7 +502,7 @@ TEST_CASE("Paimon deletion vectors keep nullable payloads aligned across thread 
       auto compacted = apply_deletion_vectors(
         std::move(large_in), large_pos, large_files, large_budget, gpu.stream, capped_mr);
       REQUIRE(compacted.num_rows() == expected_rows);
-      CHECK(compacted.column(0).null_count() == 1);
+      CHECK(compacted.column(0).null_count() == (expected_rows ? 1 : 0));
       // Both mask allocations must coexist with the output on the explicit resource.
       // The caps alone would allow either mask to migrate to the default resource.
       auto const output_bytes = expected_rows * sizeof(int64_t) + (expected_rows + 7) / 8;
@@ -489,7 +516,15 @@ TEST_CASE("Paimon deletion vectors keep nullable payloads aligned across thread 
     gpu.stream.synchronize();
     CHECK(cap.get_allocated_bytes() == 0);
     CHECK(scratch_cap.get_allocated_bytes() == 0);
-  }
+  };
+  // Independent limits from the RAW DV grant: for 1/7/33 rows the INT32
+  // gather map and padded CUB state take 1 + 6 units. At 257 rows the
+  // rounded 16 B/row allowance dominates. Exercise both sides of the bound.
+  for (auto rows : {1, 7, 33})
+    check_peak(rows, 0, 7 * 256);
+  check_peak(257, 0, 17 * 256);
+  for (uint8_t pattern : {uint8_t{0x01}, uint8_t{0x00}})
+    check_peak(1 << 20, pattern, 16ULL << 20);
 }
 
 TEST_CASE("Paimon deletion vectors use file positions across skipped groups and mixed files",
