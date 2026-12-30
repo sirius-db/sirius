@@ -35,11 +35,11 @@ inline group_size whole_merge_group(std::span<file const> files,
   // Decode key, sequence, kind and value. Only key and value are delivered.
   charge.delivery_bytes  = 2 * decoded_column_bytes(charge.rows);
   charge.reduction_bytes = workspace;
-  auto const remaining   = limits.device_bytes - charge.device_bytes;
-  if (charge.delivery_bytes > remaining ||
-      charge.reduction_bytes > remaining - charge.delivery_bytes)
+  auto const total       = __uint128_t{charge.device_bytes} + charge.delivery_bytes + workspace;
+  if (total > UINT64_MAX) throw std::overflow_error("Paimon MERGE grant overflow");
+  if (total > limits.device_bytes)
     throw decode_capacity_error("Paimon MERGE workspace exceeds budget");
-  charge.device_bytes += charge.reduction_bytes + charge.delivery_bytes;
+  charge.device_bytes = static_cast<uint64_t>(total);
   if (limits.grant_limit && charge.device_bytes > limits.grant_limit)
     throw decode_capacity_error("Paimon MERGE needs " + std::to_string(charge.device_bytes) +
                                 " device bytes, available " + std::to_string(limits.grant_limit));

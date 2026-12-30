@@ -197,6 +197,7 @@ class append_progress {
   struct cursor {
     size_t index, first, end;
     size_t retry_limit{SIZE_MAX};
+    size_t width() const { return std::min(end - first, retry_limit); }
   };
   std::optional<cursor> next(physical_inputs const& inputs)
   {
@@ -263,7 +264,6 @@ class append_progress {
   size_t forecast(uint64_t workspace, size_t files)
   {
     std::lock_guard lock(mutex_);
-    if (!tails_.empty()) files = std::min(files, tails_.front().retry_limit);
     return std::max<uint64_t>(1, std::min(workspace / chunks_, uint64_t(files)));
   }
 

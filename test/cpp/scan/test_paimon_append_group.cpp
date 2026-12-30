@@ -776,6 +776,11 @@ TEST_CASE("Paimon only reports capacity for valid pre-execution grants",
   CHECK(hard_error([&] { next_group(files, SIZE_MAX, limits); }));
   limits.workspace_bytes = UINT64_MAX;
   CHECK_THROWS_AS(next_group(files, 2, limits), std::overflow_error);
+  limits.workspace_bytes -= files.front().file_size;
+  limits.device_bytes = UINT64_MAX;
+  CHECK_THROWS_AS(next_group(files, 2, limits), std::overflow_error);
+  limits.workspace_bytes -= 2 * decoded_column_bytes(files.front().row_count);
+  CHECK_THROWS_AS(next_group(files, 2, limits, true), std::overflow_error);
   uint64_t remaining = 0;
   CHECK(hard_error([&] { admit_chunk(1, remaining, false); }));
 }
@@ -889,17 +894,19 @@ TEST_CASE("Paimon packs independent splits and resumes exactly once at a chunk b
     append_progress progress(work(9));
     progress.claimed({0, 0, 9}, work(9));
     progress.publish({0, 0, 9}, work(8), 128, true);
-    CHECK(progress.forecast(1024, 8) == 8);
+    CHECK(progress.next(reads)->width() == 8);
   }
   // Pruning and out-of-order completion preserve workspace feedback.
   {
     append_progress progress(work(9));
     progress.claimed({0, 0, 9}, work(4));
-    progress.claimed({0, 4, 9}, work(4));
+    progress.claimed({0, 4, 9}, work(2));
+    auto fresh = progress.next(reads).value();
     progress.publish({0, 0, 4}, work(3), 128);
-    progress.publish({0, 4, 8}, {}, 0);
-    CHECK(progress.forecast(1024, 8) == 1);
+    progress.publish({0, 4, 6}, {}, 0);
+    CHECK(progress.forecast(1024, fresh.width()) == 3);
     auto suffix = progress.next(reads).value();
+    CHECK(suffix.width() == 1);
     progress.claimed(suffix, work(1));
     CHECK(progress.forecast(256, 8) == 2);
     progress.publish({0, 1, 2}, {}, 128);

@@ -453,6 +453,50 @@ TEST_CASE("Paimon retries only before taking the scheduled MOR input",
     REQUIRE(calls == 1);
     REQUIRE(storage.expired());
   }
+  SECTION("capacity in an earlier split cannot hide a malformed later descriptor")
+  {
+    auto second = std::make_shared<append_split>(*split);
+    ++second->split_index;
+    for (auto& file : second->files)
+      file.path += ".other";
+    auto const bad       = GENERATE(false, true);
+    auto const run_limit = GENERATE(false, true);
+    CAPTURE(bad, run_limit);
+    if (run_limit) limits.files = 1;
+    limits.device_bytes = 1;
+    size_t calls        = 0;
+    auto bind           = [&] {
+      return make_append_source(
+        {split, second},
+        42,
+        17,
+        limits,
+        [](group_size const&) { return std::make_shared<int>(); },
+        [](auto) {},
+        [](std::string_view) { return sirius::test::make_test_local_ioctx(); },
+        {.merge =
+           [&](size_t i) {
+             ++calls;
+             auto result = layout(0);
+             if (i) {
+               for (size_t j = 0; j < result.files.size(); ++j)
+                 result.files[j].path = second->files[j].path;
+               if (bad) result.groups.front().runs.back().front() = 0;
+             }
+             return result;
+           }},
+        budget);
+    };
+    if (bad) {
+      REQUIRE_THROWS_AS(bind(), std::invalid_argument);
+    } else if (run_limit) {
+      REQUIRE_THROWS_AS(bind(), merge_capacity_error);
+    } else {
+      REQUIRE_THROWS_AS(bind(), decode_capacity_error);
+    }
+    CHECK(calls == 2);
+    CHECK(storage.expired());
+  }
   SECTION("two complete MOR groups can be claimed before either worker finishes")
   {
     auto second = std::make_shared<append_split>(*split);

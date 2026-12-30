@@ -44,6 +44,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <numeric>
 #include <system_error>
 #include <utility>
@@ -905,6 +906,13 @@ static gpu_ingestible::preparation_source make_source(
   if (splits.empty() || !splits.front()) throw std::invalid_argument("Missing Paimon input");
   auto const route  = splits.front()->admission;
   uint64_t resident = 0;
+#ifdef SIRIUS_PAIMON_DV
+  if ((route == append_split::eligibility::raw_dv) != bool(keyed.read))
+    throw std::invalid_argument("Mismatched Paimon DV reader");
+#else
+  if (route == append_split::eligibility::raw_dv)
+    throw std::invalid_argument("Native Paimon DV disabled");
+#endif
 #ifdef SIRIUS_PAIMON_MOR
   std::shared_ptr<layout_slot[]> layouts;
   if ((route == append_split::eligibility::merge) != bool(keyed.merge))
@@ -929,27 +937,31 @@ static gpu_ingestible::preparation_source make_source(
       layout_allocator<layout_slot>{std::move(backing), storage}, splits.size());
     resident = storage;
     planned.reserve(splits.size());
+    // Layouts come from descriptors already in the plan. A capacity refusal
+    // must not mask an invalid later descriptor. Keep the first refusal and
+    // finish this same pass under the existing resident grant, without I/O.
+    std::exception_ptr capacity;
     for (size_t i = 0; i < splits.size(); ++i) {
-      auto const& layout = layouts[i].emplace(keyed.merge(i));
-      auto const bytes   = merge_layout_host_bytes(layout);
-      if (bytes < sizeof(merge_layout) || bytes > merge_layout_host_bound(*splits[i]))
-        throw std::length_error("Paimon layout exceeded its bound");
-      resident += bytes - sizeof(merge_layout);
-      planned.push_back(whole_merge_group(splits[i]->files, layout, limits));
+      try {
+        auto const& layout = layouts[i].emplace(keyed.merge(i));
+        auto const bytes   = merge_layout_host_bytes(layout);
+        if (bytes < sizeof(merge_layout) || bytes > merge_layout_host_bound(*splits[i]))
+          throw std::length_error("Paimon layout exceeded its bound");
+        resident += bytes - sizeof(merge_layout);
+        planned.push_back(whole_merge_group(splits[i]->files, layout, limits));
+      } catch (merge_capacity_error const&) {
+        if (!capacity) capacity = std::current_exception();
+      } catch (decode_capacity_error const&) {
+        if (!capacity) capacity = std::current_exception();
+      }
     }
+    if (capacity) std::rethrow_exception(capacity);
     keyed.merge = {};
   } else
 #endif
   {
     if (!layout) planned = validate_input(splits, limits);
   }
-#ifdef SIRIUS_PAIMON_DV
-  if ((route == append_split::eligibility::raw_dv) != bool(keyed.read))
-    throw std::invalid_argument("Mismatched Paimon DV reader");
-#else
-  if (route == append_split::eligibility::raw_dv)
-    throw std::invalid_argument("Native Paimon DV disabled");
-#endif
   workload total;
   if (layout) {
     if (!packed || !hooks.available || !limits.execution_slots || !limits.preparation_depth ||
@@ -1079,7 +1091,7 @@ static gpu_ingestible::preparation_source make_source(
     group_capacity snapshot{};
     group_size charge{};
     if (progress) {
-      auto files = std::span<file const>{split->files}.subspan(first, pending->end - first);
+      auto files = std::span<file const>{split->files}.subspan(first, pending->width());
       if (layout) {
         snapshot = available();
         charge   = choose_group(*split, files, first, limits, snapshot, *layout, *progress);

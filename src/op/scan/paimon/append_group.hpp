@@ -299,8 +299,6 @@ inline group_size next_group(std::span<file const> files,
     if (f.schema_id != files.front().schema_id || f.mapping != files.front().mapping ||
         (!merge && f.pushdown_filter != files.front().pushdown_filter))
       break;
-    if (!g.files && uint64_t(f.file_size) > UINT64_MAX - limits.workspace_bytes)
-      throw std::overflow_error("Paimon workspace grant overflow");
     if ((merge && g.files >= limits.files) ||
         (!merge && limits.handle_share && g.files >= limits.handle_share / 2) ||
         uint64_t(f.row_count) > std::numeric_limits<int32_t>::max() - g.rows ||
@@ -315,51 +313,32 @@ inline group_size next_group(std::span<file const> files,
     // later supplies a no-deletions decision for this file.
     auto bitmap = g.bitmap_bytes + (dv ? (uint64_t(f.row_count) + 7) / 8 : 0);
     auto footer = footer_allowance(f, limits);
-    if (bytes > limits.host_bytes || bitmap > limits.host_bytes - bytes ||
-        metadata > limits.host_bytes - bytes - bitmap ||
-        footer > limits.host_bytes - bytes - bitmap - metadata || bytes > limits.device_bytes ||
-        limits.workspace_bytes > limits.device_bytes - bytes ||
-        narrow > limits.device_bytes - bytes - limits.workspace_bytes ||
-        columns - size_t(merge) >
-          (limits.device_bytes - bytes - limits.workspace_bytes - narrow) / per_column)
-      break;
-    auto decode_bytes =
-      bytes + limits.workspace_bytes + narrow + (columns - size_t(merge)) * per_column;
-    // Mapped RAW broadcasts partition values before visibility. Output and
-    // masks are included above. Account for each scalar's value and validity.
-    auto scalar_bytes = 2 * rounded_device_bytes(1);
-    if (uint64_t(scalars) > (limits.device_bytes - decode_bytes) / scalar_bytes) break;
-    decode_bytes += scalars * scalar_bytes;
-    // The final release() copies the visible view into the pipeline allocator
-    // while the decoded and filtered tables are both live. Leave room for both
-    // the filtered output and that copy, even if every row survives.
-    auto delivery      = merge ? 0 : columns * per_column;
-    auto remaining     = limits.device_bytes - decode_bytes;
-    uint64_t reduction = 0;
-    if (dv) {
-      // Unknown hits at admission. W is bounded by the full packed bitmap.
-      // One 16-byte run per full file shares the upload. BOOL8 is separate.
-      // apply_deletion_vectors charges only selected windows, zero on no hits.
-      // `reduction` bounds explicit `mr` buffers; cuDF's transient O(rows)
-      // stream-compaction scratch (`dv_compaction_scratch_bytes(rows)`) uses
-      // the default stream resource, reusing `limits.workspace_bytes` +
-      // retired `compressed_bytes` inside the task's stream reservation.
-      auto masks = dv_mask_bound(bitmap, g.files + 1, rows);
-      if (masks > remaining || delivery > (remaining - masks) / 2) break;
-      reduction = masks + delivery;
+    // Calculate the full charge before comparing it with a configured limit.
+    // An unrepresentable grant is an arithmetic error, not a capacity refusal.
+    // With INT32 rows and widths even all column products fit in 128 bits.
+    auto const host         = __uint128_t{bytes} + bitmap + metadata + footer;
+    auto const scalar_bytes = 2 * rounded_device_bytes(1);
+    auto const decode       = __uint128_t{bytes} + limits.workspace_bytes + narrow +
+                        __uint128_t{per_column} * (columns - size_t(merge)) +
+                        __uint128_t{scalar_bytes} * scalars;
+    // release() copies into the pipeline while the filtered table is still live.
+    // MERGE adds its own two-column delivery and reducer in whole_merge_group.
+    auto const copy = merge ? 0 : __uint128_t{per_column} * columns;
+    // DV reserves separate upload and BOOL8 allocations plus the filtered copy.
+    // Stream-compaction scratch uses workspace and retired compressed bytes.
+    auto const reduce   = dv ? dv_mask_bound(bitmap, g.files + 1, rows) + copy : 0;
+    auto const parts    = __uint128_t{partition_column_bytes(rows)} * limits.partition_columns;
+    auto const required = decode + reduce + copy + parts;
+    if (host > UINT64_MAX || required > UINT64_MAX) {
+      // Independent reads may still split at the previous file.
+      if (!merge && g.files) break;
+      throw std::overflow_error("Paimon group grant overflow");
     }
-    if (delivery > UINT64_MAX - decode_bytes - reduction)
-      throw std::overflow_error("Paimon delivery grant overflow");
-    // One scalar (value + validity), its broadcast column and the pipeline
-    // copy. Keep this separate from both the decoder and DV/MOR workspace.
-    auto base          = decode_bytes + reduction + delivery;
-    auto per_partition = partition_column_bytes(rows);
-    if (limits.partition_columns &&
-        (base > limits.device_bytes ||
-         limits.partition_columns > (limits.device_bytes - base) / per_partition))
+    // The legacy RAW cap covers decode alone. grant_limit covers all live buffers.
+    if (host > limits.host_bytes || decode > limits.device_bytes ||
+        ((dv || limits.partition_columns) && required > limits.device_bytes))
       break;
-    auto partition   = limits.partition_columns * per_partition;
-    auto const total = base + partition;
+    auto const total = static_cast<uint64_t>(required);
     if (limits.grant_limit && total > limits.grant_limit) {
       if (g.files) break;
       throw decode_capacity_error("Paimon group needs " + std::to_string(total) +
@@ -369,12 +348,12 @@ inline group_size next_group(std::span<file const> files,
     g = {g.files + 1,
          rows,
          bytes,
-         bytes + bitmap + metadata,
+         static_cast<uint64_t>(host),
          total,
          bitmap,
-         delivery,
-         reduction,
-         partition};
+         static_cast<uint64_t>(copy),
+         static_cast<uint64_t>(reduce),
+         static_cast<uint64_t>(parts)};
   }
   if (!g.files && !files.empty()) {
     if (!merge) {
