@@ -83,7 +83,7 @@ void check_scan_trace(std::filesystem::path const& path,
 {
   using namespace duckdb_yyjson;
   struct group {
-    uint64_t files = 0;
+    uint64_t files = 0, file_rows = 0, selected = 0;
     std::optional<uint64_t> decoded, reduced, consumed;
   };
   std::map<std::array<uint64_t, 5>, group> groups;
@@ -91,8 +91,7 @@ void check_scan_trace(std::filesystem::path const& path,
   uint64_t planned = 0;
   std::set<std::pair<uint64_t, uint64_t>> files;
   std::set<uint64_t> batches;
-  uint64_t selected = 0;
-  bool complete     = false;
+  bool complete = false;
   std::ifstream input(path);
   REQUIRE(input.good());
   for (std::string line; std::getline(input, line);) {
@@ -156,12 +155,12 @@ void check_scan_trace(std::filesystem::path const& path,
       REQUIRE_FALSE(item.empty());
       CHECK(text("path") == item.mapped());
       ++g.files;
+      g.file_rows += number("rows");
       if (index == first) {
-        g.decoded    = number("decoded_rows");
-        auto const n = number("selected_rows");
-        REQUIRE(*g.decoded <= n);
-        if (!filtered_selection) CHECK(*g.decoded == n);
-        selected += n;
+        g.decoded  = number("decoded_rows");
+        g.selected = number("selected_rows");
+        REQUIRE(*g.decoded <= g.selected);
+        if (!filtered_selection) CHECK(*g.decoded == g.selected);
       }
     } else if (event == "visibility" || event == "merge") {
       REQUIRE(event == reduction);
@@ -193,16 +192,18 @@ void check_scan_trace(std::filesystem::path const& path,
   REQUIRE(complete);
   CHECK(files.size() == planned);
   CHECK(inventory.empty());
-  if (filtered_selection) CHECK(selected == *filtered_selection);
-  uint64_t delivered = 0;
+  uint64_t selected = 0, delivered = 0;
   for (auto const& [key, g] : groups) {
     CHECK(g.files == key.back());
+    CHECK(g.file_rows == g.selected);
+    selected += g.selected;
     REQUIRE(g.decoded);
     REQUIRE(g.consumed);
     if (!reduction.empty()) REQUIRE(g.reduced);
     CHECK(*g.consumed == g.reduced.value_or(*g.decoded));
     delivered += *g.consumed;
   }
+  if (filtered_selection) CHECK(selected == *filtered_selection);
   CHECK((reduction.empty() ? delivered == rows : delivered >= rows));
 }
 #endif
