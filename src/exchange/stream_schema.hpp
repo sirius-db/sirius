@@ -36,6 +36,12 @@ class logical_type;
 namespace sirius::exchange {
 struct batch_header;
 
+/// Only unplanned, low-level transport rounds may reuse their ids after EOS.
+[[nodiscard]] inline bool has_plan(stream_binding const& binding)
+{
+  return binding.schema != stream_binding{}.schema;
+}
+
 /// Static plans cover all workers. A gather has one partition, even if its target
 /// is not worker zero. An empty logical span describes a physical collective.
 struct stream_schema {
@@ -69,7 +75,10 @@ class stream_schemas {
                                         worker_t world,
                                         batch_header const* header = nullptr,
                                         bool positioned            = false);
+  void check_local(stream_id stream, cudf::table_view const& table);
+  void completed(stream_id stream, worker_t from);
   void observe(stream_id stream,
+               worker_t from,
                worker_t self,
                stream_binding binding,
                batch_header const* header,
@@ -84,6 +93,8 @@ class stream_schemas {
     std::optional<stream_schema> declared;
     std::vector<cudf::data_type> first;
     std::vector<std::optional<cudf::data_type>> second;
+    // Indexed by validated physical sender, independent of partition count.
+    std::vector<bool> completed;
     bool received   = false;
     bool positioned = false;
   };

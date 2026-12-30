@@ -85,7 +85,14 @@ alternate carriers, gather target and ordering mode. Batch null masks may vary. 
 checks physical columns too. Before a local declaration exists it remembers the binding and
 observed carriers, including the binding of an empty end. Declaration checks them before
 attach replays any events. A mismatch fails that query. The unplanned low-level API uses a
-reserved zero fingerprint. It cannot match a planned exchange.
+reserved zero fingerprint. It cannot match a planned exchange. Self-delivery checks the same
+physical types using a read-only view and still hands over the original batch.
+
+For a planned route, the sender rejects further sends and ends after close. The receiver
+remembers completion separately for each sender until retirement. It marks a route complete
+only after delivering the promised number of batches, so an early end does not block late
+frames of those batches. A later duplicate end or extra batch fails that query. The unplanned
+transport API can start another round with the same id once both ends have finished.
 
 - `outgoing_batch` holds a GPU batch read-only, so it cannot spill mid-send. It copies a sliced
   table first, and copies any stream range into a frame with one batched copy.

@@ -175,6 +175,7 @@ class nixl_fabric : public fabric {
     bool hello{false};
     std::uint32_t limit{};
     bool route_ready{};
+    bool capacity_posted{};
     bool capacity_seen{};
     bool acknowledged{};
     bool probes_done{};

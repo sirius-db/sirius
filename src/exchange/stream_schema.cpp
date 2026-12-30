@@ -20,6 +20,8 @@
 #include "helper/logical_type.hpp"
 #include "sirius/exception.hpp"
 
+#include <cudf/table/table_view.hpp>
+
 #define XXH_INLINE_ALL
 #include <xxhash.h>
 
@@ -124,6 +126,7 @@ void check(bool ok, stream_id stream)
 
 void stream_schemas::declare(stream_id stream, worker_t self, stream_schema schema)
 {
+  check(has_plan(schema.binding), stream);
   std::lock_guard lock{_mutex};
   auto [it, added] = _entries.try_emplace(stream);
   auto& e          = it->second;
@@ -160,7 +163,30 @@ stream_binding stream_schemas::outgoing(
   return schema.binding;
 }
 
+void stream_schemas::check_local(stream_id stream, cudf::table_view const& table)
+{
+  std::lock_guard lock{_mutex};
+  auto const it = _entries.find(stream);
+  check(it != _entries.end() && it->second.declared.has_value(), stream);
+  auto const& schema = *it->second.declared;
+  check(schema.columns.size() == static_cast<std::size_t>(table.num_columns()), stream);
+  for (cudf::size_type i = 0; i < table.num_columns(); ++i) {
+    check(schema.accepts(i, table.column(i).type()), stream);
+  }
+}
+
+void stream_schemas::completed(stream_id stream, worker_t from)
+{
+  std::lock_guard lock{_mutex};
+  auto const it = _entries.find(stream);
+  if (it == _entries.end() || !has_plan(it->second.binding)) { return; }
+  auto& done = it->second.completed;
+  if (from >= done.size()) { done.resize(std::size_t{from} + 1); }
+  done[from] = true;
+}
+
 void stream_schemas::observe(stream_id stream,
+                             worker_t from,
                              worker_t self,
                              stream_binding binding,
                              batch_header const* header,
@@ -176,6 +202,10 @@ void stream_schemas::observe(stream_id stream,
   auto& e          = it->second;
   if (added) { e.binding = binding; }
   check(e.binding == binding, stream);
+  if (from < e.completed.size() && e.completed[from]) {
+    throw invalid_input_exception(
+      "exchange: worker {} sent a notification after end of stream {}", from, stream);
+  }
   e.received = true;
   if (e.declared) {
     auto const& schema = *e.declared;
@@ -187,7 +217,7 @@ void stream_schemas::observe(stream_id stream,
   // A continuation can precede both the header and the local plan. An ordered
   // gather may still use send order when its input supplies no positions.
   e.positioned |= positioned;
-  if (!header || binding.schema == stream_binding{}.schema) { return; }
+  if (!header || !has_plan(binding)) { return; }
   auto const n = header->columns.size();
   if (e.first.empty()) {
     if (n > (1u << 20) - _early_columns) {

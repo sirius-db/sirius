@@ -20,6 +20,7 @@
 
 #include "catch.hpp"
 #include "exchange/messages.hpp"
+#include "exchange/protocol.hpp"
 #include "exchange/service_test_utils.hpp"
 #include "exchange/stream_schema.hpp"
 #include "exchange/wire.hpp"
@@ -468,6 +469,108 @@ TEST_CASE("a transport failure still replays what was held before it, then tells
   c[0].detach(trigger);
 }
 
+TEST_CASE("a planned local send checks carriers before consuming the position",
+          "[exchange][protocol][operators]")
+{
+  using namespace sirius::exchange;
+  services c(2);
+  auto const id    = make_stream_id(48, 3);
+  auto const types = std::array{cudf::data_type{cudf::type_id::INT64}};
+  c[0].declare_stream(id, describe_stream(2, types, {}, {}, 0, true));
+  auto receiver = std::make_shared<recorder>();
+  c[0].attach(id, receiver);
+  CHECK_THROWS_AS(c[0].send(id, 0, gpu_batch(sample_table(5)), true, 42),
+                  sirius::invalid_input_exception);
+  auto const wrong    = make_stream_id(48, 6);
+  auto const floating = std::array{cudf::data_type{cudf::type_id::FLOAT64}};
+  c[0].declare_stream(wrong, describe_stream(2, floating));
+  CHECK_THROWS_AS(c[0].send(wrong, 0, key_batch(10)), sirius::invalid_input_exception);
+  auto good = key_batch(10);
+  CHECK_NOTHROW(c[0].send(id, 0, good, true, 42));
+  auto const events = receiver->snapshot();
+  REQUIRE(events.size() == 1);
+  CHECK(events.front().data == good);
+  CHECK(events.front().number == 42);
+}
+
+TEST_CASE("a planned sender cannot reopen a closed route", "[exchange][protocol][operators]")
+{
+  using namespace sirius::exchange;
+  services c(2);
+  auto const id    = make_stream_id(48, 4);
+  auto const types = std::array{cudf::data_type{cudf::type_id::INT64}};
+  c[0].declare_stream(id, describe_stream(2, types));
+  auto const to = GENERATE(worker_t{0}, worker_t{1});
+  CHECK_THROWS_AS(c[0].send(id, to, nullptr), sirius::invalid_input_exception);
+  c[0].close(id, to);
+  CHECK_THROWS_AS(c[0].close(id, to), sirius::invalid_input_exception);
+  CHECK_THROWS_AS(c[0].send(id, to, key_batch(10)), sirius::invalid_input_exception);
+  CHECK_THROWS_AS(c[0].send(id, to, key_batch(10, 0)), sirius::invalid_input_exception);
+  CHECK_NOTHROW(c[0].send(id, 1 - to, key_batch(20)));
+  CHECK_NOTHROW(c[0].close(id, 1 - to));
+}
+
+TEST_CASE("a planned end can arrive before the last promised batch",
+          "[exchange][protocol][operators]")
+{
+  using namespace sirius::exchange;
+  services c(2);
+  auto const id     = make_stream_id(48, 7);
+  auto const types  = std::array{cudf::data_type{cudf::type_id::INT64}};
+  auto const schema = describe_stream(2, types);
+  c[0].declare_stream(id, schema);
+  c[1].declare_stream(id, schema);
+  auto receiver = std::make_shared<recorder>();
+  c[0].attach(id, receiver);
+  c.hub.deliver(0,
+                {1, protocol::encode(protocol::end{stream_key_of(id, 1, 0), 1, schema.binding})});
+  c[1].send(id, 0, key_batch(42));
+  auto const events = receiver->wait_for(2);
+  CHECK(events.front().what == kind::batch);
+  CHECK(events.back().what == kind::end);
+}
+
+TEST_CASE("a completed planned sender stays closed until retirement",
+          "[exchange][protocol][operators]")
+{
+  using namespace sirius::exchange;
+  services c(3);
+  auto const id     = make_stream_id(48, 5);
+  auto const other  = make_stream_id(49, 5);
+  auto const types  = std::array{cudf::data_type{cudf::type_id::INT64}};
+  auto const schema = describe_stream(3, types);
+  auto receiver     = std::make_shared<recorder>();
+  auto const closed = protocol::end{stream_key_of(id, 1, 0), 0, schema.binding};
+  auto const early  = GENERATE(false, true);
+  if (!early) { c[0].declare_stream(id, schema); }
+  c.hub.deliver(0, {1, protocol::encode(closed)});
+  // An unrelated end confirms that the engine has processed the first one.
+  auto barrier = std::make_shared<recorder>();
+  c[0].attach(other, barrier);
+  c.hub.deliver(0, {1, protocol::encode(protocol::end{stream_key_of(other, 1, 0), 0, {3, {}}})});
+  REQUIRE(barrier->wait_for(1).front().what == kind::end);
+  if (early) { c[0].declare_stream(id, schema); }
+  c[0].attach(id, receiver);
+  REQUIRE(receiver->wait_for(1).front().what == kind::end);
+  c[2].declare_stream(id, schema);
+  c[2].send(id, 0, key_batch(42));
+  c[2].close(id, 0);
+  auto events = receiver->wait_for(3);
+  REQUIRE(events[1].what == kind::batch);
+  REQUIRE(events[2].what == kind::end);
+  SECTION("the same empty end arrives again") { c.hub.deliver(0, {1, protocol::encode(closed)}); }
+  SECTION("data follows the empty end")
+  {
+    c[1].declare_stream(id, schema);
+    c[1].send(id, 0, key_batch(7));
+  }
+  events = receiver->wait_for(4);
+  CHECK(events.back().what == kind::error);
+  CHECK_THAT(events.back().message, Catch::Matchers::ContainsSubstring("after end"));
+  c[2].close(other, 0);
+  CHECK(barrier->wait_for(2).back().what == kind::end);
+}
+
 TEST_CASE("declared streams check logical types and empty ends without failing other queries",
           "[exchange][protocol][operators]")
 {
@@ -586,7 +689,7 @@ TEST_CASE("retiring a query keeps bindings for its attached receivers until deta
   bindings.reap([&](stream_id s) { return s != id; });
   CHECK(bindings.outgoing(id, 1, 2) == schema.binding);
   CHECK(bindings.outgoing(other, 1, 2) != schema.binding);
-  CHECK_THROWS(bindings.observe(id, 1, stream_binding{2, {}}, nullptr));
+  CHECK_THROWS(bindings.observe(id, 0, 1, stream_binding{2, {}}, nullptr));
   bindings.retire(9, 9);
   bindings.reap([](stream_id) { return true; });
   CHECK(bindings.outgoing(id, 1, 2) != schema.binding);
@@ -602,33 +705,40 @@ TEST_CASE("the correct fingerprint cannot authorize the wrong physical payload",
   auto const schema = describe_stream(2, types, {}, {}, 1);
   batch_header header;
   header.columns.emplace_back().type_id = static_cast<std::int32_t>(cudf::type_id::FLOAT64);
+  SECTION("the zero binding belongs to the unplanned API")
+  {
+    auto unplanned           = schema;
+    unplanned.binding.schema = {};
+    CHECK_THROWS_AS(bindings.declare(id, 1, unplanned), sirius::invalid_input_exception);
+    CHECK_NOTHROW(bindings.declare(id, 1, schema));
+  }
   SECTION("data before planning")
   {
-    bindings.observe(id, 1, schema.binding, &header);
+    bindings.observe(id, 0, 1, schema.binding, &header);
     CHECK_THROWS(bindings.declare(id, 1, schema));
   }
   SECTION("data after planning")
   {
     bindings.declare(id, 1, schema);
-    CHECK_THROWS(bindings.observe(id, 1, schema.binding, &header));
+    CHECK_THROWS(bindings.observe(id, 0, 1, schema.binding, &header));
     CHECK_THROWS(bindings.outgoing(id, 1, 2, &header));
   }
   SECTION("a continuation with a position arrives before an unordered plan")
   {
-    bindings.observe(id, 1, schema.binding, nullptr, true);
+    bindings.observe(id, 0, 1, schema.binding, nullptr, true);
     CHECK_THROWS(bindings.declare(id, 1, schema));
   }
   SECTION("positions require an ordered declaration")
   {
     bindings.declare(id, 1, schema);
-    CHECK_THROWS(bindings.observe(id, 1, schema.binding, nullptr, true));
+    CHECK_THROWS(bindings.observe(id, 0, 1, schema.binding, nullptr, true));
     auto const ordered = describe_stream(2, types, {}, {}, 1, true);
     bindings.declare(id + 1, 1, ordered);
-    CHECK_NOTHROW(bindings.observe(id + 1, 1, ordered.binding, nullptr, true));
+    CHECK_NOTHROW(bindings.observe(id + 1, 0, 1, ordered.binding, nullptr, true));
   }
   SECTION("a non-target worker cannot receive an early end")
   {
-    bindings.observe(id, 0, schema.binding, nullptr);
+    bindings.observe(id, 1, 0, schema.binding, nullptr);
     CHECK_THROWS(bindings.declare(id, 0, schema));
   }
 }

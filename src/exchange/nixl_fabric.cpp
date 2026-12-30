@@ -1275,7 +1275,8 @@ void nixl_fabric::take(worker_t from, std::string const& agent, std::string body
     return;
   }
   if (body.front() == capacity_ack) {
-    if (!_checking_capacity || p.acknowledged || agent != p.agent || body.size() != 1) {
+    if (!_checking_capacity || !p.capacity_posted || p.acknowledged || agent != p.agent ||
+        body.size() != 1) {
       throw invalid_input_exception("exchange NIXL: invalid notification acknowledgement");
     }
     p.acknowledged = true;
@@ -1365,8 +1366,8 @@ void nixl_fabric::check_capacity(std::chrono::steady_clock::time_point deadline)
   // connection, including peers which reached this worker ahead of us.
   for (worker_t r = 0; r < world_size(); ++r) {
     if (r == _worker) { continue; }
-    auto const& p = _peers[r];
-    bool posted   = false;
+    auto& p      = _peers[r];
+    auto& posted = p.capacity_posted;
     std::optional<std::uint64_t> pending;
     while (!posted || pending || !p.capacity_seen || !p.acknowledged) {
       if (!posted && (_worker < r || p.capacity_seen)) {
@@ -1508,7 +1509,8 @@ std::uint64_t nixl_fabric::write(
 double nixl_fabric::timed_write(worker_t peer, std::size_t dst, std::size_t bytes)
 {
   auto const& p = _peers.at(peer);
-  if (host_staged(peer) || bytes > _send.bytes() || dst + bytes > p.recv_bytes) {
+  if (host_staged(peer) || bytes > _send.bytes() || bytes > p.recv_bytes ||
+      dst > p.recv_bytes - bytes) {
     throw sirius::invalid_input_exception(
       "exchange NIXL: a timed {}-byte write to {} of worker {} is not possible", bytes, dst, peer);
   }

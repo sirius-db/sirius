@@ -187,8 +187,9 @@ class transport {
             std::optional<std::uint64_t> number = std::nullopt);
 
   /// No more batches of @p stream to worker @p to. Call once per stream and worker, after its last
-  /// send(): a second close, or a send after it, fails the transport on the peer. The stream's
-  /// count of batches sent to @p to goes with it.
+  /// send(). A planned route rejects another close or send until retirement. Unplanned
+  /// callers may reuse an id once the previous round has ended at both ends. The end
+  /// carries the number of batches sent to @p to.
   /// @throws the transport's error once it has failed.
   /// @param input Size represented by a collective contribution. Ordinary streams leave it empty.
   void close(stream_id stream, worker_t to, input_estimate input = {});

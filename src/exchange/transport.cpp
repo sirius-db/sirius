@@ -17,6 +17,7 @@
 #include "exchange/transport.hpp"
 
 #include "data/batch_positions.hpp"
+#include "data/data_batch_utils.hpp"
 #include "exchange/batch_io.hpp"
 #include "exchange/messages.hpp"
 #include "exchange/protocol.hpp"
@@ -195,7 +196,25 @@ struct transport::engine {
     [[nodiscard]] std::size_t charge() const { return sizeof(queued) + header.size(); }
   };
   std::vector<std::deque<queued>> queues;
-  std::vector<std::map<stream_id, batch_positions>> sent;
+  // A disengaged entry marks a closed planned route until forget(). Release
+  // the positions on close, just as for a reusable low-level round.
+  std::vector<std::map<stream_id, std::optional<batch_positions>>> sent;
+
+  batch_positions* find_sender(worker_t to, stream_id stream)
+  {
+    auto it = sent[to].find(stream);
+    if (it == sent[to].end()) { return nullptr; }
+    if (!it->second) {
+      throw invalid_input_exception("exchange: stream {} to worker {} already closed", stream, to);
+    }
+    return &*it->second;
+  }
+
+  batch_positions& sender(worker_t to, stream_id stream)
+  {
+    if (auto* state = find_sender(to, stream)) { return *state; }
+    return sent[to][stream].emplace();
+  }
   std::size_t queued_bytes{0};
 
   // ---- engine thread only --------------------------------------------------------------------
@@ -447,7 +466,7 @@ struct transport::engine {
     }
     try {
       schemas.observe(
-        stream, fab.worker(), m.binding, header ? &*header : nullptr, m.position.has_value());
+        stream, from, fab.worker(), m.binding, header ? &*header : nullptr, m.position.has_value());
     } catch (invalid_input_exception const&) {
       drop();
       fail_query(stream, std::current_exception());
@@ -534,6 +553,9 @@ struct transport::engine {
   {
     auto const it = ends.find({from, stream});
     if (it == ends.end() || !it->second.expected || !it->second.progress.complete()) { return; }
+    // EOS can arrive before any data. Seal only after all promised batches
+    // have been delivered, even if the local plan has not yet been attached.
+    schemas.completed(stream, from);
     auto const input = it->second.input;
     release_round(from, it->second);
     ends.erase(it);
@@ -821,7 +843,7 @@ struct transport::engine {
       auto const stream = protocol::static_stream(e->key, from, fab.worker());
       if (discarded(stream)) { return; }
       try {
-        schemas.observe(stream, fab.worker(), e->binding, nullptr);
+        schemas.observe(stream, from, fab.worker(), e->binding, nullptr);
       } catch (invalid_input_exception const&) {
         fail_query(stream, std::current_exception());
         return;
@@ -915,13 +937,24 @@ void transport::send(stream_id stream,
   {
     std::lock_guard lock{_mutex};
     if (_error) { std::rethrow_exception(_error); }
+    // A remote empty batch skips preparation, but still cannot reopen the route.
+    (void)e.find_sender(to, stream);
   }
+  if (!batch) { throw invalid_input_exception("exchange: null batch"); }
   if (to == worker()) {
-    (void)e.schemas.outgoing(stream, to, world_size(), nullptr, number.has_value());
+    auto const binding = e.schemas.outgoing(stream, to, world_size(), nullptr, number.has_value());
+    if (has_plan(binding)) {
+      // The view reads only types. Drop the lock before calling the receiver.
+      auto held = batch->to_read_only();
+      if (held.get_current_tier() != cucascade::memory::Tier::GPU) {
+        throw invalid_input_exception("exchange: the batch to send is not on the GPU");
+      }
+      e.schemas.check_local(stream, get_cudf_table_view(held));
+    }
     std::uint64_t index = 0;
     {
       std::lock_guard lock{_mutex};
-      index = e.sent[to][stream].record(number);
+      index = e.sender(to, stream).record(number);
     }
     e.cb.on_batch(stream, to, index, std::move(batch));
     return;
@@ -935,8 +968,7 @@ void transport::send(stream_id stream,
     std::lock_guard lock{_mutex};
     if (_error) { std::rethrow_exception(_error); }
     if (_stop || _cancelled.contains(query)) { return false; }
-    auto const& streams = e.sent[to];
-    if (auto it = streams.find(stream); it != streams.end()) { it->second.check(number); }
+    if (auto* state = e.find_sender(to, stream)) { state->check(number); }
     return true;
   });
   if (!out) { return; }
@@ -972,7 +1004,7 @@ void transport::send(stream_id stream,
   // its own cleanup frees; nor once stopped, when nothing drains the queues. `held` is dropped
   // after `lock`, as below.
   if (_stop || _cancelled.contains(query)) { return; }
-  auto& positions = e.sent[to][stream];
+  auto& positions = e.sender(to, stream);
   auto& queue     = e.queues[to];
   // Another sender may have claimed the number during preparation or the wait for room.
   // Recheck and consume it only after reserving the slot, while the queue is still locked.
@@ -1027,11 +1059,10 @@ void transport::close(stream_id stream, worker_t to, input_estimate input)
     if (_error) { std::rethrow_exception(_error); }
     auto const binding = e.schemas.outgoing(stream, to, world_size());
     // The count goes with the stream's end: nothing is sent on it after close().
-    auto& streams   = e.sent[to];
-    auto const sent = streams.find(stream);
+    auto& streams      = e.sent[to];
+    auto const batches = e.sender(to, stream).count();
     if (to != worker()) {
-      auto& end = e.queues[to].emplace_back(
-        stream, sent == streams.end() ? 0 : sent->second.count(), nullptr, input);
+      auto& end   = e.queues[to].emplace_back(stream, batches, nullptr, input);
       end.binding = binding;
       try {
         e.queued_metadata.reserve(to, end.charge(), e.opts);
@@ -1040,7 +1071,11 @@ void transport::close(stream_id stream, worker_t to, input_estimate input)
         throw;
       }
     }
-    if (sent != streams.end()) { streams.erase(sent); }
+    if (has_plan(binding)) {
+      streams.at(stream).reset();
+    } else {
+      streams.erase(stream);
+    }
   }
   if (to == worker()) { e.cb.on_end(stream, to, input); }
 }

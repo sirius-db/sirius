@@ -291,6 +291,8 @@ TEST_CASE("two workers in one process exchange batches over NIXL or through host
   bool const staged = staging == nixl_fabric::host_staging::always;
   REQUIRE(r0->fab->host_staged(1) == staged);
   REQUIRE(r1->fab->host_staged(0) == staged);
+  // Reject a wrapped range before handing any address to the backend.
+  CHECK_THROWS_AS(r0->fab->timed_write(1, SIZE_MAX, 2), sirius::invalid_input_exception);
   // A live worker holds the lock on its mirror: that is how a launcher knows not to remove it.
   if (staged) {
     CHECK_FALSE(lock_is_free(mirror_path(0)));
