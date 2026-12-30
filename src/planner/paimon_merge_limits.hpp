@@ -28,8 +28,14 @@ inline constexpr op::scan::paimon_parquet::group_limits merge_limits{
 inline size_t merge_width(op::scan::paimon_append_plan const& plan, uint64_t handles)
 {
   size_t widest = 0;
-  for (auto const& split : plan.raw_splits) {
+  // Inspect the entire inventory before turning a width refusal into replay.
+  for (size_t i = 0; i < plan.raw_splits.size(); ++i) {
+    auto const& split = plan.raw_splits[i];
     if (!split || split->files.empty()) throw std::invalid_argument("Missing Paimon MERGE files");
+    if (split->snapshot_id != plan.snapshot_id || split->schema_id != plan.schema_id ||
+        split->split_index != i ||
+        split->admission != op::scan::paimon_parquet::append_split::eligibility::merge)
+      throw std::invalid_argument("Paimon MERGE split identity changed");
     widest = std::max(widest, split->files.size());
   }
   if (!widest) throw std::invalid_argument("Missing Paimon MERGE split");

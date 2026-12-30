@@ -407,7 +407,9 @@ TEST_CASE("Paimon MERGE admits whole splits by file demand and validates their r
   small->split_index = 0;
   small->files       = {{"/data/other", 1698, 1, 0}};
   sirius::op::scan::paimon_append_plan plan{};
-  plan.raw_splits = {small, split};
+  plan.snapshot_id = split->snapshot_id;
+  plan.schema_id   = split->schema_id;
+  plan.raw_splits  = {small, split};
   REQUIRE_NOTHROW(validate_input(plan.raw_splits));
   auto limits = merge_limits;
   paimon_resources resources{4096, 2400, 1001, 2000, 2400, 16, 8, 1, 18, 64, 0, 0};
@@ -421,6 +423,17 @@ TEST_CASE("Paimon MERGE admits whole splits by file demand and validates their r
   plan.raw_splits.push_back(nullptr);
   CHECK_THROWS_AS(merge_width(plan, handles(enough - 1)), std::invalid_argument);
   plan.raw_splits.pop_back();
+  auto reject_changed = [&](auto mutate) {
+    auto changed = std::make_shared<append_split>(*split);
+    mutate(*changed);
+    plan.raw_splits.back() = std::move(changed);
+    CHECK_THROWS_AS(merge_width(plan, handles(enough - 1)), std::invalid_argument);
+    plan.raw_splits.back() = split;
+  };
+  reject_changed([](auto& s) { ++s.snapshot_id; });
+  reject_changed([](auto& s) { ++s.schema_id; });
+  reject_changed([](auto& s) { ++s.split_index; });
+  reject_changed([](auto& s) { s.admission = append_split::eligibility::raw_dv; });
   limits.files = merge_width(plan, handles(enough));
   REQUIRE(limits.files == count);
   for (auto queries : {1U, 2U}) {

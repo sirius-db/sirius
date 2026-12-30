@@ -351,14 +351,25 @@ TEST_CASE("A Paimon planning decline returns the snapshot bound before publicati
     fixture.run_ok(
       "PREPARE ins AS INSERT INTO sink SELECT amount FROM paimon_scan() AS t(amount,id) WHERE "
       "id=10");
+    // The C++ API builds PREPARE directly. SQL PREPARE excludes EXPLAIN.
+    auto const risky = std::string("SELECT amount FROM paimon_scan() AS t(amount,id) WHERE id=10");
+    auto explain     = con.Prepare("EXPLAIN " + risky);
+    auto analyze     = con.Prepare("EXPLAIN ANALYZE " + risky);
+    REQUIRE_FALSE(explain->HasError());
+    REQUIRE_FALSE(analyze->HasError());
     fixture.run_ok("SET gpu_execution=true");
+    REQUIRE_FALSE(explain->Execute()->HasError());
+    auto executed = analyze->Execute();
+    REQUIRE(executed->HasError());
+    CHECK(executed->GetError().find(
+            "Cannot verify Paimon predicates outside transparent planning") != std::string::npos);
     CHECK(fixture.query_error("EXECUTE ins")
             .find("Cannot verify Paimon predicates outside transparent planning") !=
           std::string::npos);
     fixture.run_ok("SET gpu_execution=false");
     auto count = con.Query("SELECT count(*) FROM sink");
     REQUIRE_FALSE(count->HasError());
-    CHECK(count->GetValue(0, 0).GetValue<int64_t>() == 0);
+    CHECK(count->Collection().GetValue(0, 0).GetValue<int64_t>() == 0);
   }
   SECTION("A search path macro cannot hide risky Paimon pruning")
   {

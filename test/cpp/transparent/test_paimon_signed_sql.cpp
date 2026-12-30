@@ -55,13 +55,30 @@ using namespace sirius::transparent;
 using namespace sirius::transparent::paimon_policy_test;
 
 #ifdef SIRIUS_PAIMON_NATIVE_SCAN
+using scan_files = std::map<std::pair<uint64_t, uint64_t>, std::string>;
+
+// Copy only the inventory, before the reader can pack several splits together.
+auto observe_files(duckdb::ClientContext& context, scan_files& files)
+{
+  return sirius::planner::testing::scoped_paimon_prepare_hooks(
+    context, {}, {}, {}, UINT64_MAX, {}, [&](auto const&, auto const& plan) {
+      for (auto const& split : plan.raw_splits) {
+        for (size_t i = 0; i < split->files.size(); ++i) {
+          if (!files.emplace(std::pair{split->split_index, i}, split->files[i].path).second)
+            throw std::logic_error("Duplicate Paimon input file ordinal");
+        }
+      }
+    });
+}
+
 // A fresh file covers exactly one query. Decodes carry scan_id, not query_id.
 // The signed RAW control has no filter. Keyed groups can lose rows after decode.
 void check_scan_trace(std::filesystem::path const& path,
                       std::string const& sql,
                       uint64_t snapshot,
                       uint64_t rows,
-                      std::string_view reduction)
+                      std::string_view reduction,
+                      scan_files inventory)
 {
   using namespace duckdb_yyjson;
   struct group {
@@ -100,6 +117,7 @@ void check_scan_trace(std::filesystem::path const& path,
       scan    = number("scan_id");
       planned = number("planned_files");
       REQUIRE(planned > 0);
+      REQUIRE(planned == inventory.size());
       CHECK(number("snapshot_id") == snapshot);
       continue;
     }
@@ -108,7 +126,9 @@ void check_scan_trace(std::filesystem::path const& path,
       CHECK(number("query_id") == *query);
       CHECK(text("sql") == sql);
       CHECK(number("rows") == rows);
-      for (auto key : {"fallbacks", "cpu_scans", "arrow_imports"})
+      CHECK(yyjson_is_true(yyjson_obj_get(root, "gpu")));
+      CHECK(number("raw_batches") == groups.size());
+      for (auto key : {"fallbacks", "cpu_scans", "arrow_imports", "non_raw_batches"})
         CHECK(number(key) == 0);
       complete = true;
       continue;
@@ -125,6 +145,13 @@ void check_scan_trace(std::filesystem::path const& path,
       REQUIRE(index - first < count);
       // The physical split and file pair is unique even across different units.
       REQUIRE(files.emplace(number("split_index"), index).second);
+      auto const packed = yyjson_obj_get(root, "source_split_index") != nullptr;
+      REQUIRE(packed == (yyjson_obj_get(root, "source_file_index") != nullptr));
+      auto origin = std::pair{number(packed ? "source_split_index" : "split_index"),
+                              number(packed ? "source_file_index" : "file_index")};
+      auto item   = inventory.extract(origin);
+      REQUIRE_FALSE(item.empty());
+      CHECK(text("path") == item.mapped());
       ++g.files;
       if (index == first) {
         g.decoded = number("decoded_rows");
@@ -132,6 +159,7 @@ void check_scan_trace(std::filesystem::path const& path,
       }
     } else if (event == "visibility" || event == "merge") {
       REQUIRE(event == reduction);
+      REQUIRE(g.files == count);
       REQUIRE(g.decoded);
       REQUIRE_FALSE(g.reduced);
       REQUIRE_FALSE(g.consumed);
@@ -145,6 +173,8 @@ void check_scan_trace(std::filesystem::path const& path,
         CHECK(yyjson_is_true(yyjson_obj_get(root, "stream_joined")));
     } else {
       REQUIRE(event == "consume");
+      REQUIRE(g.files == count);
+      REQUIRE(g.decoded);
       REQUIRE(number("query_id") == *query);
       CHECK(text("operator") == "GPU_SCAN");
       REQUIRE_FALSE(g.consumed);
@@ -154,6 +184,7 @@ void check_scan_trace(std::filesystem::path const& path,
   REQUIRE(input.eof());
   REQUIRE(complete);
   CHECK(files.size() == planned);
+  CHECK(inventory.empty());
   uint64_t delivered = 0;
   for (auto const& [key, g] : groups) {
     CHECK(g.files == key.back());
@@ -503,9 +534,11 @@ TEST_CASE("Bound Paimon joins keep their original rows or fail before execution"
   {
     auto trace = (std::filesystem::path(temp.directory) / "raw.trace").string();
     sirius::util::env_guard const trace_env("SIRIUS_PAIMON_TRACE", trace);
-    auto sql = "SELECT id" + source + ")";
+    scan_files inventory;
+    auto hooks = observe_files(*con.context, inventory);
+    auto sql   = "SELECT id" + source + ")";
     route_rows(sql, {{"1"}, {"2"}, {"8"}});
-    check_scan_trace(trace, sql, 2, 3, {});
+    check_scan_trace(trace, sql, 2, 3, {}, std::move(inventory));
   }
 #endif
   route_rows("SELECT id" + from + " WHERE amount IS NULL", {{"2"}});
@@ -2081,6 +2114,8 @@ TEST_CASE("Paimon native SQL requires the selected keyed reader before admission
     sirius::test::scoped_temp_directory window;
     auto trace = (fs::path(window.directory) / "keyed.trace").string();
     sirius::util::env_guard const trace_env("SIRIUS_PAIMON_TRACE", trace);
+    scan_files inventory;
+    auto hooks = observe_files(*con.context, inventory);
     paimon_envelopes probe(*ctx);
     auto const before = ctx->get_transparent_execution_stats();
     if (disabled) {
@@ -2111,8 +2146,12 @@ TEST_CASE("Paimon native SQL requires the selected keyed reader before admission
     if (disabled) {
       CHECK_FALSE(fs::exists(trace));
     } else {
-      check_scan_trace(
-        trace, sql, snapshot, expected.size(), table.filename() == "mor" ? "merge" : "visibility");
+      check_scan_trace(trace,
+                       sql,
+                       snapshot,
+                       expected.size(),
+                       table.filename() == "mor" ? "merge" : "visibility",
+                       std::move(inventory));
     }
   };
   char const* dv  = nullptr;
