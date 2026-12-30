@@ -155,6 +155,8 @@ TEST_CASE("Paimon deletion vectors require a decision for each original file",
 
     CHECK(dv::pack_selection(make(type::INCLUDE, {}), 5, 1, noop) == bitmap{0x1f});
     CHECK(dv::pack_selection(make(type::EXCLUDE, {0, 1, 2, 3, 4}), 5, 1, noop) == bitmap{0x1f});
+    CHECK_THROWS_AS(dv::pack_selection(make(type::EXCLUDE, {0, 1, 2, 3}, 5), 5, 1, noop),
+                    std::invalid_argument);
     CHECK_THROWS_AS(dv::pack_selection(make(type::EXCLUDE, {0, 1, 2, 3, 5}), 5, 1, noop),
                     std::invalid_argument);
     CHECK_FALSE(dv::pack_selection(make(type::EXCLUDE, {}), 10, 0, noop));
