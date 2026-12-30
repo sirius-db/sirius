@@ -76,23 +76,6 @@ TEST_CASE("Paimon budget coordinator parks and resumes pressured scans", "[paimo
     REQUIRE(build);
     CHECK(provider.outstanding() == 1);
   };
-  auto admit_bound = [&] {
-    REQUIRE(sm::prepare_statement_resources(provider, requests, host, 1).deferred);
-    query.bind_wakeup(sm::preparation_wakeup{gate});
-  };
-  constexpr uint64_t scratch = 64;
-  auto bind_parallel         = [&](size_t live = SIZE_MAX) {
-    sm::preparation_ledger ledger(provider);
-    std::array env{sm::scan_envelope{{}, {query.host_request(0)}, true}};
-    REQUIRE(ledger.admit(env, host).deferred);
-    query.prepare(ledger);
-    auto left  = query.reserve_pool(0, pool);
-    auto right = query.reserve_pool(1, pool);
-    query.bind_wakeup(sm::preparation_wakeup{gate});
-    for (size_t i : {0, 1})
-      query.register_plan(i, {6, 8, 12, 2, 0, scratch, true, i == 0}, i == 0 ? live : SIZE_MAX);
-    return std::pair{left, right};
-  };
   SECTION("The consumer takes the first batch before execution unblocks the next claim")
   {
     namespace pt      = sirius::test::preparation;

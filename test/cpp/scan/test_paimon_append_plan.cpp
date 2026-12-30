@@ -2,8 +2,7 @@
 #include "catch.hpp"
 #include "op/scan/paimon/paimon_append_plan.hpp"
 #include "scan/paimon_plan_test_helpers.hpp"
-#include "scan_manager/preparation_fixture.hpp"
-#include "sirius/exception.hpp"
+#include "sirius/message_exception.hpp"
 #include "utils/scoped_temp_directory.hpp"
 
 #if defined(SIRIUS_PAIMON_SPLIT_DESCRIPTOR)
@@ -113,6 +112,43 @@ TEST_CASE("Paimon reads fragmented deletion frames and rejects incomplete input"
     return input.Close().ok();
   };
   REQUIRE(read(bytes));
+  // Make the advertised file large enough that available_ alone cannot
+  // reject a length that does not fit the SDK's signed length parameter.
+  struct large_fragment : fragment {
+    using fragment::fragment;
+    paimon::Result<int64_t> Length() const override { return int64_t{INT32_MAX} + 10; }
+  };
+  auto invalid_length = bytes;
+  invalid_length[1]   = static_cast<char>(0x80);
+  invalid_length[4]   = 0;
+  detail::dv_index_stream oversized(
+    std::make_unique<large_fragment>(invalid_length.data(), invalid_length.size()));
+  REQUIRE(oversized.Seek(1, paimon::FS_SEEK_SET).ok());
+  std::array<char, 4> word{};
+  CHECK_FALSE(oversized.Read(word.data(), word.size()).ok());
+  {
+    detail::dv_index_stream cursor(std::make_unique<fragment>(bytes.data(), bytes.size()));
+    REQUIRE(cursor.Seek(1, paimon::FS_SEEK_SET).ok());
+    std::array<char, 12> buffer{};
+    CHECK_FALSE(cursor.Read(buffer.data(), 4, 1).ok());
+    int callbacks = 0;
+    cursor.ReadAsync(buffer.data(), 4, 1, [&](paimon::Status status) {
+      ++callbacks;
+      CHECK_FALSE(status.ok());
+    });
+    CHECK(callbacks == 1);
+    for (int n : {4, 12, 4})
+      REQUIRE(cursor.Read(buffer.data(), n).ok());
+    CHECK(cursor.Close().ok());
+  }
+  CHECK(detail::valid_dv_path("/t", "/t/index/index-a"));
+  for (auto name : {"/t/index/index-",
+                    "/t/index/bad",
+                    "/t/index/../index/index-a",
+                    "/t/index//index-a",
+                    "/other/index/index-a"})
+    CHECK_FALSE(detail::valid_dv_path("/t", name));
+  CHECK_FALSE(detail::valid_dv_path("/t", std::string("/t/index/index-a") + '\0' + "tail"));
   CHECK_FALSE(read(bytes, false));
   CHECK_FALSE(read(bytes.substr(0, bytes.size() - 1)));
   for (auto i : {0, 4, 17}) {
@@ -470,6 +506,18 @@ TEST_CASE("Paimon preserves an empty binding and never replaces an expired snaps
   REQUIRE(p.retained.expired());
   p.metadata.snapshot_id = 1;
   REQUIRE(p.run()->snapshot_id == 1);
+}
+
+TEST_CASE("Paimon bounds supplied schema before parsing even without a snapshot",
+          "[paimon_append_plan]")
+{
+  planner p;
+  if (GENERATE(false, true)) p.metadata.snapshot_id.reset();
+  p.metadata.schema_json.resize(1024 * 1024, ' ');
+  CHECK(classify_paimon_read(p.metadata, {1}) == paimon_split_decision::raw);
+  p.metadata.schema_json += ' ';
+  refuses(paimon_refusal::unsupported, [&] { p.run({1}); }, "schema exceeds maximum size");
+  CHECK(p.retained.expired());
 }
 
 TEST_CASE("Paimon rejects incompatible bindings and field maps before reading data",

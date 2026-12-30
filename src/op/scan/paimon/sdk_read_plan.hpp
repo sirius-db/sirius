@@ -147,12 +147,16 @@ inline bool reserve_filter_storage(T& values, size_t count, uint64_t& room)
 }
 
 inline std::optional<paimon_parquet::filter_node> convert_sdk_predicate(
-  paimon::Predicate const* pred, auto const& resolve, uint64_t& room, auto const& check_stop)
+  paimon::Predicate const* pred,
+  auto const& resolve,
+  uint64_t& room,
+  auto const& check_stop,
+  size_t depth = 0)
 {
   using namespace paimon_parquet;
   using fn = paimon::Function::Type;
   check_stop();
-  if (!pred) return std::nullopt;
+  if (!pred || depth > filter_node::max_depth) return std::nullopt;
   auto const type = pred->GetFunction().GetType();
   if (type == fn::AND || type == fn::OR) {
     auto const* compound = dynamic_cast<paimon::CompoundPredicate const*>(pred);
@@ -160,7 +164,7 @@ inline std::optional<paimon_parquet::filter_node> convert_sdk_predicate(
     std::vector<filter_node> children;
     if (!reserve_filter_storage(children, compound->Children().size(), room)) return std::nullopt;
     for (auto const& child : compound->Children()) {
-      auto converted = convert_sdk_predicate(child.get(), resolve, room, check_stop);
+      auto converted = convert_sdk_predicate(child.get(), resolve, room, check_stop, depth + 1);
       // Discard an incomplete hint as a unit. In particular, a partial OR
       // would reject matching rows before the SQL residual can see them.
       if (!converted) return std::nullopt;

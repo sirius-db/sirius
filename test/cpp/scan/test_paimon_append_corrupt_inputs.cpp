@@ -20,6 +20,7 @@
 
 #include <array>
 #include <barrier>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -55,6 +56,7 @@ struct planning_observation {
   stop_at point      = stop_at::none;
   bool io_after_stop = false;
   bool hint_opened   = false;
+  size_t data_manifests{};
   std::vector<std::string> snapshot_probes;
   bool retired_with_modules = false;
 };
@@ -148,6 +150,8 @@ struct observed_filesystem final : paimon::FileSystem {
     obs.hint_opened |= name.ends_with("/snapshot/EARLIEST") || name.ends_with("/snapshot/LATEST");
     auto input = local->Open(name);
     if (!input.ok() || fs::path(name).parent_path().filename() != "manifest") return input;
+    auto const base = fs::path(name).filename().string();
+    if (base.starts_with("manifest-") && !base.starts_with("manifest-list-")) ++obs.data_manifests;
     if (obs.point == stop_at::sdk_cancelled) return Status::Cancelled("independent SDK failure");
     if (obs.point == stop_at::manifest_open) obs.stop.request_stop();
     return std::unique_ptr<paimon::InputStream>(
@@ -726,6 +730,156 @@ TEST_CASE("Paimon preserves corrupt input failures through later refusals and re
 }
 
 #if defined(SIRIUS_PAIMON_SPLIT_DESCRIPTOR)
+TEST_CASE("Paimon keeps both explicit and predicate-derived partition pruning",
+          "[paimon_append_plan][paimon_descriptor]")
+{
+  using namespace paimon_parquet;
+  sirius::test::scoped_temp_directory temp;
+  auto root = fs::path(temp.directory) / "test.db" / "partition_range";
+  fs::create_directories(root / "schema");
+  std::ofstream(root / "schema/schema-0") << R"({
+    "version":3,"id":0,"highestFieldId":2,"fields":[
+      {"id":0,"name":"k","type":"BIGINT NOT NULL"},
+      {"id":1,"name":"p","type":"BIGINT NOT NULL"},
+      {"id":2,"name":"q","type":"BIGINT NOT NULL"}],
+    "partitionKeys":["p","q"],"primaryKeys":[],"timeMillis":1,
+    "options":{"bucket":"1","bucket-key":"k","write-only":"true","file.format":"parquet",
+               "manifest.format":"avro","manifest.compression":"null"}})";
+  planning_observation obs;
+  planner p(root);
+  p.metadata.snapshot_id = 1;
+  {
+    // The stack owns the single row until the writer and batch have retired.
+    alignas(64) int64_t values[3][8]{{7}, {10}, {2}};
+    void const* buffers[3][2]{};
+    ArrowArray columns[3]{};
+    ArrowArray* children[3]{};
+    auto release = +[](ArrowArray* a) {
+      for (int64_t i = 0; i < a->n_children; ++i)
+        if (auto child = a->children[i]; child->release) child->release(child);
+      a->release = nullptr;
+    };
+    for (int i = 0; i < 3; ++i) {
+      buffers[i][1] = values[i];
+      columns[i]    = {1, 0, 0, 2, 0, buffers[i], nullptr, nullptr, release, nullptr};
+      children[i]   = &columns[i];
+    }
+    void const* top[]{nullptr};
+    ArrowArray rows{1, 0, 0, 1, 3, top, children, nullptr, release, nullptr};
+    std::map<std::string, std::string> const opts{{"file-system", "local"}};
+    auto write = paimon::WriteContextBuilder(root.string(), "partition-test")
+                   .SetOptions(opts)
+                   .WithStreamingMode(true)
+                   .Finish();
+    REQUIRE(write.ok());
+    auto writer = paimon::FileStoreWrite::Create(std::move(write).value());
+    REQUIRE(writer.ok());
+    paimon::RecordBatchBuilder batch(&rows);
+    batch.SetBucket(0);
+    batch.SetPartition({{"p", "10"}, {"q", "2"}});
+    batch.SetRowKinds({paimon::RecordBatch::RowKind::INSERT});
+    auto built = batch.Finish();
+    REQUIRE(built.ok());
+    REQUIRE(writer.value()->Write(std::move(built).value()).ok());
+    auto files = writer.value()->PrepareCommit(false, 1);
+    REQUIRE(files.ok());
+    auto commit =
+      paimon::CommitContextBuilder(root.string(), "partition-test").SetOptions(opts).Finish();
+    REQUIRE(commit.ok());
+    auto sink = paimon::FileStoreCommit::Create(std::move(commit).value());
+    REQUIRE(sink.ok());
+    REQUIRE(sink.value()->Commit(files.value()).ok());
+    REQUIRE(writer.value()->Close().ok());
+    if (rows.release) rows.release(&rows);
+  }
+  p.env.filesystem            = std::make_shared<observed_filesystem>(p.env, obs);
+  p.metadata.partition_equals = {{1, 10}};
+  using op                    = filter_node::op;
+  using kind                  = filter_literal::kind;
+  auto run                    = [&](bool hit) {
+    obs.data_manifests = 0;
+    auto result        = p.run({0, 1, 2});
+    REQUIRE(result->snapshot_id == 1);
+    CHECK(result->partition_pruned_empty == !hit);
+    CHECK(result->raw_splits.size() == size_t(hit));
+    CHECK((obs.data_manifests != 0) == hit);
+  };
+  run(true);
+  auto const match  = filter_node{op::equal, 1, {{kind::bigint, 10}}};
+  auto const miss   = filter_node{op::greater_than, 2, {{kind::bigint, 5}}};
+  p.metadata.filter = filter_node{op::and_op, -1, {}, {match, miss}};
+  run(false);
+  p.metadata.filter = filter_node{op::greater_than, 2, {{kind::bigint, 1}}};
+  run(true);
+  p.metadata.partition_equals = {{1, 20}};
+  run(false);
+  p.metadata.filter = match;
+  run(false);
+}
+
+TEST_CASE("Two simultaneous Paimon plans settle separate slots of one budget",
+          "[paimon_append_plan][paimon_descriptor]")
+{
+  namespace sm = sirius::scan_manager;
+  planning_observation obs[2];
+  planner scans[2];
+  auto const pool = scans[0].env.limits.max_pool_bytes;
+  auto const host = 2 * pool;
+  sm::test::test_reservation_provider provider;
+  provider.grant_bytes = host;
+  std::shared_ptr<paimon_parquet::append_split const> last;
+  {
+    sm::preparation_ledger ledger(provider);
+    std::array envelope{sm::scan_envelope{{}, {host}, true}};
+    REQUIRE(ledger.admit(envelope, sm::memory_space_id(cucascade::memory::Tier::HOST, 0)).deferred);
+    paimon_query_budget query(host, {8, 8, 8, 8, 8}, {{pool, host, 1}, {pool, host, 1}});
+    query.prepare(ledger);
+    std::array<std::shared_ptr<paimon_append_plan const>, 2> plans;
+    std::array<std::exception_ptr, 2> errors{};
+    std::array<uint64_t, 2> retained{};
+    std::barrier both_reading(2);
+    auto run = [&](size_t i) {
+      bool reached = false;
+      try {
+        auto env          = scans[i].env;
+        env.filesystem    = std::make_shared<observed_filesystem>(env, obs[i]);
+        obs[i].after_read = [&] {
+          if (!std::exchange(reached, true)) both_reading.arrive_and_wait();
+        };
+        env.reserve_pool = [&](uint64_t n) { return query.reserve_pool(i, n); };
+        env.shrink_pool  = [&](uint64_t n) {
+          retained[i] = n;
+          query.shrink_pool(i, n);
+        };
+        plans[i] = plan_paimon_append(scans[i].metadata, {1, 0}, std::move(env), {});
+        query.register_plan(i, {1, 1, host, 1});
+      } catch (...) {
+        errors[i] = std::current_exception();
+      }
+      if (!reached) both_reading.arrive_and_drop();
+    };
+    std::jthread worker(run, 0);
+    run(1);
+    worker.join();
+    for (auto const& error : errors)
+      if (error) std::rethrow_exception(error);
+    query.require_ready();
+    for (size_t i : {0u, 1u}) {
+      REQUIRE(obs[i].data_manifests > 0);
+      REQUIRE(plans[i]->raw_splits.size() == 1);
+      REQUIRE(retained[i] >= plans[i]->pool_usage().current_bytes);
+      auto first = query.reserve_group(i, 1, 1);
+      REQUIRE(first);
+      paimon_query_budget::notify_started(first);
+      CHECK(query.available(i).host_bytes == host - retained[0] - retained[1] - 2);
+    }
+    last = plans[1]->raw_splits.front();
+  }
+  REQUIRE(provider.outstanding() == 1);
+  last.reset();
+  CHECK(provider.outstanding() == 0);
+}
+
 TEST_CASE("Paimon charges live file mappings once across two scans",
           "[paimon_append_plan][paimon_descriptor]")
 {
@@ -1021,7 +1175,19 @@ TEST_CASE("Paimon discards over-budget file predicates atomically and checks can
   REQUIRE(wide.ok());
   field const id{7, "id", 0, 0, false};
   auto resolve = [&](int32_t index) { return index == 0 ? &id : nullptr; };
-  auto list    = builder::In(
+  auto deep    = tree;
+  for (size_t i = 8; i <= filter_node::max_depth; ++i) {
+    auto next = i % 2 ? builder::Or({deep, leaf}) : builder::And({deep, leaf});
+    REQUIRE(next.ok());
+    deep = std::move(next).value();
+    if (i + 1 >= filter_node::max_depth) {
+      uint64_t spare = UINT64_MAX;
+      auto retained  = retain_file_filter(deep.get(), resolve, spare, [] {});
+      CHECK(bool(retained) == (i + 1 == filter_node::max_depth));
+      if (!retained) CHECK(spare == UINT64_MAX);
+    }
+  }
+  auto list = builder::In(
     0, "id", paimon::FieldType::BIGINT, {paimon::Literal(int64_t{1}), paimon::Literal(int64_t{2})});
   auto const one = 2 * sizeof(filter_literal);
   uint64_t room  = 2 * one;
@@ -1068,6 +1234,29 @@ TEST_CASE("Paimon discards over-budget file predicates atomically and checks can
   CHECK(room == UINT64_MAX);
 }
 
+TEST_CASE("Paimon validates every decimal pruning literal before SDK conversion",
+          "[paimon_append_plan][paimon_descriptor]")
+{
+  using namespace paimon_parquet;
+  planner p;
+  auto const large = GENERATE(false, true);
+  auto const kind  = large ? filter_literal::kind::decimal15 : filter_literal::kind::decimal12;
+  auto const bound = large ? 1'000'000'000'000'000LL : 1'000'000'000'000LL;
+  if (large) {
+    auto& schema = p.metadata.schema_json;
+    schema.replace(schema.find("DECIMAL(12"), 10, "DECIMAL(15");
+  }
+  auto& f = p.metadata.filter;
+  f       = filter_node{filter_node::op::in_list, 1, {{kind, bound - 1}, {kind, 1 - bound}}};
+  CHECK(classify_paimon_read(p.metadata, {1}) == paimon_split_decision::raw);
+  for (auto bad : std::array<int64_t, 4>{bound, -bound, INT64_MIN, INT64_MAX}) {
+    CAPTURE(large, bad);
+    f->literals.back().unscaled = bad;
+    refuses(paimon_refusal::unsupported, [&] { p.run({1}); }, "decimal out of range");
+    CHECK(p.retained.expired());
+  }
+}
+
 TEST_CASE("Paimon SDK predicate pushdown validates filters and binds per-file descriptors",
           "[paimon_append_plan][paimon_descriptor]")
 {
@@ -1076,25 +1265,52 @@ TEST_CASE("Paimon SDK predicate pushdown validates filters and binds per-file de
   planner p;
   p.env.modules = load_paimon_append_modules();
 
-  auto bad_filter   = p.metadata;
-  bad_filter.filter = fn{fn::op::equal, 99, {{lit::kind::bigint, 1}}, {}};
-  refuses(paimon_refusal::unsupported, [&] { classify_paimon_read(bad_filter, {0, 1}); });
-  bad_filter.filter = fn{fn::op::equal, 0, {{lit::kind::decimal12, 100}}, {}};
-  refuses(paimon_refusal::unsupported, [&] { classify_paimon_read(bad_filter, {0, 1}); });
+  SECTION("an oversized optional predicate is omitted as a whole")
+  {
+    // Make every leaf exclude every file. Dropping the hint must preserve
+    // the full snapshot for residual evaluation, without retaining a prefix.
+    fn tree{fn::op::greater_than, 0, {{lit::kind::bigint, INT64_MAX}}};
+    size_t nodes = 1;
+    while (nodes * sizeof(fn) <= p.env.limits.max_pool_bytes) {
+      auto const width =
+        std::min<size_t>(64, 1 + p.env.limits.max_pool_bytes / (nodes * sizeof(fn)));
+      tree  = fn{fn::op::and_op, -1, {}, std::vector<fn>(width, tree)};
+      nodes = 1 + width * nodes;
+    }
+    p.metadata.filter = std::move(tree);
+    auto plan         = p.run({0, 1});
+    REQUIRE(plan->raw_splits.size() == 1);
+    auto const& files = plan->raw_splits.front()->files;
+    REQUIRE(files.size() == 2);
+    for (auto const& file : files)
+      CHECK_FALSE(file.pushdown_filter);
+    CHECK_FALSE(plan->partition_pruned_empty);
+    return;
+  }
+  SECTION("valid and invalid leaf predicates")
+  {
+    auto bad_filter   = p.metadata;
+    bad_filter.filter = fn{fn::op::equal, 99, {{lit::kind::bigint, 1}}, {}};
+    refuses(paimon_refusal::unsupported, [&] { classify_paimon_read(bad_filter, {0, 1}); });
+    bad_filter.filter = fn{fn::op::equal, 0, {{lit::kind::decimal12, 100}}, {}};
+    refuses(paimon_refusal::unsupported, [&] { classify_paimon_read(bad_filter, {0, 1}); });
 
-  p.metadata.filter = fn{fn::op::greater_or_equal, 1, {{lit::kind::decimal12, 700}}, {}};
-  auto pushed_plan  = p.run({0, 1});
-  REQUIRE(pushed_plan->admission == paimon_split_decision::raw);
-  CHECK_FALSE(pushed_plan->partition_pruned_empty);
-  REQUIRE_FALSE(pushed_plan->raw_splits.empty());
-  auto const& first_file = pushed_plan->raw_splits.front()->files.front();
-  REQUIRE(first_file.pushdown_filter.has_value());
-  CHECK(first_file.pushdown_filter->operation == fn::op::greater_or_equal);
-  CHECK(first_file.pushdown_filter->field_id == 1);
-  REQUIRE(first_file.pushdown_filter->literals.size() == 1);
-  CHECK(first_file.pushdown_filter->literals.front() == lit{lit::kind::decimal12, 700});
-  pushed_plan.reset();
-  REQUIRE(p.retained.expired());
+    p.metadata.filter = fn{fn::op::greater_or_equal, 1, {{lit::kind::decimal12, 700}}, {}};
+    auto pushed_plan  = p.run({0, 1});
+    REQUIRE(pushed_plan->admission == paimon_split_decision::raw);
+    CHECK_FALSE(pushed_plan->partition_pruned_empty);
+    REQUIRE_FALSE(pushed_plan->raw_splits.empty());
+    auto const& first_file = pushed_plan->raw_splits.front()->files.front();
+    CHECK_FALSE(pushed_plan->has_deletion_index());
+    CHECK(pushed_plan->dv_capacity_bytes() == 0);
+    REQUIRE(first_file.pushdown_filter.has_value());
+    CHECK(first_file.pushdown_filter->operation == fn::op::greater_or_equal);
+    CHECK(first_file.pushdown_filter->field_id == 1);
+    REQUIRE(first_file.pushdown_filter->literals.size() == 1);
+    CHECK(first_file.pushdown_filter->literals.front() == lit{lit::kind::decimal12, 700});
+    pushed_plan.reset();
+    REQUIRE(p.retained.expired());
+  }
 }
 #endif
 

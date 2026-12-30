@@ -5,11 +5,23 @@
 #include <zlib.h>
 
 #include <cstdint>
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <string>
 
 namespace sirius::op::scan::detail {
+// The SDK resolves the actual filename from the snapshot's admitted index
+// manifest. Restrict its deferred opens to canonical direct children.
+inline bool valid_dv_path(std::filesystem::path const& table, std::string const& name)
+{
+  std::filesystem::path index(name);
+  auto const base = index.filename().string();
+  return index.parent_path() == table / "index" && name.find('\0') == name.npos &&
+         index.lexically_normal().native() == name && base.starts_with("index-") &&
+         base.size() > sizeof("index-") - 1;
+}
+
 // Each Open has its own cursor. Seek checks the V1 version and file bounds.
 // Verify framing and CRC on the SDK's sequential reads. The SDK (f26b1023)
 // also checks the CRC before deserializing the bitmap.
