@@ -675,13 +675,13 @@ TEST_CASE("hash_join streamed RIGHT: two partitions, each key counted in its own
 
   SECTION("a request that asks until the join has no input")
   {
-    // The creator's worker: partition 0's emit task and the claimed build of partition 1 both
-    // come out of this one request.
+    // The creator's worker: the claimed build of partition 1 comes out of this request. Partition
+    // 0's record is closed by the next hint, which its last step follows.
     std::vector<std::unique_ptr<operator_data>> tasks;
     while (auto input = h->hash_join->get_next_task_input_data()) {
       tasks.push_back(std::move(input));
     }
-    REQUIRE(tasks.size() == 2);
+    REQUIRE(tasks.size() == 1);
     for (auto& task : tasks) {
       run(task);
     }

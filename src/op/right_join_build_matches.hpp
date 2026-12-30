@@ -28,18 +28,6 @@
 
 namespace sirius::op {
 
-/// Set `matched[row]` for every build row in `build_rows`. Concurrent calls over one array are
-/// safe: every write stores the same value.
-void mark_build_matches(rmm::device_uvector<std::uint8_t>& matched,
-                        cudf::device_span<cudf::size_type const> build_rows,
-                        ::cuda::stream_ref stream);
-
-/// The build rows never marked, ascending; every row when `matched` is null.
-std::unique_ptr<rmm::device_uvector<cudf::size_type>> unmatched_build_rows(
-  rmm::device_uvector<std::uint8_t> const* matched,
-  cudf::size_type num_rows,
-  ::cuda::stream_ref stream);
-
 /// Add one to `counts[build_rows[i]]` for every pair `i` whose probe row matched and, given
 /// `counted_mask`, holds a valid value at bit `probe_rows[i] + counted_offset`. Concurrent calls
 /// over one array are safe.
@@ -60,9 +48,5 @@ void add_counts(rmm::device_uvector<std::int64_t>& counts,
 void fill_unmatched_counts(rmm::device_uvector<std::int64_t>& counts,
                            std::int64_t unmatched_fill,
                            ::cuda::stream_ref stream);
-
-/// `count` gather indices of `cudf::JoinNoMatch`, which a NULLIFY gather turns into NULL rows.
-std::unique_ptr<rmm::device_uvector<cudf::size_type>> no_match_rows(std::size_t count,
-                                                                    ::cuda::stream_ref stream);
 
 }  // namespace sirius::op

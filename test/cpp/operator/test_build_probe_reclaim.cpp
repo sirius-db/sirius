@@ -783,8 +783,9 @@ TEST_CASE("hash_join streamed RIGHT leases its flags and counts with its table",
   constexpr std::size_t rows        = std::size_t{1} << 16;
   constexpr std::size_t table_bytes = rows * sirius::config::BUILD_PROBE_HASH_TABLE_BYTES_PER_ROW;
 
-  bool const counting             = GENERATE(false, true);
-  std::size_t const per_row_bytes = rows * (counting ? sizeof(std::int64_t) : sizeof(std::uint8_t));
+  bool const counting = GENERATE(false, true);
+  // A count per build row, or a match bit.
+  std::size_t const per_row_bytes = counting ? rows * sizeof(std::int64_t) : rows / 8;
   CAPTURE(counting);
   auto manager =
     sirius::test::operator_utils::initialize_memory_manager(1, {.per_stream_tracking = false});
@@ -831,8 +832,9 @@ TEST_CASE("hash_join streamed RIGHT keeps nothing of a build that fails",
   constexpr std::size_t mib  = std::size_t{1} << 20;
   constexpr std::size_t rows = std::size_t{1} << 16;
 
-  bool const counting             = GENERATE(false, true);
-  std::size_t const per_row_bytes = rows * (counting ? sizeof(std::int64_t) : sizeof(std::uint8_t));
+  bool const counting = GENERATE(false, true);
+  // A count per build row, or a match bit.
+  std::size_t const per_row_bytes = counting ? rows * sizeof(std::int64_t) : rows / 8;
   CAPTURE(counting);
   auto manager =
     sirius::test::operator_utils::initialize_memory_manager(1, {.per_stream_tracking = false});

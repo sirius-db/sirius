@@ -21,12 +21,8 @@
 
 #include <rmm/exec_policy.hpp>
 
-#include <cuda/atomic>
-#include <thrust/copy.h>
-#include <thrust/fill.h>
 #include <thrust/for_each.h>
 #include <thrust/iterator/counting_iterator.h>
-#include <thrust/sequence.h>
 #include <thrust/transform.h>
 
 #include <stdexcept>
@@ -34,24 +30,6 @@
 namespace sirius::op {
 
 namespace {
-
-struct mark_row {
-  std::uint8_t* matched;
-  cudf::size_type num_rows;
-  __device__ void operator()(cudf::size_type row) const
-  {
-    if (row < 0 || row >= num_rows) { return; }
-    // Probe tasks of one partition mark the same row on different streams, and one probe batch can
-    // match it more than once: an atomic store, so that these equal writes are not a data race.
-    cuda::atomic_ref<std::uint8_t, cuda::thread_scope_device>{matched[row]}.store(
-      1, cuda::memory_order_relaxed);
-  }
-};
-
-struct is_unmatched {
-  std::uint8_t const* matched;
-  __device__ bool operator()(cudf::size_type row) const { return matched[row] == 0; }
-};
 
 struct count_pair {
   unsigned long long* counts;
@@ -131,43 +109,6 @@ void fill_unmatched_counts(rmm::device_uvector<std::int64_t>& counts,
                     counts.end(),
                     counts.begin(),
                     fill_zero{unmatched_fill});
-}
-
-void mark_build_matches(rmm::device_uvector<std::uint8_t>& matched,
-                        cudf::device_span<cudf::size_type const> build_rows,
-                        ::cuda::stream_ref stream)
-{
-  thrust::for_each(rmm::exec_policy_nosync(stream),
-                   build_rows.begin(),
-                   build_rows.end(),
-                   mark_row{matched.data(), static_cast<cudf::size_type>(matched.size())});
-}
-
-std::unique_ptr<rmm::device_uvector<cudf::size_type>> unmatched_build_rows(
-  rmm::device_uvector<std::uint8_t> const* matched,
-  cudf::size_type num_rows,
-  ::cuda::stream_ref stream)
-{
-  auto rows = std::make_unique<rmm::device_uvector<cudf::size_type>>(num_rows, stream);
-  if (matched == nullptr) {
-    thrust::sequence(rmm::exec_policy_nosync(stream), rows->begin(), rows->end());
-    return rows;
-  }
-  auto const end = thrust::copy_if(rmm::exec_policy(stream),
-                                   thrust::counting_iterator<cudf::size_type>{0},
-                                   thrust::counting_iterator<cudf::size_type>{num_rows},
-                                   rows->begin(),
-                                   is_unmatched{matched->data()});
-  rows->resize(static_cast<std::size_t>(end - rows->begin()), stream);
-  return rows;
-}
-
-std::unique_ptr<rmm::device_uvector<cudf::size_type>> no_match_rows(std::size_t count,
-                                                                    ::cuda::stream_ref stream)
-{
-  auto rows = std::make_unique<rmm::device_uvector<cudf::size_type>>(count, stream);
-  thrust::fill(rmm::exec_policy_nosync(stream), rows->begin(), rows->end(), cudf::JoinNoMatch);
-  return rows;
 }
 
 }  // namespace sirius::op
