@@ -105,22 +105,6 @@ duckdb::unique_ptr<sirius::op::sirius_physical_hash_join> make_hash_join(
   return join;
 }
 
-/// Whether @p get is a plain parquet scan whose output columns are the files' own columns, read by
-/// name. A pin proves something about those columns, so a scan that maps, renames, merges or
-/// synthesizes columns (iceberg_scan resolves them by field id and fills in added columns and
-/// partition values; union_by_name and an explicit schema merge and remap the files') may return
-/// different values under the same name. An allowlist, so a scan this does not know is not proven.
-static bool returns_raw_parquet_columns(duckdb::LogicalGet const& get)
-{
-  auto const function_name = get.function.GetName().GetIdentifierName();
-  if (function_name != "read_parquet" && function_name != "parquet_scan") { return false; }
-  auto const* multi_file = dynamic_cast<duckdb::MultiFileBindData const*>(get.bind_data.get());
-  if (multi_file == nullptr) { return false; }
-  auto const& options = multi_file->file_options;
-  return !options.union_by_name && options.schema.empty() && options.bound_schema.empty() &&
-         options.mapping == duckdb::MultiFileColumnMappingMode::BY_NAME;
-}
-
 /// Alternative unique keys of an operator's output: each set of output column indices is a key on
 /// its own, so a join whose equality keys include any one of them has unique keys on that side.
 using unique_keys = std::vector<std::unordered_set<duckdb::idx_t>>;
@@ -178,7 +162,11 @@ static std::optional<duckdb::idx_t> through_projection_map(ProjectionMap const& 
 static unique_keys prove_unique_from_pin(duckdb::SiriusContext* sirius_context,
                                          duckdb::LogicalGet& get)
 {
-  if (sirius_context == nullptr || !returns_raw_parquet_columns(get)) { return {}; }
+  if (sirius_context == nullptr ||
+      !returns_raw_parquet_columns(get.function.GetName().GetIdentifierName(),
+                                   get.bind_data.get())) {
+    return {};
+  }
   auto const files = resolve_parquet_scan_file_paths(
     get.function.GetName().GetIdentifierName(), get.bind_data.get(), get.parameters);
   if (files.empty()) { return {}; }
@@ -198,15 +186,8 @@ static unique_keys prove_unique_from_pin(duckdb::SiriusContext* sirius_context,
     });
   };
 
-  // A Hive partition column takes its value from the directory name, even when the files also hold
-  // a column of that name, so what the pin proved about the file column says nothing about it.
-  std::unordered_set<duckdb::idx_t> hive_partition_columns;
-  if (auto const* multi_file =
-        dynamic_cast<duckdb::MultiFileBindData const*>(get.bind_data.get())) {
-    for (auto const& partition : multi_file->reader_bind.hive_partitioning_indexes) {
-      hive_partition_columns.insert(partition.index);
-    }
-  }
+  // What the pin proved about a file column says nothing about a Hive partition column.
+  auto const hive_columns = hive_partition_columns(get.bind_data.get());
 
   auto const& column_ids  = get.GetColumnIds();
   auto const& proj_ids    = get.projection_ids;
@@ -217,7 +198,7 @@ static unique_keys prove_unique_from_pin(duckdb::SiriusContext* sirius_context,
     auto const primary_column_index = column_ids[column_idx].GetPrimaryIndex();
     // Virtual columns (row ids and the like) have no pinned counterpart.
     if (primary_column_index >= get.names.size()) { continue; }
-    if (hive_partition_columns.contains(primary_column_index)) { continue; }
+    if (hive_columns.contains(primary_column_index)) { continue; }
     auto const& column_name = source_names[primary_column_index];
     if (proven_unique(column_name)) {
       SIRIUS_LOG_DEBUG("[join] column '{}' proven distinct by the pinned table", column_name);

@@ -33,6 +33,8 @@
 #include <limits>
 #include <map>
 #include <optional>
+#include <type_traits>
+#include <utility>
 
 namespace sirius::planner {
 
@@ -55,6 +57,122 @@ std::optional<std::int64_t> decode(std::optional<std::vector<std::uint8_t>> cons
     return v;
   }
   return std::nullopt;
+}
+
+namespace pq = cudf::io::parquet;
+
+/// The index past the subtree of schema element @p i.
+std::size_t past_subtree(std::vector<pq::SchemaElement> const& schema, std::size_t i)
+{
+  auto const children = i < schema.size() ? schema[i].num_children : 0;
+  ++i;
+  for (std::int32_t c = 0; c < children; ++c) {
+    i = past_subtree(schema, i);
+  }
+  return i;
+}
+
+/// The schema element of top-level leaf column @p name, when it is a plain value: not repeated,
+/// and with no Arrow type that reads it as something else.
+pq::SchemaElement const* top_level_leaf(pq::FileMetaData const& metadata, std::string const& name)
+{
+  auto const& schema = metadata.schema;
+  if (schema.empty()) { return nullptr; }
+  std::size_t i = 1;
+  for (std::int32_t c = 0; c < schema[0].num_children && i < schema.size(); ++c) {
+    if (schema[i].name == name) {
+      auto const& e = schema[i];
+      return e.num_children == 0 && e.repetition_type != pq::FieldRepetitionType::REPEATED &&
+                 !e.arrow_type.has_value()
+               ? &e
+               : nullptr;
+    }
+    i = past_subtree(schema, i);
+  }
+  return nullptr;
+}
+
+/// Whether file column @p e stores signed integers as INT32 or INT64.
+bool signed_integer(pq::SchemaElement const& e)
+{
+  if (e.type != pq::Type::INT32 && e.type != pq::Type::INT64) { return false; }
+  if (e.logical_type) {
+    return e.logical_type->type == pq::LogicalType::INTEGER && e.logical_type->is_signed();
+  }
+  auto const converted = e.converted_type.value_or(pq::ConvertedType::UNKNOWN);
+  return converted == pq::ConvertedType::UNKNOWN || converted == pq::ConvertedType::INT_8 ||
+         converted == pq::ConvertedType::INT_16 || converted == pq::ConvertedType::INT_32 ||
+         converted == pq::ConvertedType::INT_64;
+}
+
+/// Whether file column @p e holds the values a scan reads as @p type, stored as the integer its
+/// cuDF column holds: a signed integer, a DATE, or a DECIMAL at @p type's scale.
+bool integer_compatible(pq::SchemaElement const& e, sirius::logical_type const& type)
+{
+  auto const converted = e.converted_type.value_or(pq::ConvertedType::UNKNOWN);
+  auto const logical   = e.logical_type ? e.logical_type->type : pq::LogicalType::UNDEFINED;
+  switch (type.id()) {
+    case type_id::TINYINT:
+    case type_id::SMALLINT:
+    case type_id::INTEGER:
+    case type_id::BIGINT: return signed_integer(e);
+    case type_id::DATE:
+      return e.type == pq::Type::INT32 &&
+             (logical == pq::LogicalType::DATE || converted == pq::ConvertedType::DATE);
+    case type_id::DECIMAL: {
+      auto const scale = logical == pq::LogicalType::DECIMAL       ? e.logical_type->scale()
+                         : converted == pq::ConvertedType::DECIMAL ? e.decimal_scale
+                                                                   : -1;
+      return scale == static_cast<std::int32_t>(type.decimal_scale()) &&
+             (e.type == pq::Type::INT32 || e.type == pq::Type::INT64 ||
+              e.type == pq::Type::FIXED_LEN_BYTE_ARRAY || e.type == pq::Type::BYTE_ARRAY);
+    }
+    default: return false;
+  }
+}
+
+/// The chunk of top-level leaf column @p name in row group @p rg, and its leaf index.
+std::optional<std::pair<pq::ColumnChunk const*, std::size_t>> leaf_chunk(pq::RowGroup const& rg,
+                                                                         std::string const& name)
+{
+  for (std::size_t leaf = 0; leaf < rg.columns.size(); ++leaf) {
+    auto const& path = rg.columns[leaf].meta_data.path_in_schema;
+    if (path.size() == 1 && path[0] == name) { return std::pair{&rg.columns[leaf], leaf}; }
+  }
+  return std::nullopt;
+}
+
+/// Whether the footer says the statistics of leaf @p leaf follow the order of its type. Without
+/// it, `min_value` and `max_value` mean nothing.
+bool type_ordered(pq::FileMetaData const& metadata, std::size_t leaf)
+{
+  return metadata.column_orders.has_value() && leaf < metadata.column_orders->size() &&
+         (*metadata.column_orders)[leaf].type == pq::ColumnOrder::TYPE_ORDER;
+}
+
+/// The min and max of a chunk's statistics of physical type @p type, as @p decode_one reads each;
+/// nullopt when the footer has no pair to trust, or one whose min is above its max.
+/// `min_value` and `max_value` count only under @p ordered (type_ordered). The deprecated `min` and
+/// `max` were compared as signed values, the order of INT32 and INT64 alone.
+template <typename Decode>
+auto trusted_min_max(pq::Statistics const& stats,
+                     pq::Type type,
+                     bool ordered,
+                     Decode const& decode_one)
+{
+  using value     = std::remove_cvref_t<decltype(*decode_one(stats.min, type))>;
+  auto const pair = [&](auto const& lo_bytes,
+                        auto const& hi_bytes) -> std::optional<std::pair<value, value>> {
+    auto const lo = decode_one(lo_bytes, type);
+    auto const hi = decode_one(hi_bytes, type);
+    if (!lo || !hi || *lo > *hi) { return std::nullopt; }
+    return std::pair{*lo, *hi};
+  };
+  if (ordered) {
+    if (auto const current = pair(stats.min_value, stats.max_value)) { return current; }
+  }
+  if (type == pq::Type::INT32 || type == pq::Type::INT64) { return pair(stats.min, stats.max); }
+  return std::optional<std::pair<value, value>>{};
 }
 
 /// The scan column that column @p col of @p node's output is, through operators that pass it on.
@@ -140,7 +258,8 @@ std::optional<std::string> file_column(scan_column const& c)
   auto const& id = scan.column_ids[slot];
   if (id.IsVirtualColumn() || !id.HasPrimaryIndex() || id.HasChildren()) { return std::nullopt; }
   auto const primary = id.GetPrimaryIndex();
-  if (primary >= scan.names.size() || primary >= scan.returned_types.size()) {
+  if (primary >= scan.names.size() || primary >= scan.returned_types.size() ||
+      hive_partition_columns(scan.bind_data.get()).contains(primary)) {
     return std::nullopt;
   }
   auto const type = scan.returned_types[primary].id();
@@ -153,31 +272,23 @@ std::optional<std::string> file_column(scan_column const& c)
 std::optional<std::vector<key_row_group>> key_row_groups(
   cudf::io::parquet::FileMetaData const& metadata, std::string const& column)
 {
+  auto const* e = top_level_leaf(metadata, column);
+  if (e == nullptr || !signed_integer(*e)) { return std::nullopt; }
   std::vector<key_row_group> out;
   out.reserve(metadata.row_groups.size());
-  for (std::size_t i = 0; i < metadata.row_groups.size(); ++i) {
-    auto const& rg    = metadata.row_groups[i];
-    auto const* chunk = [&]() -> cudf::io::parquet::ColumnChunk const* {
-      for (auto const& c : rg.columns) {
-        if (c.meta_data.path_in_schema.size() == 1 && c.meta_data.path_in_schema[0] == column) {
-          return &c;
-        }
-      }
-      return nullptr;
-    }();
-    if (chunk == nullptr) { return std::nullopt; }
-    auto const& stats = chunk->meta_data.statistics;
-    auto const type   = chunk->meta_data.type;
+  for (auto const& rg : metadata.row_groups) {
+    auto const found = leaf_chunk(rg, column);
+    if (!found) { return std::nullopt; }
+    auto const& [chunk, leaf] = *found;
+    auto const& stats         = chunk->meta_data.statistics;
+    auto const type           = chunk->meta_data.type;
     if (stats.is_min_value_exact == false || stats.is_max_value_exact == false) {
       return std::nullopt;
     }
-    auto lo = decode(stats.min_value, type);
-    auto hi = decode(stats.max_value, type);
-    if (!lo) { lo = decode(stats.min, type); }
-    if (!hi) { hi = decode(stats.max, type); }
+    auto const bounds = trusted_min_max(stats, type, type_ordered(metadata, leaf), decode);
     key_row_group g;
     g.rows = rg.num_rows;
-    if (!lo || !hi) {
+    if (!bounds) {
       // A row group of NULL keys alone has no min or max.
       if (stats.null_count && *stats.null_count == rg.num_rows && rg.num_rows > 0) {
         g.min = std::numeric_limits<std::int64_t>::max();
@@ -187,8 +298,8 @@ std::optional<std::vector<key_row_group>> key_row_groups(
       }
       return std::nullopt;
     }
-    g.min = *lo;
-    g.max = *hi;
+    g.min = bounds->first;
+    g.max = bounds->second;
     out.push_back(g);
   }
   return out;
@@ -269,7 +380,9 @@ scan_sources parquet_scan_sources(scan_manager::sirius_scan_manager& scan_manage
 {
   return {.files = [](op::sirius_physical_table_scan& scan) -> std::vector<std::string> {
             auto const name = scan.function.GetName().GetIdentifierName();
-            if (name != "parquet_scan" && name != "read_parquet") { return {}; }
+            // Facts read from the files under a column's name hold only for a scan that returns
+            // the files' own columns.
+            if (!returns_raw_parquet_columns(name, scan.bind_data.get())) { return {}; }
             // In the order populate_parquet_table_info lists them.
             auto files =
               scan.contract_file_paths.empty()
@@ -350,8 +463,6 @@ std::size_t plan_scan_key_orders(op::sirius_physical_operator& root, scan_source
 
 namespace {
 
-namespace pq = cudf::io::parquet;
-
 /// The file column and DuckDB type output column @p column of @p scan reads, for a column of the
 /// file itself.
 std::optional<std::pair<std::string, sirius::logical_type>> scan_file_column(
@@ -362,68 +473,11 @@ std::optional<std::pair<std::string, sirius::logical_type>> scan_file_column(
   auto const& id = scan.column_ids[slot];
   if (id.IsVirtualColumn() || !id.HasPrimaryIndex() || id.HasChildren()) { return std::nullopt; }
   auto const primary = id.GetPrimaryIndex();
-  if (primary >= scan.names.size() || primary >= scan.returned_types.size()) {
+  if (primary >= scan.names.size() || primary >= scan.returned_types.size() ||
+      hive_partition_columns(scan.bind_data.get()).contains(primary)) {
     return std::nullopt;
   }
   return std::pair{scan.names[primary], scan.returned_types[primary]};
-}
-
-/// The index past the subtree of schema element @p i.
-std::size_t past_subtree(std::vector<pq::SchemaElement> const& schema, std::size_t i)
-{
-  auto const children = i < schema.size() ? schema[i].num_children : 0;
-  ++i;
-  for (std::int32_t c = 0; c < children; ++c) {
-    i = past_subtree(schema, i);
-  }
-  return i;
-}
-
-/// The schema element of top-level leaf column @p name.
-pq::SchemaElement const* top_level_leaf(pq::FileMetaData const& metadata, std::string const& name)
-{
-  auto const& schema = metadata.schema;
-  if (schema.empty()) { return nullptr; }
-  std::size_t i = 1;
-  for (std::int32_t c = 0; c < schema[0].num_children && i < schema.size(); ++c) {
-    if (schema[i].name == name) { return schema[i].num_children == 0 ? &schema[i] : nullptr; }
-    i = past_subtree(schema, i);
-  }
-  return nullptr;
-}
-
-/// Whether file column @p e holds the values a scan reads as @p type, stored as the integer its
-/// cuDF column holds: a signed integer, a DATE, or a DECIMAL at @p type's scale.
-bool integer_compatible(pq::SchemaElement const& e, sirius::logical_type const& type)
-{
-  auto const converted = e.converted_type.value_or(pq::ConvertedType::UNKNOWN);
-  auto const logical   = e.logical_type ? e.logical_type->type : pq::LogicalType::UNDEFINED;
-  switch (type.id()) {
-    case type_id::TINYINT:
-    case type_id::SMALLINT:
-    case type_id::INTEGER:
-    case type_id::BIGINT: {
-      if (e.type != pq::Type::INT32 && e.type != pq::Type::INT64) { return false; }
-      if (e.logical_type) {
-        return logical == pq::LogicalType::INTEGER && e.logical_type->is_signed();
-      }
-      return converted == pq::ConvertedType::UNKNOWN || converted == pq::ConvertedType::INT_8 ||
-             converted == pq::ConvertedType::INT_16 || converted == pq::ConvertedType::INT_32 ||
-             converted == pq::ConvertedType::INT_64;
-    }
-    case type_id::DATE:
-      return e.type == pq::Type::INT32 &&
-             (logical == pq::LogicalType::DATE || converted == pq::ConvertedType::DATE);
-    case type_id::DECIMAL: {
-      auto const scale = logical == pq::LogicalType::DECIMAL       ? e.logical_type->scale()
-                         : converted == pq::ConvertedType::DECIMAL ? e.decimal_scale
-                                                                   : -1;
-      return scale == static_cast<std::int32_t>(type.decimal_scale()) &&
-             (e.type == pq::Type::INT32 || e.type == pq::Type::INT64 ||
-              e.type == pq::Type::FIXED_LEN_BYTE_ARRAY || e.type == pq::Type::BYTE_ARRAY);
-    }
-    default: return false;
-  }
 }
 
 /// A statistic of physical type @p type as an integer: little-endian INT32 and INT64, big-endian
@@ -454,31 +508,19 @@ std::optional<std::optional<data::value_bounds>> row_group_bounds(pq::FileMetaDa
                                                                   pq::SchemaElement const& e)
 {
   std::optional<data::value_bounds> out;
-  for (std::size_t i = 0; i < metadata.row_groups.size(); ++i) {
-    auto const& rg    = metadata.row_groups[i];
-    auto const* chunk = [&]() -> pq::ColumnChunk const* {
-      for (auto const& c : rg.columns) {
-        if (c.meta_data.path_in_schema.size() == 1 && c.meta_data.path_in_schema[0] == e.name) {
-          return &c;
-        }
-      }
-      return nullptr;
-    }();
-    if (chunk == nullptr) { return std::nullopt; }
-    auto const& stats = chunk->meta_data.statistics;
+  for (auto const& rg : metadata.row_groups) {
+    auto const found = leaf_chunk(rg, e.name);
+    if (!found) { return std::nullopt; }
+    auto const& [chunk, leaf] = *found;
+    auto const& stats         = chunk->meta_data.statistics;
     if (stats.is_min_value_exact == false || stats.is_max_value_exact == false) {
       return std::nullopt;
     }
     if (stats.null_count && *stats.null_count == rg.num_rows) { continue; }
-    auto lo = decode_integer(stats.min_value, e.type);
-    auto hi = decode_integer(stats.max_value, e.type);
-    // The deprecated min and max order signed, as these physical types compare.
-    if (e.type == pq::Type::INT32 || e.type == pq::Type::INT64) {
-      if (!lo) { lo = decode_integer(stats.min, e.type); }
-      if (!hi) { hi = decode_integer(stats.max, e.type); }
-    }
-    if (!lo || !hi || *lo > *hi) { return std::nullopt; }
-    data::value_bounds const b{*lo, *hi};
+    auto const bounds =
+      trusted_min_max(stats, e.type, type_ordered(metadata, leaf), decode_integer);
+    if (!bounds) { return std::nullopt; }
+    data::value_bounds const b{bounds->first, bounds->second};
     out = out ? data::hull(*out, b) : b;
   }
   return out;

@@ -495,6 +495,52 @@ TEST_CASE("a range partition routes sorted and unsorted batches alike", "[batch_
   }
 }
 
+TEST_CASE("range boundaries stay ascending over the widest DECIMAL128 ranges", "[batch_properties]")
+{
+  using sirius::op::gpu_partition_impl;
+  constexpr auto e37 =
+    static_cast<__int128_t>(1'000'000'000'000'000'000LL) * 1'000'000'000'000'000'000LL * 10;
+  CHECK(gpu_partition_impl::range_boundaries(value_bounds{-9 * e37, 9 * e37}, 2) ==
+        std::vector<__int128_t>{0});
+  CHECK(gpu_partition_impl::range_boundaries(value_bounds{-6 * e37, 6 * e37}, 4) ==
+        std::vector<__int128_t>{-3 * e37, 0, 3 * e37});
+  constexpr auto least    = std::numeric_limits<__int128_t>::min();
+  constexpr auto greatest = std::numeric_limits<__int128_t>::max();
+  CHECK(gpu_partition_impl::range_boundaries(value_bounds{least, greatest}, 2) ==
+        std::vector<__int128_t>{0});
+  CHECK(gpu_partition_impl::range_boundaries(value_bounds{least, least}, 3) ==
+        std::vector<__int128_t>{least, least});
+}
+
+TEST_CASE("a range partition's slices below a boundary at the least DECIMAL128 hold no bounds",
+          "[batch_properties]")
+{
+  constexpr auto least = std::numeric_limits<__int128_t>::min();
+  auto const boundaries =
+    sirius::op::gpu_partition_impl::range_boundaries(value_bounds{least, least}, 3);
+  std::vector<std::unique_ptr<cudf::column>> columns;
+  columns.push_back(column_of<__int128_t>({least, least}, cudf::type_id::DECIMAL128));
+  auto const batch =
+    sirius::make_data_batch(std::make_unique<cudf::table>(std::move(columns)),
+                            *env().gpu,
+                            stream(),
+                            {},
+                            ordering({0}, value_bounds{least, least}, value_bounds{least, least}));
+  sirius::data::batch_properties_policy const policy{.enabled = true, .verify = true};
+  auto const parts = sirius::op::gpu_partition_impl::range_partition(
+    batch->to_read_only(), 0, boundaries, stream(), *env().gpu, {}, policy);
+  REQUIRE(parts.size() == 3);
+  for (std::size_t p = 0; p < 2; ++p) {
+    CHECK(sirius::get_cudf_table_view(*parts[p]).num_rows() == 0);
+    auto const stamped = sirius::data::ordering_of(*parts[p]);
+    REQUIRE(stamped);
+    CHECK_FALSE(stamped->bounds_of(0));
+    CHECK_FALSE(stamped->stream_bounds);
+  }
+  CHECK(sirius::get_cudf_table_view(*parts[2]).num_rows() == 2);
+  CHECK(sirius::data::ordering_of(*parts[2])->stream_bounds == value_bounds{least, least});
+}
+
 TEST_CASE("a hash partition keeps a proven order without checking it", "[batch_properties]")
 {
   std::vector<int64_t> keys(1000);

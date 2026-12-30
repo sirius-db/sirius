@@ -54,6 +54,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstring>
 #include <exception>
 #include <filesystem>
 #include <fstream>
@@ -174,6 +175,28 @@ struct tables {
                            " (FORMAT PARQUET, ROW_GROUP_SIZE 20000)");
         REQUIRE_FALSE(r->HasError());
       }
+      // kh: a Hive partition v=200 whose file also stores a column v, of 1.
+      std::filesystem::create_directories(scratch.path() / "kh" / "v=200");
+      REQUIRE_FALSE(gen
+                      .Query("COPY (SELECT range AS k, 1::BIGINT AS v FROM range(1000)) TO " +
+                             sirius::test::sql_literal(
+                               (scratch.path() / "kh" / "v=200" / "f.parquet").string()) +
+                             " (FORMAT PARQUET)")
+                      ->HasError());
+      // kx: ascending keys, BIGINT in its first file and UINTEGER past 2^31 in its second, which
+      // the scan reads as BIGINT.
+      std::filesystem::create_directories(scratch.path() / "kx");
+      for (auto const& [part, select] : std::vector<std::pair<std::string, std::string>>{
+             {"0", "SELECT range AS k, range % 7 AS v FROM range(10000)"},
+             {"1",
+              "SELECT (range + 3000000000)::UINTEGER AS k, range % 7 AS v FROM range(10000)"}}) {
+        REQUIRE_FALSE(gen
+                        .Query("COPY (" + select + ") TO " +
+                               sirius::test::sql_literal(
+                                 (scratch.path() / "kx" / ("part." + part + ".parquet")).string()) +
+                               " (FORMAT PARQUET)")
+                        ->HasError());
+      }
       std::filesystem::create_directories(scratch.path() / "kf");
       for (int part : {0, 1, 2, 10}) {
         auto const file = scratch.path() / "kf" / ("part." + std::to_string(part) + ".parquet");
@@ -197,6 +220,23 @@ struct tables {
       con
         .Query("CREATE VIEW kf AS SELECT * FROM read_parquet(" +
                sirius::test::sql_literal((scratch.path() / "kf" / "*.parquet").string()) + ")")
+        ->HasError());
+    REQUIRE_FALSE(
+      con
+        .Query("CREATE VIEW kfu AS SELECT * FROM read_parquet(" +
+               sirius::test::sql_literal((scratch.path() / "kf" / "*.parquet").string()) +
+               ", union_by_name = true)")
+        ->HasError());
+    REQUIRE_FALSE(
+      con
+        .Query("CREATE VIEW kh AS SELECT * FROM read_parquet(" +
+               sirius::test::sql_literal((scratch.path() / "kh" / "*" / "*.parquet").string()) +
+               ", hive_partitioning = true, hive_types = {'v': BIGINT})")
+        ->HasError());
+    REQUIRE_FALSE(
+      con
+        .Query("CREATE VIEW kx AS SELECT * FROM read_parquet(" +
+               sirius::test::sql_literal((scratch.path() / "kx" / "*.parquet").string()) + ")")
         ->HasError());
   }
 
@@ -1464,6 +1504,118 @@ TEST_CASE("Parquet scans bound their integer, decimal and date columns by the fo
     REQUIRE(bounds.front());
     CHECK(bounds.front()->columns.at(0) == value_bounds{1, 199'999});
   }
+
+  SECTION("not a Hive partition column, which the files' column of its name does not hold")
+  {
+    auto const bounds = column_bounds_of(f, "SELECT k, v FROM kh");
+    REQUIRE(bounds.size() == 1);
+    REQUIRE(bounds.front());
+    CHECK(bounds.front()->columns.at(0) == value_bounds{0, 999});
+    CHECK_FALSE(bounds.front()->columns.at(1));
+  }
+
+  SECTION("not a scan that merges or remaps the files' columns")
+  {
+    auto const bounds = column_bounds_of(f, "SELECT k, v FROM kfu");
+    REQUIRE(bounds.size() == 1);
+    CHECK_FALSE(bounds.front());
+  }
+}
+
+namespace {
+
+namespace pq = cudf::io::parquet;
+
+std::vector<std::uint8_t> int64_bytes(std::int64_t v)
+{
+  std::vector<std::uint8_t> out(sizeof(v));
+  std::memcpy(out.data(), &v, sizeof(v));
+  return out;
+}
+
+/// A footer of one INT64 leaf `k`, a row group of ten rows per statistics in @p row_groups.
+pq::FileMetaData footer_of(std::vector<pq::Statistics> const& row_groups,
+                           bool type_ordered,
+                           pq::SchemaElement leaf = {})
+{
+  pq::FileMetaData m;
+  pq::SchemaElement root;
+  root.name         = "schema";
+  root.num_children = 1;
+  leaf.name         = "k";
+  leaf.type         = pq::Type::INT64;
+  m.schema          = {root, leaf};
+  for (auto const& stats : row_groups) {
+    pq::ColumnChunk chunk;
+    chunk.meta_data.type           = pq::Type::INT64;
+    chunk.meta_data.path_in_schema = {"k"};
+    chunk.meta_data.statistics     = stats;
+    pq::RowGroup rg;
+    rg.num_rows = 10;
+    rg.columns.push_back(chunk);
+    m.row_groups.push_back(rg);
+  }
+  if (type_ordered) {
+    m.column_orders = std::vector<pq::ColumnOrder>{{pq::ColumnOrder::TYPE_ORDER}};
+  }
+  return m;
+}
+
+pq::Statistics current(std::int64_t lo, std::int64_t hi)
+{
+  pq::Statistics s;
+  s.min_value = int64_bytes(lo);
+  s.max_value = int64_bytes(hi);
+  return s;
+}
+
+pq::Statistics deprecated(std::int64_t lo, std::int64_t hi)
+{
+  pq::Statistics s;
+  s.min = int64_bytes(lo);
+  s.max = int64_bytes(hi);
+  return s;
+}
+
+}  // namespace
+
+TEST_CASE("key_row_groups reads only footer statistics it can trust", "[planner][batch_properties]")
+{
+  using sirius::planner::key_row_groups;
+  auto const rows = [](auto const& groups) {
+    std::vector<std::pair<std::int64_t, std::int64_t>> out;
+    for (auto const& g : groups) {
+      out.emplace_back(g.min, g.max);
+    }
+    return out;
+  };
+
+  SECTION("min_value and max_value, under the type's order")
+  {
+    auto const groups = key_row_groups(footer_of({current(0, 9), current(10, 19)}, true), "k");
+    REQUIRE(groups);
+    CHECK(rows(*groups) == std::vector<std::pair<std::int64_t, std::int64_t>>{{0, 9}, {10, 19}});
+  }
+  SECTION("without the type's order, only the deprecated min and max")
+  {
+    CHECK_FALSE(key_row_groups(footer_of({current(0, 9)}, false), "k"));
+    auto const groups = key_row_groups(footer_of({deprecated(0, 9)}, false), "k");
+    REQUIRE(groups);
+    CHECK(rows(*groups) == std::vector<std::pair<std::int64_t, std::int64_t>>{{0, 9}});
+  }
+  SECTION("a min above the max, which is not a row group of NULLs")
+  {
+    CHECK_FALSE(key_row_groups(footer_of({current(9, 0)}, true), "k"));
+  }
+  SECTION("not a column of unsigned or repeated integers")
+  {
+    pq::SchemaElement unsigned_leaf;
+    unsigned_leaf.converted_type = pq::ConvertedType::UINT_64;
+    CHECK_FALSE(key_row_groups(footer_of({current(0, 9)}, true, unsigned_leaf), "k"));
+    pq::SchemaElement repeated_leaf;
+    repeated_leaf.repetition_type = pq::FieldRepetitionType::REPEATED;
+    CHECK_FALSE(key_row_groups(footer_of({current(0, 9)}, true, repeated_leaf), "k"));
+  }
 }
 
 TEST_CASE("Parquet scans are checked for order on clustered join and group keys",
@@ -1478,6 +1630,16 @@ TEST_CASE("Parquet scans are checked for order on clustered join and group keys"
     for (auto const& o : orders) {
       CHECK(o);
     }
+  }
+
+  SECTION("not a Hive partition column, nor files whose keys are not all signed integers")
+  {
+    auto const hive = key_orders_of(f, "SELECT a.v, h.k FROM ka a JOIN kh h ON a.k = h.v");
+    REQUIRE(hive.size() == 2);
+    CHECK(std::ranges::count_if(hive, [](auto const& o) { return o != nullptr; }) == 1);
+    auto const mixed = key_orders_of(f, "SELECT a.v, x.v FROM ka a JOIN kx x ON a.k = x.k");
+    REQUIRE(mixed.size() == 2);
+    CHECK(std::ranges::count_if(mixed, [](auto const& o) { return o != nullptr; }) == 1);
   }
 
   SECTION("not a side whose row groups overlap")

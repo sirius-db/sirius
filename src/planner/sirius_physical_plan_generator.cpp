@@ -173,6 +173,28 @@ std::vector<std::string> resolve_parquet_scan_file_paths(
   return {};
 }
 
+bool returns_raw_parquet_columns(std::string_view function_name,
+                                 duckdb::FunctionData const* bind_data)
+{
+  if (function_name != "read_parquet" && function_name != "parquet_scan") { return false; }
+  auto const* multi_file = dynamic_cast<duckdb::MultiFileBindData const*>(bind_data);
+  if (multi_file == nullptr) { return false; }
+  auto const& options = multi_file->file_options;
+  return !options.union_by_name && options.schema.empty() && options.bound_schema.empty() &&
+         options.mapping == duckdb::MultiFileColumnMappingMode::BY_NAME;
+}
+
+std::unordered_set<duckdb::idx_t> hive_partition_columns(duckdb::FunctionData const* bind_data)
+{
+  std::unordered_set<duckdb::idx_t> columns;
+  if (auto const* multi_file = dynamic_cast<duckdb::MultiFileBindData const*>(bind_data)) {
+    for (auto const& partition : multi_file->reader_bind.hive_partitioning_indexes) {
+      columns.insert(partition.index);
+    }
+  }
+  return columns;
+}
+
 bool is_iceberg_row_lineage_column(duckdb::column_t id, duckdb::TableColumn const& column)
 {
   // The extension gives `_row_id` the row-id column id and the other an id of its own.

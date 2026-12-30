@@ -41,6 +41,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <vector>
 
@@ -199,11 +200,18 @@ data::batch_properties_ptr range_slice_ordering(data::batch_properties const& in
 {
   auto out      = std::make_shared<data::batch_properties>(input);
   auto const lo = p == 0 ? std::optional<__int128_t>{} : std::optional{boundaries[p - 1]};
-  auto const hi =
-    p == boundaries.size() ? std::optional<__int128_t>{} : std::optional{boundaries[p] - 1};
+  // Below a boundary at the least value there is no key, so that slice holds no rows.
+  auto const none_below =
+    p < boundaries.size() && boundaries[p] == std::numeric_limits<__int128_t>::min();
+  auto const hi = p == boundaries.size() || none_below ? std::optional<__int128_t>{}
+                                                       : std::optional{boundaries[p] - 1};
   // A slice outside the input's bounds holds no rows, and no bounds.
   auto const clip = [&](std::optional<data::value_bounds>& b) {
     if (!b) { return; }
+    if (none_below) {
+      b.reset();
+      return;
+    }
     if (lo) { b->min = std::max(b->min, *lo); }
     if (hi) { b->max = std::min(b->max, *hi); }
     if (b->min > b->max) { b.reset(); }
@@ -371,10 +379,19 @@ std::vector<std::shared_ptr<cucascade::data_batch>> gpu_partition_impl::hash_par
 std::vector<__int128_t> gpu_partition_impl::range_boundaries(data::value_bounds stream_bounds,
                                                              int num_partitions)
 {
+  // Boundary p is min + floor(width * p / n) over width = max - min + 1 keys, stepped in unsigned
+  // arithmetic: a DECIMAL128 range overflows the signed width, and width * p overflows either. With
+  // width = q * n + r, floor(width * p / n) = q * p + floor(r * p / n), and neither term overflows.
   std::vector<__int128_t> boundaries;
-  auto const width = stream_bounds.max - stream_bounds.min + 1;
+  auto const n    = static_cast<__uint128_t>(num_partitions);
+  auto const umin = static_cast<__uint128_t>(stream_bounds.min);
+  auto const span = static_cast<__uint128_t>(stream_bounds.max) - umin;
+  auto const q    = span / n + (span % n + 1) / n;
+  auto const r    = (span % n + 1) % n;
   for (int p = 1; p < num_partitions; ++p) {
-    boundaries.push_back(stream_bounds.min + width * p / num_partitions);
+    auto const up   = static_cast<__uint128_t>(p);
+    auto const step = q * up + r * up / n;
+    boundaries.push_back(static_cast<__int128_t>(umin + step));
   }
   return boundaries;
 }

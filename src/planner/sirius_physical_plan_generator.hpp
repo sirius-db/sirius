@@ -33,6 +33,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -132,6 +133,21 @@ struct scan_contract_provenance {
   std::string_view function_name,
   duckdb::FunctionData const* bind_data,
   duckdb::vector<duckdb::Value> const& parameters);
+
+/// Whether a parquet scan, bound as @p bind_data, returns the files' own columns, read by name. A
+/// scan that maps, renames, merges or synthesizes columns (iceberg_scan resolves them by field id
+/// and fills in added columns and partition values; union_by_name and an explicit schema merge and
+/// remap the files') may return different values under the same name, so facts read from the files
+/// under a column's name hold for the scan only when this holds. An allowlist, so a scan this does
+/// not know answers false.
+[[nodiscard]] bool returns_raw_parquet_columns(std::string_view function_name,
+                                               duckdb::FunctionData const* bind_data);
+
+/// The columns, by index into the scan's names, that a multi-file scan bound as @p bind_data fills
+/// from Hive partition directories. Such a column takes its value from the directory name even when
+/// the files also hold a column of that name.
+[[nodiscard]] std::unordered_set<duckdb::idx_t> hive_partition_columns(
+  duckdb::FunctionData const* bind_data);
 
 //! Bind unpushed filters to output positions; the scan projection must include their columns.
 duckdb::vector<duckdb::unique_ptr<duckdb::Expression>> extract_unpushed_scan_filters(
