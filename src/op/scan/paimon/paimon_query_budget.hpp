@@ -163,7 +163,7 @@ class paimon_query_budget {
     if (!pool || scan.registered || scan.layout_peak || !peak_bytes)
       throw std::logic_error("Invalid Paimon layout reservation");
     if (peak_bytes > state_->free_host)
-      throw paimon_planning_error(paimon_refusal::limit, "Paimon layout peak exceeds host grant");
+      throw paimon_capacity_error("Paimon layout peak exceeds host grant");
     state_->free_host -= peak_bytes;
     scan.layout_peak = peak_bytes;
     return pool;
@@ -208,7 +208,7 @@ class paimon_query_budget {
         throw std::logic_error("Incomplete Paimon plan bounds");
       if (bounds.max_h > scan.limit.host_bytes || bounds.max_g > scan.limit.device_bytes ||
           bounds.max_g > state_->device.hard)
-        throw paimon_planning_error(paimon_refusal::limit, "Paimon unit exceeds scan limit");
+        throw paimon_capacity_error("Paimon unit exceeds scan limit");
     }
     scan.bounds     = bounds;
     scan.registered = true;

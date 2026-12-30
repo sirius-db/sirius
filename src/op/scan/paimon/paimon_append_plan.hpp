@@ -42,6 +42,16 @@ class paimon_planning_error : public std::runtime_error {
   paimon_refusal const reason;
 };
 
+// A valid layout or indivisible unit cannot fit before execution. Invalid
+// bounds and runtime refusals must not authorize SQL fallback.
+class paimon_capacity_error final : public paimon_planning_error {
+ public:
+  explicit paimon_capacity_error(std::string const& message)
+    : paimon_planning_error(paimon_refusal::limit, message)
+  {
+  }
+};
+
 // Only the final settlement of all scans can report an insufficient
 // statement floor. A single scan's invalid limits are not a fallback signal.
 class paimon_query_floor_error final : public paimon_planning_error {

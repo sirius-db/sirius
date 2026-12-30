@@ -83,7 +83,7 @@ TEST_CASE("Paimon distinguishes statement floors regardless of the last register
                                      : "Cannot protect Paimon scan progress: required_host_bytes=6 "
                                        "available_host_bytes=5";
           CHECK(std::string(e.what()) == diagnostic);
-        } catch (paimon_planning_error const& e) {
+        } catch (paimon_capacity_error const& e) {
           REQUIRE(scenario == outcome::unit);
           CHECK(e.reason == paimon_refusal::limit);
           CHECK(std::string(e.what()) == "Paimon unit exceeds scan limit");
@@ -149,7 +149,13 @@ TEST_CASE("Paimon protects unreturned scan pools during layout construction",
       budget::notify_finished(a);
       budget::notify_finished(b);
     } else {
-      refuses(paimon_refusal::limit, both, "layout peak exceeds host grant");
+      try {
+        both();
+        FAIL("Expected a layout capacity refusal");
+      } catch (paimon_capacity_error const& e) {
+        CHECK(e.reason == paimon_refusal::limit);
+        CHECK(std::string(e.what()) == "Paimon layout peak exceeds host grant");
+      }
       query.cancel();
     }
     REQUIRE_THROWS_AS(query.require_ready(), std::system_error);
