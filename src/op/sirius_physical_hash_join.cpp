@@ -1362,11 +1362,6 @@ std::optional<task_creation_hint> sirius_physical_hash_join::get_next_task_hint(
 
     bool const probe_finished =
       probe_port->src_pipeline && probe_port->src_pipeline->is_pipeline_finished();
-    if (streams_right_join()) {
-      if (next_unmatched_partition(probe_finished)) {
-        return task_creation_hint{TaskCreationHint::READY, this};
-      }
-    }
     // A never-probed kept build still emits every row of a RIGHT_ANTI join.
     if (!streams_right_join() &&
         (!kept_build_streaming() || join_type == duckdb::JoinType::RIGHT_SEMI)) {
@@ -1391,6 +1386,15 @@ std::optional<task_creation_hint> sirius_physical_hash_join::get_next_task_hint(
       kept_build_streaming()
         ? select_kept_build_action(snapshot_build_probe_slots(), probe_finished)
         : select_build_probe_action(snapshot_build_probe_slots(), probe_finished);
+    // A streamed RIGHT partition whose probe tasks have all finished is waiting for its emit
+    // task. A build or a probe of another partition is decided first: the build's SCHEDULING claim
+    // is made below, and without it the creation pass issues the emit task alone and nothing asks
+    // for the other partition again.
+    if (streams_right_join() && decision.action != build_probe_action::schedule_build &&
+        decision.action != build_probe_action::schedule_probe &&
+        next_unmatched_partition(probe_finished)) {
+      return task_creation_hint{TaskCreationHint::READY, this};
+    }
     if (decision.action == build_probe_action::none && streams_right_join() &&
         unmatched_rows_pending()) {
       auto* producer = &probe_port->src_pipeline->get_operators()[0].get();

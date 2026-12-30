@@ -713,6 +713,65 @@ TEST_CASE("hash_join streamed RIGHT: two partitions, each key counted in its own
   CHECK(out.counts == want);
 }
 
+TEST_CASE("hash_join streamed RIGHT: a partition's build is claimed before another's emit task",
+          "[hash_join][streamed_right]")
+{
+  auto const spec = GENERATE(count_spec{0, 1, 0}, count_spec{0, std::nullopt, 1});
+  auto h          = make_harness(spec, {0, 7});
+  auto& space     = *gpu_space();
+  size_as_build_probe(*h, 2);
+
+  std::vector<join_key> const build0{1, 3, 3, 5};
+  std::vector<join_key> const build1{2, 2, std::nullopt, 8};
+  std::vector<probe_row> const probe0{{3, 1}, {3, std::nullopt}, {7, 2}};
+  std::vector<probe_row> const probe1{{2, 3}, {std::nullopt, 4}, {6, 5}};
+
+  collected out;
+  auto const run = [&](std::unique_ptr<operator_data>& task) {
+    out.add(*run_task(*h, *task, nullptr, std::nullopt).first, true);
+  };
+
+  h->hash_join->push_data_batch_partitioned("build", make_batch({build0}, space), 0);
+  h->hash_join->push_data_batch_partitioned("build", make_batch({build1}, space), 1);
+  h->build_src_pipeline->finished = true;
+  h->hash_join->push_data_batch_partitioned("default", probe_batch(probe0, space), 0);
+
+  auto first = create_tasks(*h);
+  REQUIRE(first.size() == 1);
+  h->hash_join->push_data_batch_partitioned("default", probe_batch(probe1, space), 1);
+  h->probe_src_pipeline->finished = true;
+
+  // Partition 0's task ends before the join is asked again. Partition 0 can emit by then, and
+  // partition 1 has its build still to start. Both inputs are closed and no task is in flight,
+  // so nothing asks the join again after this request: a hint that reports the emit task without
+  // claiming the build leaves partition 1 waiting forever.
+  run(first[0]);
+  auto const hint = h->hash_join->get_next_task_hint();
+  REQUIRE(hint.has_value());
+  REQUIRE(hint->hint == TaskCreationHint::READY);
+  std::vector<std::unique_ptr<operator_data>> tasks;
+  while (auto input = h->hash_join->get_next_task_input_data()) {
+    tasks.push_back(std::move(input));
+  }
+  REQUIRE(tasks.size() == 2);
+  for (auto& task : tasks) {
+    run(task);
+  }
+  for (auto more = create_tasks(*h); !more.empty(); more = create_tasks(*h)) {
+    for (auto& task : more) {
+      run(task);
+    }
+  }
+  require_finished(*h);
+
+  auto want        = expected_counts(build0, probe0, spec);
+  auto const want1 = expected_counts(build1, probe1, spec);
+  want.insert(want.end(), want1.begin(), want1.end());
+  std::ranges::sort(want);
+  std::ranges::sort(out.counts);
+  CHECK(out.counts == want);
+}
+
 TEST_CASE("hash_join streamed RIGHT: a build attempt that runs out of memory keeps no hash table",
           "[hash_join][streamed_right]")
 {
