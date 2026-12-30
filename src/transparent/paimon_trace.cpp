@@ -10,6 +10,7 @@
 #include "yyjson.hpp"
 
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <sys/uio.h>
 #include <unistd.h>
 
@@ -46,8 +47,15 @@ void paimon_trace::append(char const* path, char const* line)
   auto size     = std::strlen(line);
   char newline  = '\n';
   iovec parts[] = {{const_cast<char*>(line), size}, {&newline, 1}};
-  auto fd       = ::open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+  // A FIFO must not wait for a reader during query execution or teardown.
+  auto fd = ::open(
+    path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW | O_NOCTTY, 0600);
   if (fd < 0) throw std::runtime_error("Cannot open Paimon execution trace");
+  struct stat status{};
+  if (::fstat(fd, &status) != 0 || !S_ISREG(status.st_mode)) {
+    ::close(fd);
+    throw std::runtime_error("Paimon execution trace requires a regular file");
+  }
   ssize_t written;
   do {
     written = ::writev(fd, parts, 2);

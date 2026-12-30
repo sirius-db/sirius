@@ -8,7 +8,11 @@
 
 // cuDF 26.10 AST headers require std::variant above.
 #include "op/scan/dynamic_filter_merge.hpp"
+#include "op/scan/paimon/append_group.hpp"
 #include "op/scan/paimon/append_scan.hpp"
+#ifdef SIRIUS_PAIMON_MOR
+#include "op/scan/paimon/merge_group.hpp"
+#endif
 #include "op/scan/paimon/paimon_query_budget.hpp"
 #include "op/sirius_physical_table_scan.hpp"
 #include "planner/connector_registry.hpp"
@@ -82,24 +86,6 @@ std::shared_ptr<prepare_test_hooks const> current_prepare_hooks(
   for (auto it = hook_stack.rbegin(); it != hook_stack.rend(); ++it)
     if ((*it)->client == &context) return *it;
   return {};
-}
-
-bool is_capacity_decline(paimon_planning_error const& error, bool merge) noexcept
-{
-  if (error.reason != paimon_refusal::limit) return false;
-  std::string_view const msg(error.what());
-  return msg == "Paimon layout peak exceeds host grant" ||
-         (merge && msg == "Paimon unit exceeds scan limit");
-}
-
-bool is_merge_capacity_decline(std::length_error const& error) noexcept
-{
-  std::string_view const msg(error.what());
-  return msg == "Paimon merge run limit" || msg == "Paimon merge row limit" ||
-         msg == "Paimon MERGE split exceeds budget" ||
-         msg == "Paimon MERGE workspace exceeds budget" ||
-         msg == "Paimon file exceeds decode budget" || msg.starts_with("Paimon MERGE needs ") ||
-         msg.starts_with("Paimon group needs ");
 }
 
 // The last registration settles every scan's floor, even when that scan is empty.
@@ -343,6 +329,8 @@ struct leaf_guard {
       throw NotImplementedException(input->refusal);
     }
 #endif
+    // An admitted reader supersedes the table-level diagnostic from capture.
+    input->refusal = nullptr;
     data->request  = *input;
     data->slot     = static_cast<size_t>(input - request.inputs.begin());
     data->identity = reinterpret_cast<uintptr_t>(get.bind_data.get());
@@ -426,6 +414,7 @@ std::string trace_binding(retained_scan const& scan,
                           sm::admission_decision const& admission,
                           paimon_append_plan const& plan,
                           uint64_t final_grant,
+                          char const* host_trim,
                           uint64_t dv_capacity,
                           size_t files,
                           size_t window)
@@ -449,6 +438,7 @@ std::string trace_binding(retained_scan const& scan,
       !yyjson_mut_obj_add_uint(d, root, "host_requested", admission.c_requested) ||
       !yyjson_mut_obj_add_uint(d, root, "host_granted", admission.c_obtained) ||
       (final_grant && !yyjson_mut_obj_add_uint(d, root, "host_after_bind", final_grant)) ||
+      (host_trim && !yyjson_mut_obj_add_str(d, root, "host_trim", host_trim)) ||
       !yyjson_mut_obj_add_uint(d, root, "host_available", scan.host_available) ||
       !yyjson_mut_obj_add_uint(d, root, "host_share", scan.host_share) ||
       !yyjson_mut_obj_add_uint(d, root, "host_retained", scan.host_retained) ||
@@ -688,9 +678,8 @@ std::optional<sm::preparation_request> prepare(op::sirius_physical_table_scan& s
         // DuckDB plan can run when fallback is enabled.
         try {
           limits.files = merge_width(*plan, limits.handle_share);
-        } catch (paimon_planning_error const& error) {
-          if (error.reason == paimon_refusal::limit) throw paimon_read_plan_declined(error.what());
-          throw;
+        } catch (paimon_capacity_error const& error) {
+          throw paimon_read_plan_declined(error.what());
         }
         auto const share =
           paimon_resources::file_budget{data.max_live_groups, limits.handle_share}.for_merge(
@@ -717,16 +706,20 @@ std::optional<sm::preparation_request> prepare(op::sirius_physical_table_scan& s
       if (!runtime || !admission) throw duckdb::InvalidInputException("Missing Paimon admission");
       // Registration is synchronous. Only the last slot can settle the shared
       // surplus. An empty scan registers in plan_input and skips register_bounds.
-      uint64_t final_grant = 0;
-      auto settle_host     = [&] {
+      uint64_t final_grant  = 0;
+      char const* host_trim = nullptr;
+      auto settle_host      = [&] {
         auto target = data.budget->tighten_host_after_bind();
         if (!target && data.scans != 1) return;
         // A second reservation must not consume another planner's headroom
         // between its snapshot and grant check. Keep the old grant on contention.
+        host_trim = target ? "same_block" : "no_proof";
         exec::query_admission::permit replacement;
         if (target && *target &&
-            (*target - 1) / data.host_block < (data.host_retained - 1) / data.host_block)
+            (*target - 1) / data.host_block < (data.host_retained - 1) / data.host_block) {
           replacement = runtime->try_paimon_grant();
+          host_trim   = replacement ? "attempted" : "contention";
+        }
         final_grant = admission->try_trim_retained(
           data.host_retained, replacement ? *target : data.host_retained, data.protected_host);
       };
@@ -794,13 +787,15 @@ std::optional<sm::preparation_request> prepare(op::sirius_physical_table_scan& s
           },
           paimon_query_budget::notify_prepared,
           capacity);
-      } catch (paimon_planning_error const& error) {
-        if (is_capacity_decline(error, merge)) throw paimon_read_plan_declined(error.what());
-        throw;
-      } catch (std::length_error const& error) {
-        if (merge && is_merge_capacity_decline(error))
-          throw paimon_read_plan_declined(error.what());
-        throw;
+      } catch (paimon_capacity_error const& error) {
+        throw paimon_read_plan_declined(error.what());
+      } catch (pq::decode_capacity_error const& error) {
+        throw paimon_read_plan_declined(error.what());
+#ifdef SIRIUS_PAIMON_MOR
+      } catch (pq::merge_capacity_error const& error) {
+        if (!merge) throw;
+        throw paimon_read_plan_declined(error.what());
+#endif
       }
       if (!data.prepared) throw duckdb::InvalidInputException("Missing Paimon scan");
       if (plan->partition_pruned_empty) settle_host();
@@ -816,6 +811,7 @@ std::optional<sm::preparation_request> prepare(op::sirius_physical_table_scan& s
                                   admission->decision,
                                   *plan,
                                   final_grant,
+                                  host_trim,
                                   capacity,
                                   files,
                                   files ? window : 0);

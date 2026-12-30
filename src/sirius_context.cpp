@@ -2390,17 +2390,23 @@ void SiriusContext::record_lease_held_at_replay() noexcept
 
 namespace {
 
+PhysicalOperator const* execution_root(PreparedStatementData const& prepared)
+{
+  if (!prepared.physical_plan) return nullptr;
+  auto const* root = &prepared.physical_plan->Root();
+  while (root->type == PhysicalOperatorType::EXECUTE)
+    root = &root->Cast<PhysicalExecute>().plan;
+  return root;
+}
+
 // COPY FROM (including IMPORT DATABASE), CSV and single-file exports are
 // DuckDB-only operations, not failed GPU attempts. Keep this eligibility gate
 // separate from the option/schema validation of a GPU multipart Parquet COPY.
 // The discard format writes nothing: the planner ends its query in a discard sink.
 bool is_gpu_copy_candidate(PreparedStatementData const& prepared)
 {
-  if (!prepared.physical_plan) return false;
-  auto const* root = &prepared.physical_plan->Root();
-  while (root->type == PhysicalOperatorType::EXECUTE)
-    root = &root->Cast<PhysicalExecute>().plan;
-  if (root->type != PhysicalOperatorType::COPY_TO_FILE) return false;
+  auto const* root = execution_root(prepared);
+  if (!root || root->type != PhysicalOperatorType::COPY_TO_FILE) return false;
   auto const& copy = root->Cast<PhysicalCopyToFile>();
   if (copy.function.name == sirius::op::kDiscardCopyFormat) return true;
   return copy.per_thread_output &&
@@ -2653,11 +2659,13 @@ std::optional<SiriusContext::AdmittedQuery> SiriusContext::prepare_paimon(
         // Start at the old cancellation cadence for short holds, then back
         // off to the SDK wait cadence without re-entering execution admission.
         auto poll = std::chrono::milliseconds{1};
-        while (hosts.front()->get_available_memory() < pressure.minimum_available) {
+        // Even an immediately replenished pool can be lost again on reacquire.
+        // Yield the slot for at least one interruptible poll per failed attempt.
+        do {
           std::this_thread::sleep_until(std::min(*host_deadline, clock::now() + poll));
           check_retry();
           poll = std::min(poll * 2, sirius::planner::paimon_interrupt_poll);
-        }
+        } while (hosts.front()->get_available_memory() < pressure.minimum_available);
         // acquire checks synchronously on entry and again before granting.
         execution_slot = admission_.acquire(admission::access::query, check_retry);
       }
@@ -2809,16 +2817,17 @@ RebindQueryInfo SiriusContext::OnFinalizePrepare(ClientContext& context,
     // A plain EXPLAIN keeps a rewritten plan: it describes what the GPU is given and executes
     // nothing. A statement that executes (EXPLAIN ANALYZE, DML with RETURNING, a COPY Sirius does
     // not take) gets the plan DuckDB makes alone.
+    // An EXECUTE with rebound parameters can own the only physical child.
+    // Use the executable plan for both EXPLAIN classification and source checks.
+    auto const* root         = execution_root(prepared);
     bool const plain_explain = statement_type == StatementType::EXPLAIN_STATEMENT &&
-                               !(prepared.physical_plan && prepared.physical_plan->Root().type ==
-                                                             PhysicalOperatorType::EXPLAIN_ANALYZE);
+                               !(root && root->type == PhysicalOperatorType::EXPLAIN_ANALYZE);
     // CTAS, CSV COPY and EXPLAIN ANALYZE can execute a filtered scan even
     // when the extension optimizer never saw it. Do not publish opaque rows.
-    if (!plain_explain && prepared.physical_plan &&
-        (!conn_state || !conn_state->all_paimon_inputs_verified()) &&
+    if (!plain_explain && root && (!conn_state || !conn_state->all_paimon_inputs_verified()) &&
         sirius::planner::paimon_sql_request::enabled(context) &&
         sirius::transparent::contains_paimon_scan(
-          sirius::transparent::derive_plan_source_policy(prepared.physical_plan->Root(), context)))
+          sirius::transparent::derive_plan_source_policy(*root, context)))
       throw InvalidInputException("Cannot verify Paimon predicates outside transparent planning");
     return plain_explain ? RebindQueryInfo::DO_NOT_REBIND : leave_to_duckdb();
   }

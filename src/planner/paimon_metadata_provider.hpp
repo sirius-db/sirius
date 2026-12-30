@@ -27,7 +27,7 @@ struct paimon_binding {
 
 class paimon_metadata_provider {
  public:
-  // One immutable mapped Community image. A missing provider is never cached.
+  // Each connection retains its verified module. A failed lookup is retried on the next capture.
   static std::unique_ptr<paimon_metadata_provider const> from_loaded(duckdb::DatabaseInstance&,
                                                                      char const*& refusal);
   static uint64_t digest_verifications_for_testing() noexcept;

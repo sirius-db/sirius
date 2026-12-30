@@ -157,7 +157,10 @@ std::vector<int32_t> project(duckdb::LogicalGet const& scan, std::vector<field> 
 // matching rows even when DuckDB evaluates the complete residual.
 bool negated_and(duckdb::Expression const& expr, bool under_not = false)
 {
-  if (under_not && expr.GetExpressionType() == duckdb::ExpressionType::CONJUNCTION_AND) return true;
+  // BETWEEN may survive binding as a single expression or as two comparisons.
+  if (under_not && (expr.GetExpressionType() == duckdb::ExpressionType::CONJUNCTION_AND ||
+                    expr.GetExpressionType() == duckdb::ExpressionType::COMPARE_BETWEEN))
+    return true;
   under_not |= expr.GetExpressionType() == duckdb::ExpressionType::OPERATOR_NOT;
   bool found = false;
   duckdb::ExpressionIterator::EnumerateChildren(expr, [&](duckdb::Expression const& child) {
@@ -525,7 +528,14 @@ std::string paimon_sql_request::diagnostic() const
   for (size_t i = 0; i < inputs.size(); ++i) {
     auto const& in = inputs[i];
     auto reason    = in.refusal;
-    if (!reason && in.field_ids.empty()) reason = "no optimized binding";
+    // An optimized-away scan never reaches reader classification. The table
+    // shape alone cannot explain the missing projection (e.g. COUNT(*)).
+    if (in.field_ids.empty() &&
+        (!reason || (in.binding && in.schema.size() <= max_native_columns &&
+                     std::none_of(in.schema.begin(), in.schema.end(), [](field const& f) {
+                       return f.type == field::kind::unsupported;
+                     }))))
+      reason = "no optimized binding";
     if (!reason && copy_refusal.empty()) reason = "missing split eligibility";
     if (reason) result += " [input " + std::to_string(i) + ": " + reason + "]";
   }

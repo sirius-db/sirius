@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <charconv>
 #include <cstdint>
 #include <cstring>
@@ -223,6 +224,15 @@ constexpr image_identity community_image{
 
 std::atomic<uint64_t> digest_verification_count{0};
 
+ssize_t read_at(int descriptor, void* buffer, size_t bytes, off_t offset)
+{
+  ssize_t count;
+  do {
+    count = ::pread(descriptor, buffer, bytes, offset);
+  } while (count < 0 && errno == EINTR);
+  return count;
+}
+
 bool digest_matches(int descriptor, off_t size, image_identity const& identity)
 {
   if (size != identity.size) return false;
@@ -232,7 +242,7 @@ bool digest_matches(int descriptor, off_t size, image_identity const& identity)
   std::array<unsigned char, 64 * 1024> buffer;
   for (off_t offset = 0; offset < size;) {
     auto count =
-      ::pread(descriptor, buffer.data(), std::min<off_t>(buffer.size(), size - offset), offset);
+      read_at(descriptor, buffer.data(), std::min<off_t>(buffer.size(), size - offset), offset);
     if (count <= 0 || EVP_DigestUpdate(digest.get(), buffer.data(), count) != 1) return false;
     offset += count;
   }
@@ -277,7 +287,7 @@ bool verify_artifact_file(int descriptor,
       return true;
   }
   std::array<char, size> footer{};
-  if (::pread(descriptor, footer.data(), footer.size(), before.st_size - size) !=
+  if (read_at(descriptor, footer.data(), footer.size(), before.st_size - size) !=
       static_cast<ssize_t>(footer.size()))
     return false;
   auto metadata = duckdb::ExtensionHelper::ParseExtensionMetaData(footer.data());
@@ -416,7 +426,7 @@ auto sanitized(Operation&& operation)
 
 struct paimon_metadata_provider::state {
   // References and their destructors must run before dlclose. There is no
-  // reference to the original database, so a per-database cache cannot cycle.
+  // reference to the original database, so the connection-owned provider cannot form a cycle.
   struct close_module {
     void operator()(void* handle) const noexcept { ::dlclose(handle); }
   };

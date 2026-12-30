@@ -4,9 +4,16 @@
 #include "op/scan/table_scan/scan_contract.hpp"
 #ifdef SIRIUS_PAIMON_NATIVE_SCAN
 #include "planner/paimon_connector.hpp"
+#include "transparent/paimon_trace.hpp"
+
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #endif
 #if defined(SIRIUS_PAIMON_NATIVE_SCAN) && defined(SIRIUS_PAIMON_MOR)
+#include "op/scan/paimon/append_group.hpp"
 #include "op/scan/paimon/merge_admission.hpp"
+#include "op/scan/paimon/merge_group.hpp"
 #include "op/scan/paimon/paimon_query_budget.hpp"
 #include "planner/paimon_merge_limits.hpp"
 #include "planner/sirius_physical_plan_generator.hpp"
@@ -35,6 +42,28 @@
 
 namespace {
 using namespace sirius::transparent::paimon_policy_test;
+
+#ifdef SIRIUS_PAIMON_NATIVE_SCAN
+TEST_CASE("Paimon trace requires a regular file without following symlinks",
+          "[transparent][policy][paimon_sql_policy]")
+{
+  using sirius::transparent::paimon_trace;
+  sirius::test::scoped_temp_directory temp;
+  auto file = std::filesystem::path(temp.directory) / "trace";
+  auto link = file.parent_path() / "link";
+  auto fifo = file.parent_path() / "fifo";
+  paimon_trace::append(file.c_str(), "{}");
+  std::filesystem::create_symlink(file, link);
+  CHECK_THROWS_AS(paimon_trace::append(link.c_str(), "{}"), std::runtime_error);
+  CHECK(std::filesystem::file_size(file) == 3);
+  REQUIRE(::mkfifo(fifo.c_str(), 0600) == 0);
+  // A reader lets even a blocking regression reach the file type check.
+  auto reader = ::open(fifo.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+  REQUIRE(reader >= 0);
+  CHECK_THROWS_AS(paimon_trace::append(fifo.c_str(), "{}"), std::runtime_error);
+  CHECK(::close(reader) == 0);
+}
+#endif
 
 TEST_CASE("Paimon HOST replacement cannot overlap a peer's snapshot and grant check",
           "[transparent][policy][paimon_sql_policy]")
@@ -388,7 +417,10 @@ TEST_CASE("Paimon MERGE admits whole splits by file demand and validates their r
     REQUIRE(fd.independent.handles >= 2);
     return fd.merge.handles;
   };
-  CHECK_THROWS_AS(merge_width(plan, handles(enough - 1)), sirius::op::scan::paimon_planning_error);
+  CHECK_THROWS_AS(merge_width(plan, handles(enough - 1)), sirius::op::scan::paimon_capacity_error);
+  plan.raw_splits.push_back(nullptr);
+  CHECK_THROWS_AS(merge_width(plan, handles(enough - 1)), std::invalid_argument);
+  plan.raw_splits.pop_back();
   limits.files = merge_width(plan, handles(enough));
   REQUIRE(limits.files == count);
   for (auto queries : {1U, 2U}) {
@@ -548,28 +580,36 @@ TEST_CASE("Paimon MERGE admits whole splits by file demand and validates their r
     check_clean();
 
     auto const plenty = [&](size_t, uint64_t& share, uint64_t&) { share = 2 * count; };
-    for (auto const* msg : {"Paimon MERGE split exceeds budget",
-                            "Paimon MERGE workspace exceeds budget",
-                            "Paimon file exceeds decode budget",
-                            "Paimon merge run limit",
-                            "Paimon merge row limit",
-                            "Paimon MERGE needs 2048 device bytes, available 1024",
-                            "Paimon group needs 2048 device bytes, available 1024"}) {
-      CAPTURE(msg);
-      CHECK_THROWS_AS(run_prepare(plenty, [msg](size_t) { throw std::length_error(msg); }),
-                      paimon_read_plan_declined);
-      check_clean();
-    }
+    // Classification follows the producer's type, never a diagnostic string.
+    CHECK_THROWS_AS(run_prepare(plenty, [](size_t) { throw merge_capacity_error("runs"); }),
+                    paimon_read_plan_declined);
+    check_clean();
+    CHECK_THROWS_AS(run_prepare(plenty, [](size_t) { throw decode_capacity_error("files"); }),
+                    paimon_read_plan_declined);
+    check_clean();
+    CHECK_THROWS_AS(
+      run_prepare(plenty, [](size_t) { throw sirius::op::scan::paimon_capacity_error("layout"); }),
+      paimon_read_plan_declined);
+    check_clean();
     for (auto const* msg :
          {"Paimon layout peak exceeds host grant", "Paimon unit exceeds scan limit"}) {
       CAPTURE(msg);
       CHECK_THROWS_AS(
         run_prepare(plenty,
                     [msg](size_t) { throw paimon_planning_error(paimon_refusal::limit, msg); }),
-        paimon_read_plan_declined);
+        paimon_planning_error);
       check_clean();
     }
-    for (auto const* invariant : {"Paimon layout exceeded its bound",
+    for (auto const* invariant : {"Paimon MERGE split exceeds budget",
+                                  "Paimon MERGE workspace exceeds budget",
+                                  "Paimon file exceeds decode budget",
+                                  "Paimon file needs 2048 host bytes, available 1024",
+                                  "Paimon projected chunks exceed decode workspace",
+                                  "Paimon merge run limit",
+                                  "Paimon merge row limit",
+                                  "Paimon MERGE needs 2048 device bytes, available 1024",
+                                  "Paimon group needs 2048 device bytes, available 1024",
+                                  "Paimon layout exceeded its bound",
                                   "Paimon layout allocation exceeds grant",
                                   "Paimon layout count overflow",
                                   "Paimon layout bound overflow",

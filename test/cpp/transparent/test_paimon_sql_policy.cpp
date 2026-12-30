@@ -93,10 +93,14 @@ TEST_CASE("Paimon copy diagnostics retain input refusals without guessing split 
      keyed_binding,
      {{0, "key", false, kind::bigint}, {1, "payload", true, kind::bigint}},
      {1},
-     nullptr});
+     "primary-key table"});
+  auto count_request = keyed_request;
+  count_request.inputs.front().field_ids.clear();
+  CHECK(count_request.diagnostic() == " [input 0: no optimized binding]");
   auto copied =
     sirius::planner::copy_paimon_query(keyed_leaf, keyed_request, *con.context, *planner.binder);
   REQUIRE(copied);
+  CHECK(keyed_request.inputs.front().refusal == nullptr);
   REQUIRE(copied->type == duckdb::LogicalOperatorType::LOGICAL_PROJECTION);
   CHECK(copied->expressions.size() == 1);
   REQUIRE(copied->children.size() == 1);
@@ -338,6 +342,24 @@ TEST_CASE("A Paimon planning decline returns the snapshot bound before publicati
     CHECK(probe->binds == 2);
     read(query, 3);
   }
+  SECTION("EXECUTE checks the physical INSERT even when optimizer hooks are disabled")
+  {
+    sirius::test::disabled_optimizers_guard no_hooks{con, "extension"};
+    fixture.run_ok("SET enable_paimon_gpu=true");
+    fixture.run_ok("SET gpu_execution=false");
+    fixture.run_ok("CREATE TEMP TABLE sink(i BIGINT)");
+    fixture.run_ok(
+      "PREPARE ins AS INSERT INTO sink SELECT amount FROM paimon_scan() AS t(amount,id) WHERE "
+      "id=10");
+    fixture.run_ok("SET gpu_execution=true");
+    CHECK(fixture.query_error("EXECUTE ins")
+            .find("Cannot verify Paimon predicates outside transparent planning") !=
+          std::string::npos);
+    fixture.run_ok("SET gpu_execution=false");
+    auto count = con.Query("SELECT count(*) FROM sink");
+    REQUIRE_FALSE(count->HasError());
+    CHECK(count->GetValue(0, 0).GetValue<int64_t>() == 0);
+  }
   SECTION("A search path macro cannot hide risky Paimon pruning")
   {
     fixture.run_ok("SET gpu_execution=false");
@@ -419,11 +441,21 @@ TEST_CASE("Opaque Paimon fallback respects CTE definition order",
   duckdb::DuckDB db(nullptr);
   duckdb::Connection con(db);
   REQUIRE_FALSE(con.Query("CREATE VIEW v AS SELECT 1 AS id")->HasError());
+  REQUIRE_FALSE(con.Query("CREATE MACRO risk(x) AS x")->HasError());
   con.BeginTransaction();
   auto check = [&](std::string const& sql) {
     require_safe_paimon_predicates(*con.context, nullptr, sql, 1);
   };
+  CHECK_NOTHROW(check("SELECT * FROM (SELECT 1) a JOIN paimon_scan() b ON TRUE"));
+  CHECK_NOTHROW(require_safe_paimon_predicates(
+    *con.context, nullptr, "SELECT * FROM paimon_scan() a JOIN paimon_scan() b ON TRUE", 2));
+  CHECK_THROWS_AS(check("WITH RECURSIVE r(i) AS (SELECT id FROM paimon_scan() "
+                        "UNION ALL SELECT i+1 FROM r WHERE i<2 LIMIT risk(1)) SELECT * FROM r"),
+                  duckdb::ParserException);
   for (auto sql : {
+         "SELECT * FROM (SELECT * FROM paimon_scan()) a JOIN v b ON TRUE",
+         "WITH RECURSIVE r(i) AS (SELECT id FROM paimon_scan() UNION ALL SELECT i+1 FROM r "
+         "WHERE i<2) SELECT * FROM r LIMIT risk(1)",
          "WITH v AS (SELECT * FROM V), unused AS (SELECT * FROM paimon_scan()) SELECT * FROM v",
          "WITH x AS (SELECT * FROM v), v AS (SELECT * FROM paimon_scan()) SELECT * FROM x",
          "WITH v AS (SELECT * FROM (SELECT * FROM v)), u AS (SELECT * FROM paimon_scan()) "
@@ -555,8 +587,9 @@ TEST_CASE("Paimon conservative predicate translator extracts safe pushdown trees
          duckdb::vector<duckdb::Identifier>& names) -> duckdb::unique_ptr<duckdb::FunctionData> {
         types = {duckdb::LogicalType::BIGINT,
                  duckdb::LogicalType::DECIMAL(12, 2),
-                 duckdb::LogicalType::BIGINT};
-        names = {"k", "amt", "p"};
+                 duckdb::LogicalType::BIGINT,
+                 duckdb::LogicalType::DECIMAL(15, 2)};
+        names = {"k", "amt", "p", "price"};
         return nullptr;
       });
     tf.projection_pushdown = true;
@@ -594,7 +627,8 @@ TEST_CASE("Paimon conservative predicate translator extracts safe pushdown trees
     in.table_index = get_op->table_index.index;
     in.schema      = {{0, "k", false, kind::bigint, false},
                       {1, "amt", true, kind::decimal12, false},
-                      {2, "p", false, kind::bigint, true}};
+                      {2, "p", false, kind::bigint, true},
+                      {3, "price", true, kind::decimal15, false}};
     for (auto const& cid : get_op->GetColumnIds())
       in.field_ids.push_back(in.schema.at(cid.GetPrimaryIndex()).id);
     return in.filter_predicate(filter_parent);
@@ -606,6 +640,25 @@ TEST_CASE("Paimon conservative predicate translator extracts safe pushdown trees
   CHECK(eq_and_mod->field_id == 0);
   REQUIRE(eq_and_mod->literals.size() == 1);
   CHECK(eq_and_mod->literals[0] == req::filter_literal{kind::bigint, 10});
+
+  auto reverse_equal = extract("10 = k");
+  REQUIRE(reverse_equal);
+  CHECK(reverse_equal->operation == op::equal);
+  auto reverse_less = extract("10 > k");
+  REQUIRE(reverse_less);
+  CHECK(reverse_less->operation == op::less_than);
+  CHECK_FALSE(extract("CAST(k AS VARCHAR) = '10'"));
+
+  auto price = extract("price <> 123.45::DECIMAL(15,2)");
+  REQUIRE(price);
+  CHECK(price->operation == op::not_equal);
+  CHECK(price->field_id == 3);
+  REQUIRE(price->literals.size() == 1);
+  CHECK(price->literals.front() == req::filter_literal{kind::decimal15, 12345});
+  auto partial = extract("k >= 3 AND (p = 1 OR p % 2 = 0)");
+  REQUIRE(partial);
+  CHECK(partial->operation == op::greater_or_equal);
+  CHECK(partial->field_id == 0);
 
   auto btw = extract("amt BETWEEN 5.00 AND 12.50");
   REQUIRE(btw.has_value());
@@ -671,5 +724,57 @@ TEST_CASE("Paimon conservative predicate translator extracts safe pushdown trees
   CHECK(direct_res->children[0].children[1].operation == op::less_than);
   CHECK(direct_res->children[1].operation == op::not_in_list);
   CHECK(direct_res->children[1].literals.size() == 2);
+  // Use bound nodes: the optimizer can fold NULL lists and invert NOT.
+  for (auto type : {duckdb::ExpressionType::COMPARE_IN, duckdb::ExpressionType::COMPARE_NOT_IN}) {
+    auto list =
+      duckdb::make_uniq<duckdb::BoundOperatorExpression>(type, duckdb::LogicalType::BOOLEAN);
+    auto& args = list->GetChildrenMutable();
+    args.push_back(duckdb::make_uniq<duckdb::BoundColumnRefExpression>(
+      duckdb::LogicalType::BIGINT,
+      duckdb::ColumnBinding(duckdb::TableIndex(9), duckdb::ProjectionIndex(0))));
+    for (int i = 0; i < 64; ++i)
+      args.push_back(duckdb::make_uniq<duckdb::BoundConstantExpression>(duckdb::Value::BIGINT(i)));
+    duckdb::LogicalFilter filter;
+    filter.expressions.push_back(std::move(list));
+    auto hint = direct_in.filter_predicate(&filter);
+    REQUIRE(hint);
+    CHECK(hint->literals.size() == 64);
+    args.push_back(duckdb::make_uniq<duckdb::BoundConstantExpression>(duckdb::Value::BIGINT(64)));
+    CHECK_FALSE(direct_in.filter_predicate(&filter));
+    args.pop_back();
+    args.back() = duckdb::make_uniq<duckdb::BoundConstantExpression>(
+      duckdb::Value(duckdb::LogicalType::BIGINT));
+    CHECK_FALSE(direct_in.filter_predicate(&filter));
+  }
+  // Oversized optional hints never modify the complete residual.
+  for (auto width : {64, 65}) {
+    auto disjunction =
+      duckdb::make_uniq<duckdb::BoundConjunctionExpression>(duckdb::ExpressionType::CONJUNCTION_OR);
+    for (int i = 0; i < width; ++i)
+      disjunction->GetChildrenMutable().push_back(direct_filter.expressions.back()->Copy());
+    duckdb::LogicalFilter filter;
+    filter.expressions.push_back(std::move(disjunction));
+    CHECK(direct_in.filter_predicate(&filter).has_value() == (width == 64));
+    CHECK(
+      filter.expressions.front()->Cast<duckdb::BoundConjunctionExpression>().GetChildren().size() ==
+      static_cast<size_t>(width));
+  }
+  {
+    duckdb::LogicalFilter filter;
+    filter.expressions.push_back(direct_filter.expressions.back()->Copy());
+    for (int depth = 1; depth <= 31; ++depth) {
+      filter.expressions.front() = duckdb::make_uniq<duckdb::BoundConjunctionExpression>(
+        duckdb::ExpressionType::CONJUNCTION_OR,
+        std::move(filter.expressions.front()),
+        direct_filter.expressions.back()->Copy());
+      if (depth >= 30) CHECK(direct_in.filter_predicate(&filter).has_value() == (depth == 30));
+    }
+  }
+  auto negated = duckdb::make_uniq<duckdb::BoundOperatorExpression>(
+    duckdb::ExpressionType::OPERATOR_NOT, duckdb::LogicalType::BOOLEAN);
+  negated->GetChildrenMutable().push_back(std::move(direct_filter.expressions.back()));
+  direct_filter.expressions.pop_back();
+  direct_filter.expressions.front() = std::move(negated);
+  CHECK_FALSE(direct_in.filter_predicate(&direct_filter));
 }
 }  // namespace

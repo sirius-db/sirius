@@ -34,8 +34,7 @@ inline size_t merge_width(op::scan::paimon_append_plan const& plan, uint64_t han
   }
   if (!widest) throw std::invalid_argument("Missing Paimon MERGE split");
   if (widest > handles / 2)
-    throw op::scan::paimon_planning_error(op::scan::paimon_refusal::limit,
-                                          "Paimon MERGE exceeds file handle share");
+    throw op::scan::paimon_capacity_error("Paimon MERGE exceeds file handle share");
   return widest;
 }
 #endif
