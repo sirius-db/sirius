@@ -13,6 +13,7 @@
 #include <stop_token>
 #include <system_error>
 #include <thread>
+#include <typeinfo>
 #include <utility>
 #include <vector>
 
@@ -25,12 +26,13 @@ TEST_CASE("Paimon distinguishes statement floors regardless of the last register
 {
   namespace sm = sirius::scan_manager;
   using budget = paimon_query_budget;
-  enum class outcome { exact, host, strict, unit, window, cancelled };
+  enum class outcome { exact, host, strict, unit, window, zero_live, cancelled };
   auto scenario   = GENERATE(outcome::exact,
                            outcome::host,
                            outcome::strict,
                            outcome::unit,
                            outcome::window,
+                           outcome::zero_live,
                            outcome::cancelled);
   bool reverse    = GENERATE(false, true);
   bool empty_last = GENERATE(false, true);
@@ -58,7 +60,7 @@ TEST_CASE("Paimon distinguishes statement floors regardless of the last register
     if (scenario == outcome::window) last.window = 0;
     if (scenario == outcome::cancelled) query.cancel();
     auto finish = [&] {
-      query.register_plan(1 - first, last);
+      query.register_plan(1 - first, last, scenario == outcome::zero_live ? 0 : SIZE_MAX);
       if (empty_last) query.register_plan(2, {});
     };
     if (scenario == outcome::exact) {
@@ -66,6 +68,13 @@ TEST_CASE("Paimon distinguishes statement floors regardless of the last register
       query.require_ready();
       CHECK(query.available(0).host_bytes == 4);
       CHECK(query.available(1).device_bytes == 5);
+      try {
+        query.reserve_group(0, 5, 3);
+        FAIL("Expected an execution bound violation");
+      } catch (paimon_planning_error const& e) {
+        CHECK(typeid(e) == typeid(paimon_planning_error));
+        CHECK(e.reason == paimon_refusal::limit);
+      }
     } else {
       if (scenario == outcome::window) {
         REQUIRE_THROWS_AS(finish(), std::logic_error);
@@ -76,7 +85,7 @@ TEST_CASE("Paimon distinguishes statement floors regardless of the last register
           finish();
           FAIL("Expected a limit refusal");
         } catch (paimon_query_floor_error const& e) {
-          REQUIRE(scenario != outcome::unit);
+          REQUIRE((scenario == outcome::host || scenario == outcome::strict));
           CHECK(e.reason == paimon_refusal::limit);
           auto const* diagnostic = scenario == outcome::strict
                                      ? "Paimon floors exceed query limit"
@@ -87,6 +96,11 @@ TEST_CASE("Paimon distinguishes statement floors regardless of the last register
           REQUIRE(scenario == outcome::unit);
           CHECK(e.reason == paimon_refusal::limit);
           CHECK(std::string(e.what()) == "Paimon unit exceeds scan limit");
+        } catch (paimon_planning_error const& e) {
+          REQUIRE(scenario == outcome::zero_live);
+          CHECK(typeid(e) == typeid(paimon_planning_error));
+          CHECK(e.reason == paimon_refusal::limit);
+          CHECK(std::string(e.what()) == "Zero Paimon live group limit");
         }
       }
       REQUIRE_THROWS_AS(query.require_ready(), std::system_error);

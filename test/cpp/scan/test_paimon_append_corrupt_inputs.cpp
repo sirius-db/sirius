@@ -20,12 +20,14 @@
 
 #include <array>
 #include <barrier>
+#include <chrono>
 #include <exception>
 #include <filesystem>
 #include <fstream>
 #include <functional>
 #include <iterator>
 #include <map>
+#include <semaphore>
 #include <stop_token>
 #include <string>
 #include <thread>
@@ -837,14 +839,19 @@ TEST_CASE("Two simultaneous Paimon plans settle separate slots of one budget",
     std::array<std::shared_ptr<paimon_append_plan const>, 2> plans;
     std::array<std::exception_ptr, 2> errors{};
     std::array<uint64_t, 2> retained{};
-    std::barrier both_reading(2);
+    std::array<bool, 2> reached{};
+    std::binary_semaphore reading[]{std::binary_semaphore(0), std::binary_semaphore(0)};
     auto run = [&](size_t i) {
-      bool reached = false;
       try {
         auto env          = scans[i].env;
         env.filesystem    = std::make_shared<observed_filesystem>(env, obs[i]);
+        bool first        = true;
         obs[i].after_read = [&] {
-          if (!std::exchange(reached, true)) both_reading.arrive_and_wait();
+          if (!std::exchange(first, false)) return;
+          // Match the preparation fixture's hold timeout. A regression
+          // serializing both scans must fail instead of blocking the suite.
+          reading[i].release();
+          reached[i] = reading[1 - i].try_acquire_for(std::chrono::seconds(5));
         };
         env.reserve_pool = [&](uint64_t n) { return query.reserve_pool(i, n); };
         env.shrink_pool  = [&](uint64_t n) {
@@ -856,7 +863,7 @@ TEST_CASE("Two simultaneous Paimon plans settle separate slots of one budget",
       } catch (...) {
         errors[i] = std::current_exception();
       }
-      if (!reached) both_reading.arrive_and_drop();
+      obs[i].after_read = {};
     };
     std::jthread worker(run, 0);
     run(1);
@@ -864,7 +871,10 @@ TEST_CASE("Two simultaneous Paimon plans settle separate slots of one budget",
     for (auto const& error : errors)
       if (error) std::rethrow_exception(error);
     query.require_ready();
+    auto gate = std::make_shared<sm::preparation_gate>();
+    query.bind_wakeup(sm::preparation_wakeup{gate});
     for (size_t i : {0u, 1u}) {
+      REQUIRE(reached[i]);
       REQUIRE(obs[i].data_manifests > 0);
       REQUIRE(plans[i]->raw_splits.size() == 1);
       REQUIRE(retained[i] >= plans[i]->pool_usage().current_bytes);

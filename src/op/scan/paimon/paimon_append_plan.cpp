@@ -868,13 +868,18 @@ struct plan_bytes {
     bytes += size * count;
   }
 
-  void filter(paimon_parquet::filter_node const& node)
+  void filter(paimon_parquet::filter_node const& node,
+              std::span<paimon_plan_field const> sdk_fields = {})
   {
+    // SDK leaf predicates own a copy of the resolved field name. The
+    // compact Sirius file hints retained below carry only a field ID.
+    if (!sdk_fields.empty() && node.children.empty())
+      add(paimon_parquet::string_copy_heap_bytes(sdk_fields[node.field_id].name));
     if (node.literals.capacity() > decltype(node.literals){}.capacity())
       add(sizeof(paimon_parquet::filter_literal), node.literals.capacity());
     add(sizeof(paimon_parquet::filter_node), node.children.size());
     for (auto const& child : node.children)
-      filter(child);
+      filter(child, sdk_fields);
   }
 };
 }  // namespace
@@ -1277,7 +1282,7 @@ std::shared_ptr<paimon_append_plan const> plan_paimon_append(paimon_read_metadat
       // File hints are charged separately at retention. The SQL residual is complete.
       plan_bytes hint;
       hint.add(sizeof(pq::filter_node));
-      hint.filter(*m.filter);
+      hint.filter(*m.filter, profile.fields);
       if (hint.bytes <= limit - retained.bytes - scratch.bytes)
         sdk_predicate = build_sdk_predicate(*m.filter, profile.fields, *fs);
     }
