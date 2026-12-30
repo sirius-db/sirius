@@ -183,6 +183,16 @@ struct tables {
                                (scratch.path() / "kh" / "v=200" / "f.parquet").string()) +
                              " (FORMAT PARQUET)")
                       ->HasError());
+      // khd: a DECIMAL(18,0) Hive partition v=5e16 whose file stores v = 1, whose SUM overflows
+      // 64 bits unless it widens.
+      std::filesystem::create_directories(scratch.path() / "khd" / "v=50000000000000000");
+      REQUIRE_FALSE(
+        gen
+          .Query("COPY (SELECT range AS id, 1::DECIMAL(18,0) AS v FROM range(1000)) TO " +
+                 sirius::test::sql_literal(
+                   (scratch.path() / "khd" / "v=50000000000000000" / "rows.parquet").string()) +
+                 " (FORMAT PARQUET)")
+          ->HasError());
       // kx: ascending keys, BIGINT in its first file and UINTEGER past 2^31 in its second, which
       // the scan reads as BIGINT.
       std::filesystem::create_directories(scratch.path() / "kx");
@@ -232,6 +242,12 @@ struct tables {
         .Query("CREATE VIEW kh AS SELECT * FROM read_parquet(" +
                sirius::test::sql_literal((scratch.path() / "kh" / "*" / "*.parquet").string()) +
                ", hive_partitioning = true, hive_types = {'v': BIGINT})")
+        ->HasError());
+    REQUIRE_FALSE(
+      con
+        .Query("CREATE VIEW khd AS SELECT * FROM read_parquet(" +
+               sirius::test::sql_literal((scratch.path() / "khd" / "*" / "*.parquet").string()) +
+               ", hive_partitioning = true, hive_types = {'v': 'DECIMAL(18,0)'})")
         ->HasError());
     REQUIRE_FALSE(
       con
@@ -1512,6 +1528,13 @@ TEST_CASE("Parquet scans bound their integer, decimal and date columns by the fo
     REQUIRE(bounds.front());
     CHECK(bounds.front()->columns.at(0) == value_bounds{0, 999});
     CHECK_FALSE(bounds.front()->columns.at(1));
+    // A DECIMAL partition of 5e16 over files storing 1: a bound of [1, 1] would keep its SUM in
+    // 64 bits.
+    auto const decimal = column_bounds_of(f, "SELECT id, v FROM khd");
+    REQUIRE(decimal.size() == 1);
+    REQUIRE(decimal.front());
+    CHECK(decimal.front()->columns.at(0) == value_bounds{0, 999});
+    CHECK_FALSE(decimal.front()->columns.at(1));
   }
 
   SECTION("not a scan that merges or remaps the files' columns")
