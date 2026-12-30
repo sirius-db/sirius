@@ -147,6 +147,12 @@ inline uint64_t merge_layout_host_bytes(merge_layout const& layout)
   return size.bytes;
 }
 
+// Only a fully validated plan may decline for a known execution limit.
+// Arithmetic and descriptor failures must never authorize CPU fallback.
+struct merge_capacity_error final : public std::length_error {
+  using std::length_error::length_error;
+};
+
 // Validate the partition independently of which eligible version wins.
 inline void validate_merge_groups(merge_layout const& plan, std::size_t max_runs)
 {
@@ -154,7 +160,8 @@ inline void validate_merge_groups(merge_layout const& plan, std::size_t max_runs
   if (plan.groups.empty() || plan.groups.size() > files.size())
     throw std::invalid_argument("Missing Paimon merge group");
 
-  int64_t remaining = std::numeric_limits<int32_t>::max();
+  int64_t total_rows = 0;
+  size_t widest      = 0;
   std::vector<std::string_view> paths;
   paths.reserve(files.size());
   for (auto const& f : files) {
@@ -163,8 +170,9 @@ inline void validate_merge_groups(merge_layout const& plan, std::size_t max_runs
         (plan.decoded_bounds ? (f.min_key || f.max_key)
                              : (!f.min_key || !f.max_key || *f.min_key > *f.max_key)))
       throw std::invalid_argument("Invalid Paimon merge file");
-    if (f.row_count > remaining) throw std::length_error("Paimon merge row limit");
-    remaining -= f.row_count;
+    if (f.row_count > std::numeric_limits<int64_t>::max() - total_rows)
+      throw std::overflow_error("Paimon merge row count overflow");
+    total_rows += f.row_count;
     if (plan.decoded_bounds) continue;
     // Strict keys must fit the inclusive interval, including at signed extrema.
     auto span = uint64_t(*f.max_key) - uint64_t(*f.min_key);
@@ -179,7 +187,7 @@ inline void validate_merge_groups(merge_layout const& plan, std::size_t max_runs
   std::optional<int64_t> previous_group_end;
   for (auto const& group : plan.groups) {
     if (group.runs.empty()) throw std::invalid_argument("Empty Paimon merge group");
-    if (group.runs.size() > max_runs) throw std::length_error("Paimon merge run limit");
+    widest  = std::max(widest, group.runs.size());
     auto lo = std::numeric_limits<int64_t>::max();
     auto hi = std::numeric_limits<int64_t>::min();
     for (auto const& run : group.runs) {
@@ -216,6 +224,9 @@ inline void validate_merge_groups(merge_layout const& plan, std::size_t max_runs
       continue;
     throw std::invalid_argument("Invalid Paimon payload type");
   }
+  if (total_rows > std::numeric_limits<int32_t>::max())
+    throw merge_capacity_error("Paimon merge row limit");
+  if (widest > max_runs) throw merge_capacity_error("Paimon merge run limit");
 }
 
 // File ordinals imply adjacent storage only for a single physical decoder

@@ -13,6 +13,32 @@ concept accepts_batch_count = requires(merge_layout const& plan, T (*count)(std:
   deduplicate_workspace(plan, 1, count);
 };
 
+TEST_CASE("Only valid Paimon groups can decline for capacity", "[paimon_merge_group]")
+{
+  merge_layout plan{{{"a", INT32_MAX - 1, 1, INT32_MAX - 1}, {"b", 1, 2, 2}}, {{{{0}, {1}}}}};
+  REQUIRE(deduplicate_workspace(plan, 2) > 0);
+  REQUIRE_THROWS_AS(deduplicate_workspace(plan, 1), merge_capacity_error);
+  plan.files[0].row_count = INT32_MAX;
+  plan.files[0].max_key   = INT32_MAX;
+  REQUIRE_THROWS_AS(deduplicate_workspace(plan, 2), merge_capacity_error);
+  SECTION("invalid payload at both limits")
+  {
+    plan.payload.clear();
+    REQUIRE_THROWS_AS(deduplicate_workspace(plan, 1), std::invalid_argument);
+  }
+  SECTION("bad bounds despite excess rows")
+  {
+    plan.files[1].max_key = 3;
+    REQUIRE_THROWS_AS(deduplicate_workspace(plan, 2), std::invalid_argument);
+  }
+  SECTION("aggregate row arithmetic overflow is never eligible")
+  {
+    plan.files[0].row_count = INT64_MAX;
+    plan.files[0].max_key   = INT64_MAX;
+    REQUIRE_THROWS_AS(deduplicate_workspace(plan, 1), std::overflow_error);
+  }
+}
+
 TEST_CASE("Paimon rejects impossible group counts before checking membership",
           "[paimon_merge_group]")
 {

@@ -22,6 +22,13 @@ inline merge_layout make_merge_layout(auto const& split, size_t max_runs, auto c
       (info && (info->merge_spec.HasDeletionVector() || info->sections.empty() ||
                 info->sections.size() > planned.files.size())))
     throw std::invalid_argument("Invalid Paimon MERGE split");
+  if (info) {
+    // These scalar checks need no Arrow schema exports or additional I/O.
+    auto const& spec = info->merge_spec;
+    if (spec.GetMergeEngine() != paimon::MergeEngine::DEDUPLICATE || spec.IgnoreDelete() ||
+        spec.UseLookupMerge())
+      throw std::invalid_argument("Unsupported Paimon MERGE spec");
+  }
   // Check the exact tuple and ordinal binding before charging or decoding a
   // reducer. Equal values do not make two partition field IDs interchangeable.
   auto const& parts = split.Partition();
@@ -48,8 +55,10 @@ inline merge_layout make_merge_layout(auto const& split, size_t max_runs, auto c
     auto const& f     = file.FileMeta();
     auto const& bound = planned.files[layout.files.size()];
     if (f.file_path != bound.path || f.row_count != bound.row_count ||
-        f.file_size != bound.file_size || f.schema_id != bound.schema_id ||
-        file.FileFormat() != "parquet" || (raw && f.delete_row_count != 0))
+        f.file_size != bound.file_size || f.schema_id != bound.schema_id || f.file_size <= 0 ||
+        f.schema_id != 0 || file.FileFormat() != "parquet" ||
+        (f.delete_row_count && (*f.delete_row_count < 0 || *f.delete_row_count > f.row_count)) ||
+        (raw && f.delete_row_count != 0))
       throw std::invalid_argument("Paimon MERGE file mismatch");
     layout.files.push_back({f.file_path, f.row_count, {}, {}, f.file_size});
   }
@@ -68,7 +77,6 @@ inline merge_layout make_merge_layout(auto const& split, size_t max_runs, auto c
   for (auto const& section : info->sections) {
     if (section.sorted_runs.empty() || section.sorted_runs.size() > remaining)
       throw std::invalid_argument("Invalid Paimon section");
-    if (section.sorted_runs.size() > max_runs) throw std::length_error("Paimon merge run limit");
     auto& runs = layout.groups.emplace_back().runs;
     runs.reserve(section.sorted_runs.size());
     for (auto const& run : section.sorted_runs) {
