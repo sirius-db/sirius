@@ -170,6 +170,7 @@ class FixtureTests(unittest.TestCase):
             "pixi.lock",
             "cmake/sirius-config.cmake.in",
             "src/planner/connector_registry.cpp",
+            "src/planner/sirius_physical_plan_generator.cpp",
             "src/creator/task_creator.hpp",
             "src/parallel/task_executor.cpp",
             "src/exec/query_admission.hpp",

@@ -44,6 +44,7 @@ on:
       - "src/planner/CMakeLists.txt"
       - "src/planner/paimon_*"
       - "src/planner/connector_registry.cpp"
+      - "src/planner/sirius_physical_plan_generator.cpp"
       - "test/cpp/scan_manager/test_preparation_ledger.cpp"
       - "test/cpp/scan_manager/test_readahead_lifecycle.cpp"
       - "test/cpp/downgrade/test_downgrade_executor.cpp"

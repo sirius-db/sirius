@@ -574,10 +574,14 @@ if (mode == "exit" and not listing) or (mode=="discovery-exit" and listing) or (
             names["[paimon_e2e_history]"] = sorted(HISTORY_CASES)
             # Independent Catch inventory, not derived from the driver's allowlist.
             names[SIGNED_SQL] = [
+                "A signed provider loaded before Sirius retains its binding",
                 "Bound Paimon joins keep their original rows or fail before execution",
                 "Paimon wide scans preserve safe bound fallback",
             ]
             if "--read-plan" in options:
+                names["[paimon_sql_policy]"].append(
+                    "Paimon trace requires a regular file without following symlinks"
+                )
                 names[SIGNED_SQL].extend(
                     [
                         "Paimon HOST admission waits outside the execution slot",
@@ -828,6 +832,8 @@ if (mode == "exit" and not listing) or (mode=="discovery-exit" and listing) or (
 
     def test_required_signed_sql(self):
         for mode, fragment in (
+            ("bound", "loaded before Sirius"),
+            ("physical-full", "loaded before Sirius"),
             ("bound", "wide scans"),
             ("physical-full", "wide scans"),
             ("physical-full", "schema publication"),
@@ -848,6 +854,7 @@ if (mode == "exit" and not listing) or (mode=="discovery-exit" and listing) or (
             ("paimon_append_plan", "budget coordinator"),
             ("paimon_append_plan", "validates corrupt file metadata"),
             ("paimon_append_plan", "SDK predicate pushdown"),
+            ("paimon_sql_policy", "regular file without following symlinks"),
             ("paimon_sql_policy", "predicate translator"),
             ("paimon_sql_policy", "resources"),
             ("paimon_signed_capabilities", "statement floor"),

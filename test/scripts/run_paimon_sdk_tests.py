@@ -23,6 +23,7 @@ from run_e2e import (
 
 
 PLAN_CASES = {
+    "Paimon bounds supplied schema before parsing even without a snapshot",
     "Paimon budget coordinator parks and resumes pressured scans",
     "Paimon distinguishes statement floors regardless of the last registered scan",
     "Paimon credits only unused pool allowance to the host balance",
@@ -42,6 +43,9 @@ PLAN_CASES = {
 }
 
 DESCRIPTOR_CASES = {
+    "Paimon keeps both explicit and predicate-derived partition pruning",
+    "Two simultaneous Paimon plans settle separate slots of one budget",
+    "Paimon validates every decimal pruning literal before SDK conversion",
     "Paimon authorizes only snapshot-bound and historical append snapshots",
     "Paimon RAW keeps the grant and checks all writer fields for narrow projections",
     "Paimon SDK predicate pushdown validates filters and binds per-file descriptors",
@@ -58,6 +62,11 @@ DESCRIPTOR_CASES = {
 COMPONENT_CASES = {
     "append": {
         "paimon_append": {
+            "Paimon filters physical INT64 decimals and retains residual NULL rows",
+            "Paimon predicates only trust current INT64 statistics with type order",
+            "Paimon trace appends only to regular files",
+            "Paimon budgets only translatable reader predicates before building device literals",
+            "Paimon only reports capacity for valid pre-execution grants",
             "Paimon projected chunks stay between the leading magic and the serialized footer",
             "Paimon append prunes Parquet row groups and applies reader pushdown filters safely",
             "Paimon mapped append decodes writer names and synthesizes only explicit constants",
@@ -86,10 +95,13 @@ COMPONENT_CASES = {
     },
     "mor": {
         "paimon_merge_group": {
+            "Only valid Paimon groups can decline for capacity",
             "Paimon charges both runs even when very few keys overlap",
             "Paimon budgets reinsert runs and compacted output separately",
         },
         "paimon_deduplicate": {
+            "Paimon packs fragmented date runs and checks every section boundary",
+            "Paimon suppresses an older insert across a selection boundary",
             "Paimon applies a stale-value filter after version resolution",
             "Paimon validates decoded runs before concatenating physical sections",
         },
@@ -183,6 +195,7 @@ SESSION_REQUIRED = {
 }
 SIGNED_SQL = "[paimon_signed_sql]"
 SIGNED_CASES = {
+    "A signed provider loaded before Sirius retains its binding",
     "Bound Paimon joins keep their original rows or fail before execution",
     "Paimon wide scans preserve safe bound fallback",
 }
@@ -450,6 +463,10 @@ def main():
             policy.update(SESSION_REQUIRED)
             if args.read_plan:
                 policy.update(MOR_POLICY_CASES)
+        if args.read_plan:
+            policy.add(
+                "Paimon trace requires a regular file without following symlinks"
+            )
         groups["policy"] = ("[paimon_sql_policy]", len(policy), policy)
         signed = NATIVE_SIGNED_CASES if args.read_plan else SIGNED_CASES
         groups["signed-sql"] = (SIGNED_SQL, len(signed), signed)
