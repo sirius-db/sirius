@@ -197,7 +197,9 @@ For the routing cases, install the signed provider in a fresh home as above
 and use that same `HOME` when running the command. Add `--sql-policy bound`
 for the original veto or `--sql-policy session` when the session option is
 available. Both require `--provider-sha256` with the independently verified
-extension digest from the signed CPU instructions. CI chooses from the source tree before inspecting test reports.
+extension digest from the signed CPU instructions. The policy cases use
+`LOAD paimon` with the default Linux amd64 DuckDB v2.0.1 installation under
+that `HOME`. Point `SIRIUS_PAIMON_TEST_EXTENSION` at that file. CI chooses from the source tree before inspecting test reports.
 
 The stock command also probes the descriptor API at build time and checks
 reordered append mappings, an empty table, an unknown snapshot, deletion

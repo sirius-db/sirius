@@ -195,7 +195,8 @@ NATIVE_SIGNED_CASES = SIGNED_CASES | {
 
 ORACLE_CASES = {
     "Paimon SDK distinguishes a table without snapshots from an unknown snapshot",
-    "Paimon SDK exposes deletion masks and complete merge runs at bound snapshots",
+    "Paimon SDK exposes deletion masks at snapshot four",
+    "Paimon SDK exposes complete merge runs at snapshot three",
     "Paimon SDK copies append rows at the bound snapshot before closing the reader",
     "Paimon SDK optimized PK planning omits a live row at the same snapshot",
 }
@@ -395,6 +396,15 @@ def main():
         provider = canonical_parent(
             os.environ["SIRIUS_PAIMON_TEST_EXTENSION"], "SIRIUS_PAIMON_TEST_EXTENSION"
         )
+
+        # The policy cases LOAD paimon from the pinned Linux host's default
+        # extension directory. Never hash a separate user-supplied copy.
+        installed = (
+            canonical_directory(os.environ["HOME"], "HOME")
+            / ".duckdb/extensions/v2.0.1/linux_amd64/paimon.duckdb_extension"
+        )
+        if provider != installed:
+            parser.error(f"Expected signed provider under HOME at {installed}")
 
         def check_provider():
             actual = digest(provider)

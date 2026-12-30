@@ -353,6 +353,12 @@ if (mode == "exit" and not listing) or (mode=="discovery-exit" and listing) or (
             )
             binary.chmod(0o700)
             reports = root / "reports"
+            installation = Path(
+                ".duckdb/extensions/v2.0.1/linux_amd64/paimon.duckdb_extension"
+            )
+            provider = root / installation
+            provider.parent.mkdir(parents=True)
+            provider.write_bytes(b"not an ELF")
             names = {
                 tag: sorted(required)
                 + [f"extra {i}" for i in range(minimum - len(required))]
@@ -413,7 +419,6 @@ if (mode == "exit" and not listing) or (mode=="discovery-exit" and listing) or (
                 )
                 for file in [
                     "libpaimon.so",
-                    "provider",
                     *SHARED_NATIVE_MODULES.values(),
                 ]:
                     (root / file).write_bytes(b"not an ELF")
@@ -425,7 +430,7 @@ if (mode == "exit" and not listing) or (mode=="discovery-exit" and listing) or (
                 alias.symlink_to(root)
                 extra_env = dict(
                     SIRIUS_TEST_PAIMON_SDK_LIB_DIR=str(alias),
-                    SIRIUS_PAIMON_TEST_EXTENSION=str(alias / "provider"),
+                    SIRIUS_PAIMON_TEST_EXTENSION=str(alias / installation),
                 )
                 if mode == "physical-opt-out":
                     extra_env["SIRIUS_PAIMON_KEYED_DB"] = ""
@@ -537,7 +542,7 @@ if (mode == "exit" and not listing) or (mode=="discovery-exit" and listing) or (
                         images_map = {
                             "host": img_entry(resolved_bin),
                             "backend": img_entry(resolved_bin),
-                            "provider": img_entry(resolved_root / "provider"),
+                            "provider": img_entry(resolved_root / installation),
                             "sdk": img_entry(resolved_root / "libpaimon.so"),
                         }
                         plugins_list = [
@@ -613,9 +618,12 @@ if (mode == "exit" and not listing) or (mode=="discovery-exit" and listing) or (
             env.pop("SIRIUS_PAIMON_KEYED_DB", None)
             env["SIRIUS_TEST_DV_ROOT"] = str(root / "wrong")
             if mode != "stock":
-                provider = root / "provider"
-                if not provider.exists():
-                    provider.write_bytes(b"not an ELF")
+                extra_env["HOME"] = str(root.resolve())
+                if mode == "wrong-home":
+                    other = root / "other" / installation
+                    other.parent.mkdir(parents=True)
+                    other.write_bytes(provider.read_bytes())
+                    extra_env["SIRIUS_PAIMON_TEST_EXTENSION"] = str(other)
                 extra_env.setdefault("SIRIUS_PAIMON_TEST_EXTENSION", str(provider))
                 options.extend(
                     ["--provider-sha256", hashlib.sha256(b"not an ELF").hexdigest()]
@@ -651,6 +659,11 @@ if (mode == "exit" and not listing) or (mode=="discovery-exit" and listing) or (
                 capture_output=True,
                 text=True,
             )
+            if mode == "wrong-home":
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("Expected signed provider under HOME", result.stderr)
+                self.assertFalse((reports / "plan").exists())
+                return
             if mode in ("wrong-provider", "missing-provider-pin"):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(
@@ -726,7 +739,7 @@ if (mode == "exit" and not listing) or (mode=="discovery-exit" and listing) or (
                 )
                 self.assertEqual(
                     report["inputs"]["artifacts"]["paimon_provider"]["path"],
-                    str(root.resolve() / "provider"),
+                    str(root.resolve() / installation),
                 )
                 self.assertFalse((root / "summary").exists())
             elif mode == "physical-ci-revisions-pass":
@@ -830,6 +843,7 @@ if (mode == "exit" and not listing) or (mode=="discovery-exit" and listing) or (
     def test_required_native_cases(self):
         for tag, fragment in (
             ("paimon_sdk_oracle", "complete merge runs"),
+            ("paimon_sdk_oracle", "deletion masks"),
             ("paimon_sdk_oracle", "unknown snapshot"),
             ("paimon_append_plan", "budget coordinator"),
             ("paimon_append_plan", "validates corrupt file metadata"),
@@ -864,6 +878,7 @@ if (mode == "exit" and not listing) or (mode=="discovery-exit" and listing) or (
         for mode in (
             "ok",
             "physical-full",
+            "wrong-home",
             "wrong-provider",
             "missing-provider-pin",
             "physical-session",
