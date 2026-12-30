@@ -504,8 +504,19 @@ TEST_CASE("one worker per process exchanges batches over NIXL", "[.][nixl_multip
   cfg.staging      = staging_from_env();
   cfg.lanes        = count_from_env("SIRIUS_EXCHANGE_TCP_LANES", 0);
 
+  cfg.notification_bytes = count_from_env("SIRIUS_TEST_NOTIFICATION_BYTES", cfg.notification_bytes);
+  cfg.connect_timeout =
+    std::chrono::milliseconds{count_from_env("SIRIUS_TEST_CONNECT_TIMEOUT_MS", 120000)};
   // 1 MiB frames; batches of about 7 MiB take several.
   nixl_worker r(cfg, MiB);
+  if (auto const* expected = std::getenv("SIRIUS_TEST_EXPECT_NOTIFICATION_BYTES")) {
+    for (worker_t peer = 0; peer < world; ++peer) {
+      if (peer != cfg.worker) {
+        CHECK(r.fab->notification_limit(peer) ==
+              std::stoul(expected) - (r.fab->host_staged(peer) ? 17 : 0));
+      }
+    }
+  }
   r.start();
   send_all(*r.t, {1, 2}, 3, 200'000);
   check_all(r.got, cfg.worker, world, {1, 2}, 3, 200'000);

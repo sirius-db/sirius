@@ -16,6 +16,7 @@
 
 #include "exchange/exchange_service.hpp"
 
+#include "exchange/stream_schema.hpp"
 #include "log/logging.hpp"
 #include "sirius/exception.hpp"
 
@@ -94,6 +95,7 @@ exchange_service::exchange_service(fabric& fabric,
                 std::make_exception_ptr(sirius::internal_exception(
                   "exchange: query {} failed on worker {}: {}", query, from, what)));
     }};
+  opts.discard = [this](stream_id id) { return _registry.discard(inbox_of(id, _worker)); };
   auto given   = std::move(opts.on_tick);
   opts.on_tick = [this, given = std::move(given)](std::chrono::steady_clock::time_point now) {
     if (given) { given(now); }
@@ -172,6 +174,21 @@ void exchange_service::shutdown()
   if (stopped) { stopped->stop(); }
 }
 
+void exchange_service::declare_stream(stream_id stream, stream_schema schema)
+{
+  try {
+    std::lock_guard lock{_mutex};
+    if (!_transport) { throw internal_exception("exchange: service has shut down"); }
+    if (retired(query_of(stream))) {
+      throw invalid_input_exception("exchange: declaring a retired stream {}", stream);
+    }
+    _transport->declare_stream(stream, std::move(schema));
+  } catch (std::exception const& e) {
+    abort(query_of(stream), e.what());
+    throw;
+  }
+}
+
 void exchange_service::attach(stream_id stream, std::shared_ptr<inbound> receiver)
 {
   if (!_registry.attach(inbox_of(stream, _worker), std::move(receiver))) {
@@ -237,7 +254,7 @@ void exchange_service::throw_if_failed()
   if (auto const error = _registry.failure()) { std::rethrow_exception(error); }
 }
 
-void exchange_service::detach(stream_id stream) { _registry.detach(inbox_of(stream, _worker)); }
+void exchange_service::detach(stream_id stream) { detach(inbox_of(stream, _worker)); }
 
 void exchange_service::detach(inbox_key const& key)
 {
@@ -245,8 +262,9 @@ void exchange_service::detach(inbox_key const& key)
     throw sirius::invalid_input_exception(
       "exchange: inbox receiver worker {} is not this worker, {}", key.receiver, _worker);
   }
-  (void)stream_id_of(key.execution, key.edge);
+  auto const stream = stream_id_of(key.execution, key.edge);
   _registry.detach(key);
+  if (auto running = running_transport()) { running->detached(stream, retired(query_of(stream))); }
 }
 
 bool exchange_service::retired(distributed_query_id query) const

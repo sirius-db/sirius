@@ -64,21 +64,35 @@ The sink ends its producer's pipeline; the source starts the consumer's.
 
 From the bottom up. Each layer is tested without the ones above it.
 
-### Wire format (`src/exchange/wire.*`, `batch_io.*`)
+### Wire format (`src/exchange/protocol.*`, `stream_schema.*`, `wire.*`, `batch_io.*`)
 
 A batch travels as one logical byte stream, cut into frames. Each column's buffers (null mask,
 data, and for `STRING` the offsets child) sit at the offsets cuCascade's `column_metadata` gives,
 256-byte aligned. That is the layout the host tier keeps its tables in, so one set of frames can
 land on the GPU or in host blocks. The header (rows, stream bytes, column metadata) travels in
-the first frame's notification and is checked before anything is allocated. Columns are
-fixed-width or `STRING`.
+the notification for frame zero. The receiver checks it before reserving the destination.
+The compact layout stores 24 bytes per batch plus 8 per fixed-width column, 14 per decimal
+or 12/16 per string (32/64-bit offsets). It derives aligned buffer offsets from the sizes.
+The versioned frame envelope costs 92 bytes plus 8 for an explicit position. Host staging
+adds 17 bytes. A declaration checks its largest possible header against every relevant path.
+The sender also checks the actual encoded size before queueing a batch. Oversize headers
+fail the query before posting that batch. The receiver never needs another credit for metadata.
+
+The static planner declares the stream on every worker, including the streams used by
+collectives. Each frame and end carries its execution, edge, sender and receiver, partition
+count and a 128-bit fingerprint of the ordered logical and physical types, including allowed
+alternate carriers, gather target and ordering mode. Batch null masks may vary. The receiver
+checks physical columns too. Before a local declaration exists it remembers the binding and
+observed carriers, including the binding of an empty end. Declaration checks them before
+attach replays any events. A mismatch fails that query. The unplanned low-level API uses a
+reserved zero fingerprint. It cannot match a planned exchange.
 
 - `outgoing_batch` holds a GPU batch read-only, so it cannot spill mid-send. It copies a sliced
   table first, and copies any stream range into a frame with one batched copy.
 - `incoming_batch` lands a batch without waiting: on the GPU if a reservation is free now, else
   in host blocks, else it refuses. It then seals the frames into a GPU or host `data_batch`.
 
-### Transport (`src/exchange/transport.*`, `messages.*`, `fabric.hpp`)
+### Transport (`src/exchange/transport.*`, `protocol.*`, `fabric.hpp`)
 
 Each worker has a send ring and a receive ring. Both are fixed-size frames in one device region,
 and they are the only memory NIXL registers. The region comes from `cuMemCreate` with a fabric
@@ -132,9 +146,21 @@ worker:
 
 1. registers both rings with the UCX backend;
 2. fetches every peer's metadata;
-3. sends each peer a hello naming its receive ring's address, size and device.
+3. exchanges a version 2 hello with the world size, ring geometry, alignment, device,
+   routing information and notification budget. Every peer's metadata must cover its ring.
+4. confirms the selected route and probes both directions. Each worker posts a one-byte
+   write to its own slice with the smaller offered notification size, including any staging
+   envelope. The peer checks the whole notification and acknowledges it after landing.
+   `nixl_exchange_options::notification_bytes` defaults to 2 MiB as a local resource limit.
+   The main agent uses 2112 KiB TCP send and receive segments to avoid fragmented
+   active messages for shared-memory notifications. This can increase host memory
+   use. Specifying either UCX TCP segment size leaves both to UCX. Writer and lane
+   settings are unchanged.
+   A failed probe stops startup. The runtime also waits for peers to finish any timed NVLink
+   writes before serving queries.
 
-It returns once every peer's metadata covers that ring. The listener serves metadata before the
+Upgrade all workers together. A legacy hello fails startup. To roll back, restart the
+whole group with the previous binary. The listener serves metadata before the
 rings are registered, so a peer fetched too early is fetched again. After the hello, everything
 is a NIXL write or a notification. There is no TCP or RPC channel of our own. Between GPUs on one
 host, UCX picks `cuda_ipc` zero-copy.
@@ -306,10 +332,10 @@ partitions are merged concurrently. The order is in each output's position, the 
 sink sorts by. The ordered gather keeps it the same way:
 
 - `distribute_plan()` marks the sink of an ordered gather (`exchange_spec::ordered`).
-- That sink sends each batch with its task output's position as the batch number
-  (`transport::send(..., number)`), in place of the transport's count of sends. The number rides
-  in the frame notifications that already name the batch, so the wire format is unchanged, and
-  the end of stream still carries how many batches were sent.
+- That sink supplies the task output position through `transport::send(..., number)`.
+  Frame notifications carry this potentially sparse position separately from a dense,
+  per-sender batch sequence. The end counts sends. It may arrive before the data, but the
+  receiver waits for delivery of every sequence in that range before reporting the end.
 - Only worker 0 buffers batches for reordering. Its source holds them by (worker, number) in its
   port's repository until every sender has ended. A remote sender still holds an outgoing batch
   while waiting for queue space and while the transport stages its frames.
@@ -793,7 +819,8 @@ files on two GPU workers and compares each answer with DuckDB's: it needs no tes
 | File | Role |
 |---|---|
 | `src/exchange/wire.*`, `batch_io.*` | Batch layout on the wire; sending and landing a batch |
-| `src/exchange/transport.*`, `messages.*` | Credits, landing, end of stream, failure |
+| `src/exchange/protocol.*`, `stream_schema.*` | Versioned notifications and static stream bindings |
+| `src/exchange/transport.*`, `stream_progress.hpp` | Credits, landing, end of stream, failure |
 | `src/exchange/fabric.*`, `nixl_fabric.*` | Rings; the NIXL fabric and its start-up |
 | `src/exchange/exchange_service.*`, `exchange_runtime.*`, `all_gather.*` | A process's exchange; collectives |
 | `src/exchange/distributed_session.*` | A process's distributed state: its exchange, query numbering, each window's query, the statement that holds a gateway's number, abort and retire. `SiriusContext` creates it at the first distributed use, or at the first statement under a gateway's number; a process with neither has none |

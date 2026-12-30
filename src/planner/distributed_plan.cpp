@@ -20,6 +20,7 @@
 #include "data/data_batch_utils.hpp"
 #include "exchange/all_gather.hpp"
 #include "exchange/exchange_service.hpp"
+#include "exchange/stream_schema.hpp"
 #include "exchange/wire.hpp"
 #include "expression/ast/utils.hpp"
 #include "log/logging.hpp"
@@ -393,6 +394,20 @@ struct rewriter {
         senders.insert(r);
       }
     }
+    // The source can replay an early batch or empty EOS in its constructor.
+    // Bind both ends to the plan before constructing either operator.
+    auto const target = decided.spec.routing == exchange_spec::mode::gather
+                          ? std::optional{decided.spec.target}
+                          : std::nullopt;
+    auto const& physical =
+      child->has_physical_overrides() ? child->get_physical_types() : physical_types_of(types);
+    service->declare_stream(id,
+                            exchange::describe_stream(service->world_size(),
+                                                      physical,
+                                                      types,
+                                                      child->get_alternate_physical_types(),
+                                                      target,
+                                                      decided.ordered));
     auto sink =
       duckdb::make_uniq<op::sirius_physical_exchange_sink>(types, rows, service, id, decided.spec);
     auto source = duckdb::make_uniq<op::sirius_physical_exchange_source>(
@@ -402,6 +417,10 @@ struct rewriter {
     if (child->has_physical_overrides()) {
       sink->set_physical_types(child->get_physical_types());
       source->set_physical_types(child->get_physical_types());
+    }
+    if (!child->get_alternate_physical_types().empty()) {
+      sink->set_alternate_physical_types(child->get_alternate_physical_types());
+      source->set_alternate_physical_types(child->get_alternate_physical_types());
     }
     auto* sink_ptr = sink.get();
     sink->children.push_back(std::move(child));
@@ -518,6 +537,12 @@ struct rewriter {
     // One stream per admitted key: key k merges on first + k. The keys are fixed while planning,
     // so every worker reserves the same streams.
     auto const first = exchange::make_stream_id(query, next_stream);
+    for (std::size_t k = 0; k < keys; ++k) {
+      service->declare_stream(
+        first + k,
+        exchange::describe_stream(service->world_size(),
+                                  std::array{cudf::data_type{cudf::type_id::UINT32}}));
+    }
     next_stream += static_cast<std::uint32_t>(keys);
     install_filter_merge(join,
                          std::make_shared<op::bloom_all_gather_merge>(service, first, keys, *gpu),
@@ -782,12 +807,13 @@ bool require_same_description(plan_description const& description,
                                       stream,
                                       telemetry::batch_telemetry_info{});
   // The query's last stream id: the rewrite numbers its exchanges up from 1.
-  auto const all = exchange::all_gather(
-    service,
-    exchange::make_stream_id(query, (std::uint64_t{1} << exchange::query_stream_bits) - 1),
-    mine,
-    gpu,
-    stream.get());
+  auto const id =
+    exchange::make_stream_id(query, (std::uint64_t{1} << exchange::query_stream_bits) - 1);
+  service.declare_stream(
+    id,
+    exchange::describe_stream(service.world_size(),
+                              std::array{cudf::data_type{cudf::type_id::INT64}}));
+  auto const all = exchange::all_gather(service, id, mine, gpu, stream.get());
   // Validate every payload before queuing copies. Keep the read locks until the copies finish.
   std::vector<cucascade::read_only_data_batch> held;
   std::vector<std::int64_t const*> payloads;
@@ -1144,12 +1170,16 @@ struct complete_group_pass {
       }
       columns.push_back(device_column(values, cudf::type_id::INT64));
     }
-    auto mine = sirius::make_data_batch(std::make_unique<cudf::table>(std::move(columns)),
+    auto mine     = sirius::make_data_batch(std::make_unique<cudf::table>(std::move(columns)),
                                         *gpu,
                                         cudf::get_default_stream(),
                                         telemetry::batch_telemetry_info{});
-    auto const all =
-      exchange::all_gather(*service, stream(), mine, *gpu, cudf::get_default_stream());
+    auto const id = stream();
+    service->declare_stream(id,
+                            exchange::describe_stream(service->world_size(),
+                                                      std::vector<cudf::data_type>(
+                                                        4, cudf::data_type{cudf::type_id::INT64})));
+    auto const all = exchange::all_gather(*service, id, mine, *gpu, cudf::get_default_stream());
     std::vector<std::array<std::int64_t, 4>> out;
     for (auto const& theirs : all) {
       if (!theirs) { continue; }
@@ -1850,6 +1880,21 @@ void install_sort_boundaries(op::sirius_physical_sort_sample& sample,
 {
   // The sample writes the exchange boundaries into its layout, where the sink reads them.
   sink.set_range_layout(sample.range_layout());
+  // The local sample can be empty and expose no cuDF columns.
+  auto const& carriers =
+    sink.has_physical_overrides() ? sink.get_physical_types() : physical_types_of(sink.types);
+  std::vector<cudf::data_type> keys;
+  std::vector<logical_type> logical;
+  std::vector<std::optional<cudf::data_type>> alternatives;
+  for (auto key : sink.spec().key_columns) {
+    if (!sink.get_alternate_physical_types().empty()) {
+      alternatives.push_back(sink.get_alternate_physical_types().at(key));
+    }
+    keys.push_back(carriers.at(key));
+    logical.push_back(sink.types.at(key));
+  }
+  service->declare_stream(
+    stream, exchange::describe_stream(service->world_size(), keys, logical, alternatives));
   auto boundaries = std::make_shared<op::sample_all_gather_boundaries>(
     std::move(service),
     stream,

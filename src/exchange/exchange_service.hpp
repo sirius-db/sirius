@@ -60,6 +60,9 @@ class exchange_service {
   [[nodiscard]] worker_t worker() const noexcept { return _worker; }
   [[nodiscard]] worker_t world_size() const noexcept { return _world_size; }
 
+  /// Validate early arrivals before attaching a receiver or sending (including an empty end).
+  void declare_stream(stream_id stream, stream_schema schema);
+
   /// See transport::send for @p number.
   /// @throws the exchange's error once it has failed, or the query's once it was aborted.
   void send(stream_id stream,

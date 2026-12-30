@@ -104,6 +104,7 @@ class static_stream_registry {
   /// Execution {0, 0} never retires.
   void retire_range(execution_id first, execution_id last);
   [[nodiscard]] bool retired(execution_id execution) const;
+  [[nodiscard]] bool discard(inbox_key const& key) const;
 
   /// The first attached receiver after @p after in key order, or the first of all; none past the
   /// last. Allocates nothing.

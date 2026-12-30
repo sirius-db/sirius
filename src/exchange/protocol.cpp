@@ -113,6 +113,24 @@ void check_frame(frame const& f, std::size_t header)
   require((f.k == 0) == (header != 0), "only frame zero carries a header");
 }
 
+frame take_frame(std::string_view& in, std::uint16_t flags)
+{
+  frame f{};
+  f.key          = take_key(in);
+  f.sequence     = take<std::uint64_t>(in);
+  f.k            = take<std::uint32_t>(in);
+  f.recv_frame   = take<std::uint32_t>(in);
+  f.bytes        = take<std::uint64_t>(in);
+  f.frames       = take<std::uint32_t>(in);
+  auto const n   = take<std::uint32_t>(in);
+  f.stream_bytes = take<std::uint64_t>(in);
+  f.binding      = take_binding(in);
+  if (flags & positioned) { f.position = take<std::uint64_t>(in); }
+  require(n == in.size(), "invalid header length");
+  check_frame(f, n);
+  return f;
+}
+
 void put_diagnostic(std::string& out, std::string_view what, std::size_t budget)
 {
   require(out.size() + 2 <= budget, "diagnostic budget exceeded");
@@ -221,6 +239,39 @@ std::string encode(notification const& value, std::size_t budget)
   return out;
 }
 
+bool is_frame(std::string_view body)
+{
+  return !body.empty() && body.front() == static_cast<char>(kind::frame);
+}
+
+void check_staged(std::string_view body,
+                  std::size_t budget,
+                  worker_t from,
+                  worker_t self,
+                  std::uint32_t first,
+                  std::uint32_t count,
+                  std::size_t frame_size,
+                  std::uint64_t offset,
+                  std::uint64_t bytes)
+{
+  require(
+    body.size() <= budget && take<kind>(body) == kind::frame && take<std::uint8_t>(body) == version,
+    "invalid staged envelope");
+  auto const flags = take<std::uint16_t>(body);
+  require(flags == 0 || flags == positioned, "invalid staged flags");
+  auto const f = take_frame(body, flags);
+  (void)static_stream(f.key, from, self);
+  // take_frame already bounds the sum. Check the byte extent before multiplying.
+  require(frame_size && f.recv_frame + f.frames <= UINT64_MAX / frame_size,
+          "invalid staged ring extent");
+  require(
+    f.recv_frame >= first && f.frames <= count && f.recv_frame - first <= count - f.frames &&
+      f.recv_frame * frame_size == offset && f.bytes == bytes &&
+      (bytes - 1) / frame_size + 1 == f.frames && f.k <= (f.stream_bytes - 1) / frame_size &&
+      bytes == std::min<std::uint64_t>(frame_size * f.frames, f.stream_bytes - frame_size * f.k),
+    "staged write does not match its frames");
+}
+
 notification decode(std::string_view in, std::size_t budget)
 {
   require(in.size() <= budget && in.size() <= UINT32_MAX, "notification exceeds budget");
@@ -233,19 +284,7 @@ notification decode(std::string_view in, std::size_t budget)
           "unknown flags");
   switch (type) {
     case kind::frame: {
-      frame f{};
-      f.key          = take_key(in);
-      f.sequence     = take<std::uint64_t>(in);
-      f.k            = take<std::uint32_t>(in);
-      f.recv_frame   = take<std::uint32_t>(in);
-      f.bytes        = take<std::uint64_t>(in);
-      f.frames       = take<std::uint32_t>(in);
-      auto const n   = take<std::uint32_t>(in);
-      f.stream_bytes = take<std::uint64_t>(in);
-      f.binding      = take_binding(in);
-      if (flags & positioned) { f.position = take<std::uint64_t>(in); }
-      require(n == in.size(), "invalid header length");
-      check_frame(f, n);
+      auto f = take_frame(in, flags);
       f.header.assign(in.begin(), in.end());
       return f;
     }

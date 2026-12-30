@@ -21,7 +21,11 @@
 #include "catch.hpp"
 #include "exchange/messages.hpp"
 #include "exchange/service_test_utils.hpp"
+#include "exchange/stream_schema.hpp"
+#include "exchange/wire.hpp"
+#include "helper/logical_type.hpp"
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -462,4 +466,169 @@ TEST_CASE("a transport failure still replays what was held before it, then tells
   CHECK_THAT(events[2].message, Catch::Matchers::ContainsSubstring("restart every worker"));
   c[0].detach(unattached);
   c[0].detach(trigger);
+}
+
+TEST_CASE("declared streams check logical types and empty ends without failing other queries",
+          "[exchange][protocol][operators]")
+{
+  using namespace sirius::exchange;
+  services c(2);
+  auto const id     = make_stream_id(45, 9);
+  auto const next   = make_stream_id(46, 9);
+  auto const words  = std::array{cudf::data_type{cudf::type_id::INT64}};
+  auto const schema = describe_stream(
+    2, words, std::array{sirius::logical_type::make(sirius::type_id::BIGINT)}, {}, 1);
+  auto wrong =
+    describe_stream(2, words, std::array{sirius::logical_type::make_decimal(17, 2)}, {}, 1);
+  CHECK(schema.binding.partitions == 1);
+  // XXH3-128 of 53584332000100000006424947494e540204010000000000.
+  std::array<std::uint8_t, 16> const golden{
+    0x04, 0x9f, 0x48, 0x2c, 0xa9, 0xde, 0x5a, 0xa4, 0xea, 0xc3, 0x13, 0x94, 0x56, 0x67, 0x57, 0x50};
+  CHECK(schema.binding.schema == golden);
+  CHECK(schema.binding.schema != wrong.binding.schema);
+  c[0].declare_stream(id, schema);
+  auto fail = std::make_shared<recorder>();
+  c[0].attach(id, fail);
+  SECTION("an empty end reaches an already bound receiver")
+  {
+    c[1].declare_stream(id, wrong);
+    auto receiver = std::make_shared<recorder>();
+    c[1].attach(id, receiver);
+    c[0].close(id, 1);
+    auto events = receiver->wait_for(1);
+    REQUIRE(events.front().what == kind::error);
+    CHECK_THAT(events.front().message, Catch::Matchers::ContainsSubstring("binding mismatch"));
+  }
+  SECTION("nonempty, no EOS")
+  {
+    c[1].declare_stream(id, wrong);
+    auto receiver = std::make_shared<recorder>();
+    c[1].attach(id, receiver);
+    c[0].send(id, 1, key_batch(1, 100000));
+    CHECK(receiver->wait_for(1).front().what == kind::error);
+  }
+  SECTION("a declaration checks the end already waiting for attachment")
+  {
+    auto const barrier = make_stream_id(47, 2);
+    auto seen          = std::make_shared<recorder>();
+    c[1].attach(barrier, seen);
+    c[0].close(id, 1);
+    c[0].close(barrier, 1);
+    REQUIRE(seen->wait_for(1).front().what == kind::end);
+    CHECK_THROWS_WITH(c[1].declare_stream(id, wrong),
+                      Catch::Matchers::ContainsSubstring("binding mismatch"));
+  }
+  CHECK(fail->wait_for(1).front().what == kind::error);
+  c[0].declare_stream(next, schema);
+  c[1].declare_stream(next, schema);
+  auto good = std::make_shared<recorder>();
+  c[1].attach(next, good);
+  CHECK_THROWS(c[0].close(next, 0));
+  c[0].send(next, 1, key_batch(10, 100000));
+  c[0].close(next, 1);
+  auto events = good->wait_for(2);
+  CHECK(events[0].what == kind::batch);
+  CHECK(events[1].what == kind::end);
+}
+
+TEST_CASE("unordered plans reject explicit positions before publication", "[exchange][protocol]")
+{
+  using namespace sirius::exchange;
+  services c(2);
+  auto const id    = make_stream_id(48, 1);
+  auto const words = std::array{cudf::data_type{cudf::type_id::INT64}};
+  c[0].declare_stream(id, describe_stream(2, words));
+  for (worker_t to : {0u, 1u}) {
+    CHECK_THROWS(c[0].send(id, to, key_batch(1, 10), true, 17));
+    CHECK_NOTHROW(c[0].send(id, to, key_batch(1, 10)));
+    c[0].close(id, to);
+  }
+}
+
+TEST_CASE("physical overrides, fixed point scale and SQL precision are part of a binding",
+          "[exchange][protocol]")
+{
+  using namespace sirius::exchange;
+  auto const dec  = std::array{cudf::data_type{cudf::type_id::DECIMAL64, -2}};
+  auto const type = std::array{sirius::logical_type::make_decimal(14, 2)};
+  auto const a    = describe_stream(3, dec, type);
+  CHECK(a.binding.partitions == 3);
+  CHECK(a.binding == describe_stream(3, dec, type).binding);
+  CHECK(a.binding !=
+        describe_stream(3, dec, std::array{sirius::logical_type::make_decimal(15, 2)}).binding);
+  CHECK(a.binding !=
+        describe_stream(3, dec, std::array{sirius::logical_type::make_decimal(14, 1)}).binding);
+  CHECK(
+    a.binding !=
+    describe_stream(3, std::array{cudf::data_type{cudf::type_id::DECIMAL64, -1}}, type).binding);
+  CHECK(a.binding != describe_stream(3, dec, type, {}, 2).binding);
+  CHECK_THROWS(describe_stream(3, dec, type, {}, 3));
+  auto const changed = std::array{std::optional{cudf::data_type{cudf::type_id::INT64}}};
+  auto const b       = describe_stream(3, dec, type, changed);
+  CHECK(a.binding != b.binding);
+  CHECK(b.accepts(0, *changed[0]));
+  CHECK_FALSE(a.accepts(0, *changed[0]));
+  CHECK_FALSE(b.accepts(0, cudf::data_type{cudf::type_id::STRING}));
+}
+
+TEST_CASE("retiring a query keeps bindings for its attached receivers until detach",
+          "[exchange][protocol]")
+{
+  using namespace sirius::exchange;
+  stream_schemas bindings;
+  auto const id     = make_stream_id(9, 1);
+  auto const other  = make_stream_id(10, 2);
+  auto const words  = std::array{cudf::data_type{cudf::type_id::INT64}};
+  auto const schema = describe_stream(2, words, {}, {}, 1);
+  bindings.declare(id, 1, schema);
+  bindings.declare(other, 1, schema);
+  bindings.retire(1, 10);
+  bindings.reap([&](stream_id s) { return s != id; });
+  CHECK(bindings.outgoing(id, 1, 2) == schema.binding);
+  CHECK(bindings.outgoing(other, 1, 2) != schema.binding);
+  CHECK_THROWS(bindings.observe(id, 1, stream_binding{2, {}}, nullptr));
+  bindings.retire(9, 9);
+  bindings.reap([](stream_id) { return true; });
+  CHECK(bindings.outgoing(id, 1, 2) != schema.binding);
+}
+
+TEST_CASE("the correct fingerprint cannot authorize the wrong physical payload",
+          "[exchange][protocol]")
+{
+  using namespace sirius::exchange;
+  stream_schemas bindings;
+  auto const id     = make_stream_id(2, 1);
+  auto const types  = std::array{cudf::data_type{cudf::type_id::INT64}};
+  auto const schema = describe_stream(2, types, {}, {}, 1);
+  batch_header header;
+  header.columns.emplace_back().type_id = static_cast<std::int32_t>(cudf::type_id::FLOAT64);
+  SECTION("data before planning")
+  {
+    bindings.observe(id, 1, schema.binding, &header);
+    CHECK_THROWS(bindings.declare(id, 1, schema));
+  }
+  SECTION("data after planning")
+  {
+    bindings.declare(id, 1, schema);
+    CHECK_THROWS(bindings.observe(id, 1, schema.binding, &header));
+    CHECK_THROWS(bindings.outgoing(id, 1, 2, &header));
+  }
+  SECTION("a continuation with a position arrives before an unordered plan")
+  {
+    bindings.observe(id, 1, schema.binding, nullptr, true);
+    CHECK_THROWS(bindings.declare(id, 1, schema));
+  }
+  SECTION("positions require an ordered declaration")
+  {
+    bindings.declare(id, 1, schema);
+    CHECK_THROWS(bindings.observe(id, 1, schema.binding, nullptr, true));
+    auto const ordered = describe_stream(2, types, {}, {}, 1, true);
+    bindings.declare(id + 1, 1, ordered);
+    CHECK_NOTHROW(bindings.observe(id + 1, 1, ordered.binding, nullptr, true));
+  }
+  SECTION("a non-target worker cannot receive an early end")
+  {
+    bindings.observe(id, 0, schema.binding, nullptr);
+    CHECK_THROWS(bindings.declare(id, 0, schema));
+  }
 }

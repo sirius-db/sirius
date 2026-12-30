@@ -67,8 +67,13 @@ class stream_schemas {
   [[nodiscard]] stream_binding outgoing(stream_id stream,
                                         worker_t to,
                                         worker_t world,
-                                        batch_header const* header = nullptr);
-  void observe(stream_id stream, worker_t self, stream_binding binding, batch_header const* header);
+                                        batch_header const* header = nullptr,
+                                        bool positioned            = false);
+  void observe(stream_id stream,
+               worker_t self,
+               stream_binding binding,
+               batch_header const* header,
+               bool positioned = false);
   // Retire on the engine thread, after any observation that raced with retirement.
   void retire(distributed_query_id first, distributed_query_id last);
   void reap(std::function<bool(stream_id)> const& discard);
@@ -79,7 +84,8 @@ class stream_schemas {
     std::optional<stream_schema> declared;
     std::vector<cudf::data_type> first;
     std::vector<std::optional<cudf::data_type>> second;
-    bool received = false;
+    bool received   = false;
+    bool positioned = false;
   };
   std::mutex _mutex;
   std::map<stream_id, entry> _entries;

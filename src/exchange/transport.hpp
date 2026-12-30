@@ -46,6 +46,7 @@ class memory_space;
 }  // namespace cucascade
 
 namespace sirius::exchange {
+struct stream_schema;
 
 /**
  * @brief Moves batches between the workers of an exchange, through a fabric.
@@ -112,6 +113,13 @@ class transport {
     /// current time. Must not block; a throw fails the transport. Unset: no ticks.
     std::function<void(std::chrono::steady_clock::time_point now)> on_tick;
     std::chrono::milliseconds tick_interval{100};
+    /// The static service drops failed or retired, unattached streams. Only
+    /// consulted by the engine, never under the sender queue lock.
+    std::function<bool(stream_id)> discard;
+    /// Independently bound queued descriptors and incoming metadata, including
+    /// frame bitmaps. The peer budget is part of the process budget.
+    std::size_t peer_metadata_bytes{64u << 20};
+    std::size_t metadata_bytes{256u << 20};
   };
 
   /**
@@ -150,6 +158,8 @@ class transport {
   /// an owner that shuts down while other threads may still be inside the transport, which they
   /// keep alive until they return. The destructor calls it.
   void stop();
+  void declare_stream(stream_id stream, stream_schema schema);
+  void detached(stream_id stream, bool retired);
 
   transport(transport const&)            = delete;
   transport& operator=(transport const&) = delete;

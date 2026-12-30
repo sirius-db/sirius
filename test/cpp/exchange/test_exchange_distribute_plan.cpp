@@ -22,6 +22,7 @@
 #include "exchange/all_gather.hpp"
 #include "exchange/exchange_service.hpp"
 #include "exchange/loopback_fabric.hpp"
+#include "exchange/stream_schema.hpp"
 #include "exchange/transport.hpp"
 #include "exec/query_lifecycle_registry.hpp"
 #include "op/scan/parquet_scan_types.hpp"
@@ -831,14 +832,23 @@ TEST_CASE("a planned range-exchanged sort keeps a peer's early rows until its bo
                           keys.size() * sizeof(std::int64_t),
                           cudaMemcpyHostToDevice,
                           stream.get()) == cudaSuccess);
-  // The exchange sends from its own stream.
-  stream.sync();
-  std::vector<std::unique_ptr<cudf::column>> columns;
-  columns.push_back(std::move(column));
-  auto early = sirius::make_data_batch(std::make_unique<cudf::table>(std::move(columns)),
-                                       f.gpu(),
-                                       stream,
-                                       sirius::telemetry::batch_telemetry_info{});
+  // The real range edge carries both k and v. A one-column placeholder must
+  // fail at the sender before the next (correct) batch is numbered.
+  auto batch = [&](int width) {
+    std::vector<std::unique_ptr<cudf::column>> columns;
+    for (int i = 0; i < width; ++i) {
+      columns.push_back(
+        std::make_unique<cudf::column>(column->view(), stream, f.gpu().get_default_allocator()));
+    }
+    stream.sync();
+    return sirius::make_data_batch(std::make_unique<cudf::table>(std::move(columns)),
+                                   f.gpu(),
+                                   stream,
+                                   sirius::telemetry::batch_telemetry_info{});
+  };
+  CHECK_THROWS_WITH(c.all[1].service->send(source.stream(), 0, batch(1)),
+                    Catch::Matchers::ContainsSubstring("binding mismatch"));
+  auto early = batch(2);
   c.all[1].service->send(source.stream(), 0, std::move(early));
   c.all[1].service->close(source.stream(), 0);
   c.all[0].service->close(source.stream(), 0);
@@ -1341,9 +1351,21 @@ TEST_CASE("the description check rejects incompatible worker payloads", "[exchan
   constexpr std::uint64_t query = 7;
   auto const id                 = sirius::exchange::make_stream_id(
     query, (std::uint64_t{1} << sirius::exchange::query_stream_bits) - 1);
+  // The synthetic peer declares exactly the columns it contributes, including
+  // on an empty end. Incompatible carriers now fail at the stream boundary.
+  c.all[1].service->declare_stream(id,
+                                   sirius::exchange::describe_stream(
+                                     2, std::vector<cudf::data_type>(cols, cudf::data_type{type})));
   auto peer = std::async(std::launch::async, [&] {
     return sirius::exchange::all_gather(*c.all[1].service, id, mine, gpu, stream.get());
   });
+  if (cols != 1 || type != K::INT64) {
+    CHECK_THROWS_WITH(
+      sirius::planner::require_same_description(description, *c.all[0].service, gpu, query, false),
+      Catch::Matchers::ContainsSubstring("binding mismatch"));
+    CHECK_THROWS_WITH(peer.get(), Catch::Matchers::ContainsSubstring("binding mismatch"));
+    return;
+  }
   // The description protocol still has to match with the optimization off.
   CHECK_THROWS_WITH(
     sirius::planner::require_same_description(description, *c.all[0].service, gpu, query, false),

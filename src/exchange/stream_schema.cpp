@@ -129,6 +129,7 @@ void stream_schemas::declare(stream_id stream, worker_t self, stream_schema sche
   auto& e          = it->second;
   check(added || e.binding == schema.binding, stream);
   check(!e.received || !schema.target || self == *schema.target, stream);
+  check(!e.positioned || schema.ordered, stream);
   if (e.declared) { return; }
   if (!e.first.empty()) {
     check(e.first.size() == schema.columns.size(), stream);
@@ -144,10 +145,8 @@ void stream_schemas::declare(stream_id stream, worker_t self, stream_schema sche
   e.declared.emplace(std::move(schema));
 }
 
-stream_binding stream_schemas::outgoing(stream_id stream,
-                                        worker_t to,
-                                        worker_t world,
-                                        batch_header const* header)
+stream_binding stream_schemas::outgoing(
+  stream_id stream, worker_t to, worker_t world, batch_header const* header, bool positioned)
 {
   std::lock_guard lock{_mutex};
   auto const it = _entries.find(stream);
@@ -155,14 +154,17 @@ stream_binding stream_schemas::outgoing(stream_id stream,
   // that API. It cannot satisfy a planned declaration, even for an empty EOS.
   if (it == _entries.end() || !it->second.declared) { return {world, {}}; }
   auto const& schema = *it->second.declared;
-  check((!schema.target || *schema.target == to) && (!header || schema.accepts(*header)), stream);
+  check((!positioned || schema.ordered) && (!schema.target || *schema.target == to) &&
+          (!header || schema.accepts(*header)),
+        stream);
   return schema.binding;
 }
 
 void stream_schemas::observe(stream_id stream,
                              worker_t self,
                              stream_binding binding,
-                             batch_header const* header)
+                             batch_header const* header,
+                             bool positioned)
 {
   std::lock_guard lock{_mutex};
   // Limit state from streams arriving before the plan. Do not allocate from
@@ -177,10 +179,14 @@ void stream_schemas::observe(stream_id stream,
   e.received = true;
   if (e.declared) {
     auto const& schema = *e.declared;
-    check((!schema.target || self == *schema.target) && (!header || schema.accepts(*header)),
+    check((!positioned || schema.ordered) && (!schema.target || self == *schema.target) &&
+            (!header || schema.accepts(*header)),
           stream);
     return;
   }
+  // A continuation can precede both the header and the local plan. An ordered
+  // gather may still use send order when its input supplies no positions.
+  e.positioned |= positioned;
   if (!header || binding.schema == stream_binding{}.schema) { return; }
   auto const n = header->columns.size();
   if (e.first.empty()) {

@@ -98,6 +98,9 @@ class nixl_fabric : public fabric {
     std::uint32_t lanes{0};
     /// Pinned send slots of a frame each, per lane.
     std::uint32_t slots_per_lane{2};
+    /// Startup tries this many notification bytes, capped by the peer's offer.
+    /// This is a local resource policy. A probe must actually reach the receiver.
+    std::uint32_t notification_bytes{default_notification_bytes};
   };
 
   /// Blocks until every peer is reached or @p cfg.connect_timeout passes. @p send and @p recv must
@@ -121,6 +124,10 @@ class nixl_fabric : public fabric {
                                     std::size_t dst,
                                     std::size_t bytes,
                                     std::string notification) override;
+  [[nodiscard]] std::size_t notification_limit(worker_t peer) const override;
+  /// Call after the runtime's last timed write, before handing rings to the transport.
+  void finish_probes(std::string const& failure = {});
+
   /// A frame to a peer over TCP lanes, whose send slots hold one; unbounded otherwise.
   [[nodiscard]] std::size_t max_write_bytes(worker_t peer) const override;
   [[nodiscard]] write_status status(std::uint64_t id) override;
@@ -166,6 +173,14 @@ class nixl_fabric : public fabric {
     nvlink_domain domain;
     std::string boot_id;
     bool hello{false};
+    std::uint32_t limit{};
+    bool route_ready{};
+    bool capacity_seen{};
+    bool acknowledged{};
+    bool probes_done{};
+    std::string probe_error;
+    std::uint64_t loaded_mask{};
+    std::uint32_t offered_lanes{};
     path route{path::nixl};
     /// shared_memory: the peer's receive mirror, mapped here.
     std::byte* mirror{nullptr};
@@ -231,7 +246,10 @@ class nixl_fabric : public fabric {
   /// receive ring (its notification waits in _landings), and queues the rest in _backlog.
   void take(worker_t from, std::string const& sender, std::string body);
 
+  void check_capacity(std::chrono::steady_clock::time_point deadline);
   worker_t _worker;
+  std::chrono::milliseconds _connect_timeout;
+  bool _checking_capacity{true};
   frame_ring& _send;
   frame_ring& _recv;
   int _device{0};

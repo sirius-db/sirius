@@ -16,6 +16,8 @@
 
 #include "exchange/nixl_fabric.hpp"
 
+#include "exchange/protocol.hpp"
+#include "exchange/wire.hpp"
 #include "log/logging.hpp"
 #include "sirius/exception.hpp"
 
@@ -47,6 +49,7 @@
 #include <fstream>
 #include <iterator>
 #include <mutex>
+#include <optional>
 #include <string_view>
 #include <thread>
 #include <utility>
@@ -56,14 +59,19 @@ namespace {
 
 static_assert(std::endian::native == std::endian::little, "the hello is little-endian");
 
-// A notification's first byte names its kind; the transport's kinds are 1 to 5 (messages.cpp:
-// enum class kind); these stay clear of them.
-constexpr char hello_kind = '\x7f';
+// Fabric controls occupy a separate namespace from versioned transport kinds.
+constexpr char probes_done_kind          = '\x7b';
+constexpr char capacity_kind             = '\x7a';
+constexpr char capacity_ack              = '\x79';
+constexpr char route_kind                = '\x78';
+constexpr std::uint32_t min_notification = 1024;
+constexpr char hello_kind                = '\x7f';
 // A host-staged write landed in the receiver's mirror: kind | u64 offset | u64 bytes | the
 // write's own notification.
 constexpr char staged_kind                = '\x7e';
 constexpr std::size_t staged_header_bytes = 1 + 2 * sizeof(std::uint64_t);
-constexpr std::size_t pci_bus_id_bytes    = NVML_DEVICE_PCI_BUS_ID_BUFFER_SIZE;
+static_assert(staged_header_bytes == protocol::staged_overhead);
+constexpr std::size_t pci_bus_id_bytes = NVML_DEVICE_PCI_BUS_ID_BUFFER_SIZE;
 
 // One of the sender's TCP lanes: kind | u32 lane | u32 lanes | u64 receive mirror base |
 // u64 receive mirror bytes | the lane agent's metadata.
@@ -79,12 +87,13 @@ constexpr std::chrono::seconds timed_write_limit{120};
 // A lane that stops, or that failed, gives the writes it has posted this long to end.
 constexpr std::chrono::seconds lane_give_up{10};
 
-// kind | u32 worker | u32 device | u64 receive ring base | u64 receive ring bytes | u64 frame
-// bytes | u32 pid | PCI bus id of the GPU, NUL-padded (names the receive mirror and decides host
-// staging) | u32 receive ring in fabric memory | u32 NVLink clique id | 16-byte NVLink cluster UUID
-// (all zero: no NVLink domain) | the host's boot id, NUL-padded (tells workers on other hosts
-// apart)
+// A different size also makes a pre-version worker reject this hello.
 struct hello {
+  std::uint64_t protocol;
+  std::uint32_t world;
+  std::uint32_t alignment;
+  std::uint32_t limit;
+  std::uint32_t reserved;
   worker_t worker;
   std::uint32_t device;
   std::uint64_t base;
@@ -96,7 +105,9 @@ struct hello {
   std::uint32_t clique_id;
   std::uint8_t cluster_uuid[16];
   char boot_id[40];
+  std::uint32_t padding{};
 };
+static_assert(sizeof(hello) == 160 && offsetof(hello, boot_id) == 116);
 
 struct lane_header {
   std::uint32_t lane;
@@ -630,7 +641,12 @@ struct nixl_fabric::lane {
 };
 
 nixl_fabric::nixl_fabric(config cfg, frame_ring& send, frame_ring& recv)
-  : _worker(cfg.worker), _send(send), _recv(recv), _staging(cfg.staging), _mnnvl(cfg.mnnvl)
+  : _worker(cfg.worker),
+    _connect_timeout(cfg.connect_timeout),
+    _send(send),
+    _recv(recv),
+    _staging(cfg.staging),
+    _mnnvl(cfg.mnnvl)
 {
   if (cfg.peers.empty() || cfg.worker >= cfg.peers.size()) {
     throw sirius::invalid_input_exception(
@@ -641,7 +657,13 @@ nixl_fabric::nixl_fabric(config cfg, frame_ring& send, frame_ring& recv)
       "exchange NIXL: {} TCP lanes of {} send slots each", cfg.lanes, cfg.slots_per_lane);
   }
   RMM_CUDA_TRY(cudaGetDevice(&_device));
+  if (cfg.notification_bytes < min_notification || send.frame_bytes() != recv.frame_bytes() ||
+      cfg.peers.size() > UINT32_MAX || recv.frames() < cfg.peers.size() - 1) {
+    throw invalid_input_exception(
+      "exchange NIXL: incompatible local rings or notification capacity");
+  }
   _peers.resize(cfg.peers.size());
+  _peers[_worker].limit = cfg.notification_bytes;
   for (worker_t r = 0; r < _peers.size(); ++r) {
     auto const& address   = cfg.peers[r];
     auto const colon      = address.rfind(':');
@@ -712,6 +734,17 @@ nixl_fabric::nixl_fabric(config cfg, frame_ring& send, frame_ring& recv)
   nixl_mem_list_t mems;
   nixl_b_params_t params;
   check(_agent->getPluginParams("UCX", mems, params), "getPluginParams(UCX)");
+  // A shared-memory write sends its notification on the main agent. With
+  // UCX TCP, fragmented active messages on that connection can stall even
+  // while small controls keep arriving. Fit the default offer and framing
+  // in one segment. Use the same sizes on both peers regardless of their
+  // individual offers. Leave both values to UCX when the operator tunes
+  // either one. UCX requires RX to cover TX.
+  if (world_size() > 1 && !std::getenv("UCX_TCP_TX_SEG_SIZE") &&
+      !std::getenv("UCX_TCP_RX_SEG_SIZE")) {
+    auto const segment      = std::to_string(default_notification_bytes / 1024 + 64) + "K";
+    params["engine_config"] = "TCP_TX_SEG_SIZE=" + segment + ",TCP_RX_SEG_SIZE=" + segment;
+  }
   check(_agent->createBackend("UCX", params, _backend), "createBackend(UCX)");
   nixlAgentConfig writer_cfg(/*use_prog_thread=*/false,
                              /*use_listen_thread=*/false,
@@ -736,7 +769,12 @@ nixl_fabric::nixl_fabric(config cfg, frame_ring& send, frame_ring& recv)
   // from the agent's start, before its rings are registered, so a peer is ready only once the
   // metadata loaded here covers the receive ring its hello names; until then it is fetched again.
   auto const deadline = std::chrono::steady_clock::now() + cfg.connect_timeout;
-  hello mine{_worker,
+  hello mine{protocol::version,
+             world_size(),
+             stream_alignment,
+             cfg.notification_bytes,
+             0,
+             _worker,
              static_cast<std::uint32_t>(_device),
              reinterpret_cast<std::uint64_t>(_recv.base()),
              _recv.bytes(),
@@ -832,6 +870,13 @@ nixl_fabric::nixl_fabric(config cfg, frame_ring& send, frame_ring& recv)
 
   // Every peer's path was chosen as its hello came in (take()).
   start_lanes();
+  check_capacity(deadline);
+  _checking_capacity = false;
+  SIRIUS_LOG_INFO(
+    "exchange: worker {} verified protocol {} and inline notification capacity with {} peers",
+    _worker,
+    static_cast<unsigned>(protocol::version),
+    world_size() - 1);
   std::move(release_on_throw).Cancel();
 }
 
@@ -1110,13 +1155,29 @@ void nixl_fabric::receive()
 
 void nixl_fabric::take(worker_t from, std::string const& agent, std::string body)
 {
+  if (from == _worker) {
+    throw invalid_input_exception("exchange NIXL: unexpected notification from the local worker");
+  }
   if (!body.empty() && body.front() == hello_kind) {
     hello h{};
-    if (body.size() != 1 + sizeof(h)) {
-      throw sirius::invalid_input_exception("exchange NIXL: a malformed hello from {}", agent);
-    }
-    std::memcpy(&h, body.data() + 1, sizeof(h));
+    if (body.size() == 1 + sizeof(h)) { std::memcpy(&h, body.data() + 1, sizeof(h)); }
     auto& p = _peers[from];
+    if (h.protocol != protocol::version || p.hello || agent != p.agent) {
+      throw invalid_input_exception(
+        "exchange NIXL: incompatible or duplicate protocol hello from worker {} (expected version "
+        "{}, got {}), upgrade all workers together",
+        from,
+        static_cast<unsigned>(protocol::version),
+        h.protocol);
+    }
+    if (h.world != world_size() || h.alignment != stream_alignment || h.reserved || h.padding ||
+        h.limit < min_notification || h.fabric_ring > 1 || !h.base || h.base % stream_alignment ||
+        h.bytes > UINT64_MAX - h.base) {
+      throw invalid_input_exception(
+        "exchange NIXL: worker {} has incompatible world, alignment, ring or notification capacity",
+        from);
+    }
+    p.limit = std::min(h.limit, _peers[_worker].limit);
     if (h.worker != from || h.bytes != _recv.bytes() || h.frame_bytes != _recv.frame_bytes()) {
       throw sirius::invalid_input_exception(
         "exchange NIXL: {} says it is worker {} with a {}-byte receive ring of {}-byte frames; "
@@ -1138,13 +1199,14 @@ void nixl_fabric::take(worker_t from, std::string const& agent, std::string body
     std::memcpy(p.domain.cluster_uuid.data(), h.cluster_uuid, p.domain.cluster_uuid.size());
     p.domain.clique_id = h.clique_id;
     p.boot_id.assign(h.boot_id, strnlen(h.boot_id, sizeof(h.boot_id)));
-    if (!p.hello) { choose_route(from); }
+    choose_route(from);
     p.hello = true;
     return;
   }
   if (!body.empty() && body.front() == metadata_kind) {
     auto& p = _peers[from];
-    if (agent != p.agent) {
+    if (!p.hello || agent != p.agent || p.writer_ready || body.size() <= 1 ||
+        body.size() > p.limit) {
       throw sirius::invalid_input_exception(
         "exchange NIXL: metadata for {} came from {}", p.agent, agent);
     }
@@ -1161,19 +1223,25 @@ void nixl_fabric::take(worker_t from, std::string const& agent, std::string body
   if (!body.empty() && body.front() == lane_kind) {
     lane_header h{};
     auto& p = _peers[from];
-    if (body.size() <= 1 + sizeof(h)) {
+    if (agent != p.agent || body.size() <= 1 + sizeof(h) || body.size() > p.limit) {
       throw sirius::invalid_input_exception("exchange NIXL: a malformed lane from {}", agent);
     }
     std::memcpy(&h, body.data() + 1, sizeof(h));
     // The hello came first on the same connection, so this worker has chosen its path.
-    if (p.route != path::tcp_lanes || h.mirror_base == 0 || h.mirror_bytes != _recv.bytes()) {
+    if (!p.hello || p.route != path::tcp_lanes || h.mirror_base == 0 ||
+        h.mirror_bytes != _recv.bytes() || h.mirror_base > UINT64_MAX - h.mirror_bytes ||
+        h.lanes == 0 || h.lanes > max_tcp_lanes || h.lane >= h.lanes ||
+        (p.loaded_mask & (std::uint64_t{1} << h.lane)) ||
+        (p.loaded_mask && (p.mirror_base != h.mirror_base || p.offered_lanes != h.lanes))) {
       throw sirius::invalid_input_exception(
         "exchange NIXL: {} offers TCP lanes, but this worker reaches it another way (set "
         "sirius_exchange_host_staging and sirius_exchange_mnnvl alike on every worker)",
         agent);
     }
-    p.mirror_base = h.mirror_base;
-    p.lanes       = std::min(_lane_count, h.lanes);
+    p.loaded_mask |= std::uint64_t{1} << h.lane;
+    p.offered_lanes = h.lanes;
+    p.mirror_base   = h.mirror_base;
+    p.lanes         = std::min(_lane_count, h.lanes);
     if (h.lane < p.lanes) {
       auto& l = *_lanes[h.lane];
       std::string loaded;
@@ -1186,10 +1254,38 @@ void nixl_fabric::take(worker_t from, std::string const& agent, std::string body
     }
     return;
   }
-  if (!body.empty() && body.front() == staged_kind) {
+  auto& p = _peers[from];
+  if (!p.hello || body.empty() || body.size() > p.limit) {
+    throw invalid_input_exception("exchange NIXL: unexpected or oversized notification");
+  }
+  if (body.front() == route_kind) {
+    if (body.size() != 2 || body[1] != static_cast<char>(p.route) || p.route_ready ||
+        agent != p.agent) {
+      throw invalid_input_exception("exchange NIXL: worker {} chose an incompatible route", from);
+    }
+    p.route_ready = true;
+    return;
+  }
+  if (body.front() == probes_done_kind) {
+    if (p.probes_done || body.size() > 513 || agent != p.agent) {
+      throw invalid_input_exception("exchange NIXL: invalid probe completion");
+    }
+    p.probes_done = true;
+    p.probe_error = body.substr(1);
+    return;
+  }
+  if (body.front() == capacity_ack) {
+    if (!_checking_capacity || p.acknowledged || agent != p.agent || body.size() != 1) {
+      throw invalid_input_exception("exchange NIXL: invalid notification acknowledgement");
+    }
+    p.acknowledged = true;
+    return;
+  }
+  if (body.front() == staged_kind) {
     std::uint64_t at    = 0;
     std::uint64_t bytes = 0;
-    if (_mirror == nullptr || body.size() < staged_header_bytes) {
+    if (!host_staged(from) || _mirror == nullptr || body.size() <= staged_header_bytes ||
+        (p.route == path::tcp_lanes) != (agent != p.agent)) {
       throw sirius::invalid_input_exception(
         "exchange NIXL: a host-staged write from {} that this worker cannot take", agent);
     }
@@ -1202,6 +1298,24 @@ void nixl_fabric::take(worker_t from, std::string const& agent, std::string body
         at,
         agent);
     }
+    auto const inner    = std::string_view{body}.substr(staged_header_bytes);
+    auto const per_peer = _recv.frames() / (world_size() - 1);
+    auto const first    = (from < _worker ? from : from - 1) * per_peer;
+    if (inner.front() == capacity_kind && _checking_capacity) {
+      if (at != first * _recv.frame_bytes() || bytes != 1) {
+        throw invalid_input_exception("exchange NIXL: invalid capacity probe offset");
+      }
+    } else {
+      protocol::check_staged(inner,
+                             notification_limit(from),
+                             from,
+                             _worker,
+                             first,
+                             per_peer,
+                             _recv.frame_bytes(),
+                             at,
+                             bytes);
+    }
     RMM_CUDA_TRY(
       cudaMemcpyAsync(_recv.base() + at, _mirror + at, bytes, cudaMemcpyHostToDevice, _h2d));
     auto* copied = take_event();
@@ -1209,7 +1323,124 @@ void nixl_fabric::take(worker_t from, std::string const& agent, std::string body
     _landings.push_back({copied, from, body.substr(staged_header_bytes)});
     return;
   }
+  if (host_staged(from) && (body.front() == capacity_kind || protocol::is_frame(body))) {
+    throw invalid_input_exception("exchange NIXL: missing staging envelope");
+  }
   _backlog.push_back({from, std::move(body)});
+}
+
+std::size_t nixl_fabric::notification_limit(worker_t peer) const
+{
+  return protocol::notification_budget(
+    _peers[_worker].limit, _peers.at(peer).limit, host_staged(peer));
+}
+
+// Each direction exercises a real one-byte write with a full-size notification
+// on the selected route. Use only the sender's first slot in the peer's ring.
+// Do not publish the rings until the peer has copied out and acknowledged it.
+void nixl_fabric::check_capacity(std::chrono::steady_clock::time_point deadline)
+{
+  if (world_size() == 1) { return; }
+  // The writer and lane agents are independent of the hello connection.
+  // Confirm that all rings and lanes are registered before using them.
+  for (worker_t r = 0; r < world_size(); ++r) {
+    if (r != _worker) { notify(r, std::string{route_kind, static_cast<char>(_peers[r].route)}); }
+  }
+  while (!std::all_of(_peers.begin(), _peers.end(), [&](auto const& p) {
+    return &p == &_peers[_worker] || p.route_ready;
+  })) {
+    receive();
+    if (std::chrono::steady_clock::now() > deadline) {
+      throw internal_exception("exchange NIXL: route confirmation timed out");
+    }
+    std::this_thread::sleep_for(std::chrono::microseconds{20});
+  }
+  RMM_CUDA_TRY(cudaMemsetAsync(_send.base(), 0, 1, _d2h));
+  RMM_CUDA_TRY(cudaStreamSynchronize(_d2h));
+  auto const slice = _recv.frames() / (world_size() - 1) * _recv.frame_bytes();
+  std::vector<fabric_notification> early;
+  std::vector<fabric_notification> notes;
+  // Post at most one full-size notification per worker. Visit peers in rank
+  // order and let the lower rank go first within a pair. Keep polling every
+  // connection, including peers which reached this worker ahead of us.
+  for (worker_t r = 0; r < world_size(); ++r) {
+    if (r == _worker) { continue; }
+    auto const& p = _peers[r];
+    bool posted   = false;
+    std::optional<std::uint64_t> pending;
+    while (!posted || pending || !p.capacity_seen || !p.acknowledged) {
+      if (!posted && (_worker < r || p.capacity_seen)) {
+        std::string body(notification_limit(r), 'x');
+        body[0]         = capacity_kind;
+        body[1]         = static_cast<char>(p.route);
+        auto const slot = _worker < r ? _worker : _worker - 1;
+        pending         = write(r, 0, slot * slice, 1, std::move(body));
+        posted          = true;
+      }
+      if (pending) {
+        auto const state = status(*pending);
+        if (state == write_status::failed) {
+          throw internal_exception("exchange NIXL: notification probe to worker {} failed", r);
+        }
+        if (state == write_status::done) { pending.reset(); }
+      }
+      notes.clear();
+      poll(notes);
+      for (auto& note : notes) {
+        if (note.body.empty() || note.body.front() != capacity_kind) {
+          early.push_back(std::move(note));
+          continue;
+        }
+        auto& peer = _peers.at(note.from);
+        if (peer.capacity_seen || note.body.size() != notification_limit(note.from) ||
+            note.body[1] != static_cast<char>(peer.route) ||
+            note.body.find_first_not_of('x', 2) != std::string::npos) {
+          throw invalid_input_exception(
+            "exchange NIXL: worker {} failed route or capacity validation", note.from);
+        }
+        peer.capacity_seen = true;
+        notify(note.from, std::string(1, capacity_ack));
+      }
+      if (std::chrono::steady_clock::now() > deadline) {
+        throw internal_exception(
+          "exchange NIXL: notification capacity handshake with worker {} timed out "
+          "(budget {}, posted {}, pending {}, received {}, acknowledged {})",
+          r,
+          notification_limit(r),
+          posted,
+          pending.has_value(),
+          p.capacity_seen,
+          p.acknowledged);
+      }
+      std::this_thread::sleep_for(std::chrono::microseconds{20});
+    }
+  }
+  _backlog.swap(early);
+}
+
+void nixl_fabric::finish_probes(std::string const& failure)
+{
+  for (worker_t r = 0; r < world_size(); ++r) {
+    if (r != _worker) { notify(r, std::string(1, probes_done_kind) + failure.substr(0, 512)); }
+  }
+  auto const deadline = std::chrono::steady_clock::now() + _connect_timeout + timed_write_limit;
+  while (true) {
+    receive();
+    bool ready = true;
+    for (worker_t r = 0; r < world_size(); ++r) {
+      if (r == _worker) { continue; }
+      auto const& p = _peers[r];
+      if (!p.probe_error.empty()) {
+        throw internal_exception("exchange NIXL: worker {} failed to start: {}", r, p.probe_error);
+      }
+      ready &= p.probes_done;
+    }
+    if (ready || !failure.empty()) { return; }
+    if (std::chrono::steady_clock::now() > deadline) {
+      throw internal_exception("exchange NIXL: startup probe barrier timed out");
+    }
+    std::this_thread::sleep_for(std::chrono::microseconds{20});
+  }
 }
 
 std::size_t nixl_fabric::max_write_bytes(worker_t peer) const
@@ -1222,7 +1453,8 @@ std::uint64_t nixl_fabric::write(
   worker_t peer, std::size_t src, std::size_t dst, std::size_t bytes, std::string notification)
 {
   auto const& p = _peers.at(peer);
-  if (src + bytes > _send.bytes() || dst + bytes > p.recv_bytes) {
+  if (notification.size() > notification_limit(peer) || bytes > _send.bytes() ||
+      bytes > p.recv_bytes || src > _send.bytes() - bytes || dst > p.recv_bytes - bytes) {
     throw sirius::invalid_input_exception(
       "exchange NIXL: a {}-byte write from {} to {} is outside the rings", bytes, src, dst);
   }
@@ -1382,6 +1614,9 @@ fabric::write_status nixl_fabric::status(std::uint64_t id)
 
 void nixl_fabric::notify(worker_t peer, std::string notification)
 {
+  if (notification.size() > _peers.at(peer).limit) {
+    throw invalid_input_exception("exchange NIXL: notification exceeds negotiated limit");
+  }
   nixl_opt_args_t extra;
   extra.backends.push_back(_backend);
   check(_agent->genNotif(_peers.at(peer).agent, notification, &extra), "genNotif");
