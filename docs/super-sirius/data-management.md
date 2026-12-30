@@ -74,7 +74,9 @@ some of a batch's rows keeps what still holds and drops the rest:
   column bounds from its files' footers (`plan_scan_column_bounds`). For a join or group key on
   which its row groups are clustered (`plan_scan_key_orders`), it checks each batch on the GPU and
   stamps the order only when the batch is sorted. It claims the files in key order, so batches of
-  several files stay sorted.
+  several files stay sorted. Only columns the scan returns as the files store them qualify: not a
+  Hive partition column, and nothing of a scan that merges or remaps the files' columns
+  (`union_by_name`, an explicit `schema`, `FIELD_ID`).
 - **Carriers.** `FILTER` and `PROJECTION` keep the claims on the columns they keep
   (`remap_properties`). `PARTITION` keeps the bounds, and keeps the order only for a stable
   partition. The probe side of a hash join keeps its bounds, and its order for a distinct hash
