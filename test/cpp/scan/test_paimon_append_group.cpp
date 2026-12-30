@@ -776,6 +776,10 @@ TEST_CASE("Paimon only reports capacity for valid pre-execution grants",
   CHECK(hard_error([&] { next_group(files, SIZE_MAX, limits); }));
   limits.workspace_bytes = UINT64_MAX;
   CHECK_THROWS_AS(next_group(files, 2, limits), std::overflow_error);
+  auto compressed             = limits;
+  compressed.compressed_bytes = files.front().file_size - 1;
+  CHECK_THROWS_AS(next_group(files, 2, compressed), std::overflow_error);
+  CHECK_THROWS_AS(next_group(files, 2, compressed, true), std::overflow_error);
   limits.workspace_bytes -= files.front().file_size;
   limits.device_bytes = UINT64_MAX;
   CHECK_THROWS_AS(next_group(files, 2, limits), std::overflow_error);

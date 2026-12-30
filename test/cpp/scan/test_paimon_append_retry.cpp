@@ -477,12 +477,10 @@ TEST_CASE("Paimon retries only before taking the scheduled MOR input",
         {.merge =
            [&](size_t i) {
              ++calls;
-             auto result = layout(0);
-             if (i) {
-               for (size_t j = 0; j < result.files.size(); ++j)
-                 result.files[j].path = second->files[j].path;
-               if (bad) result.groups.front().runs.back().front() = 0;
-             }
+             auto const& files = (i == 0 ? split : second)->files;
+             merge_layout result{{{files[0].path, 51, 2, 994}, {files[1].path, 51, 2, 994}},
+                                           {{{{0}, {1}}}}};
+             if (i && bad) result.groups.front().runs.back().front() = 0;
              return result;
            }},
         budget);

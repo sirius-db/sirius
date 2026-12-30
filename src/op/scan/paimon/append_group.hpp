@@ -299,13 +299,9 @@ inline group_size next_group(std::span<file const> files,
     if (f.schema_id != files.front().schema_id || f.mapping != files.front().mapping ||
         (!merge && f.pushdown_filter != files.front().pushdown_filter))
       break;
-    if ((merge && g.files >= limits.files) ||
-        (!merge && limits.handle_share && g.files >= limits.handle_share / 2) ||
-        uint64_t(f.row_count) > std::numeric_limits<int32_t>::max() - g.rows ||
-        uint64_t(f.file_size) > limits.compressed_bytes - g.compressed_bytes)
-      break;
+    if (uint64_t(f.row_count) > std::numeric_limits<int32_t>::max() - g.rows) break;
     auto rows       = g.rows + f.row_count;
-    auto bytes      = g.compressed_bytes + f.file_size;
+    auto bytes      = __uint128_t{g.compressed_bytes} + f.file_size;
     auto per_column = decoded_column_bytes(rows);
     // MERGE has three INT64 columns plus one signed INT8 row kind.
     auto narrow = merge ? decoded_column_bytes(rows, 1) : 0;
@@ -316,9 +312,9 @@ inline group_size next_group(std::span<file const> files,
     // Calculate the full charge before comparing it with a configured limit.
     // An unrepresentable grant is an arithmetic error, not a capacity refusal.
     // With INT32 rows and widths even all column products fit in 128 bits.
-    auto const host         = __uint128_t{bytes} + bitmap + metadata + footer;
+    auto const host         = bytes + bitmap + metadata + footer;
     auto const scalar_bytes = 2 * rounded_device_bytes(1);
-    auto const decode       = __uint128_t{bytes} + limits.workspace_bytes + narrow +
+    auto const decode       = bytes + limits.workspace_bytes + narrow +
                         __uint128_t{per_column} * (columns - size_t(merge)) +
                         __uint128_t{scalar_bytes} * scalars;
     // release() copies into the pipeline while the filtered table is still live.
@@ -335,7 +331,10 @@ inline group_size next_group(std::span<file const> files,
       throw std::overflow_error("Paimon group grant overflow");
     }
     // The legacy RAW cap covers decode alone. grant_limit covers all live buffers.
-    if (host > limits.host_bytes || decode > limits.device_bytes ||
+    if ((merge && g.files >= limits.files) ||
+        (!merge && limits.handle_share && g.files >= limits.handle_share / 2) ||
+        bytes > limits.compressed_bytes || host > limits.host_bytes ||
+        decode > limits.device_bytes ||
         ((dv || limits.partition_columns) && required > limits.device_bytes))
       break;
     auto const total = static_cast<uint64_t>(required);
@@ -347,7 +346,7 @@ inline group_size next_group(std::span<file const> files,
     metadata += footer;
     g = {g.files + 1,
          rows,
-         bytes,
+         static_cast<uint64_t>(bytes),
          static_cast<uint64_t>(host),
          total,
          bitmap,
