@@ -1294,6 +1294,42 @@ TEST_CASE("versioned writes must fit even before the peer frame size is known",
   CHECK_THROWS_AS(protocol::decode(bytes), invalid_input_exception);
 }
 
+TEST_CASE("a partial write must end on a possible frame boundary", "[exchange][protocol]")
+{
+  using namespace sirius::exchange;
+  // Three frames of width two, with only one byte in the last frame.
+  protocol::frame f{stream_key_of(1, 0, 1), 0, 0, 0, 5, 3, 5, {2, {}}, {}, {1}};
+  auto bytes = protocol::encode(f);
+  CHECK(std::get<protocol::frame>(protocol::decode(bytes)) == f);
+  SECTION("a non-final run cannot contain a short frame")
+  {
+    f.stream_bytes = 6;
+    bytes[64]      = 6;
+  }
+  SECTION("no width splits five bytes into four nonempty frames")
+  {
+    f.frames  = 4;
+    bytes[56] = 4;
+  }
+  SECTION("the prefix of a partial tail must have an integral frame width")
+  {
+    f     = {stream_key_of(1, 0, 1), 0, 2, 0, 3, 2, 7, {2, {}}, {}, {}};
+    bytes = protocol::encode(f);
+    CHECK(std::get<protocol::frame>(protocol::decode(bytes)) == f);
+    f.stream_bytes = 8;
+    bytes[64]      = 8;
+  }
+  SECTION("the prefix width must account for every frame of the tail")
+  {
+    f              = {stream_key_of(1, 0, 1), 0, 1, 0, 3, 2, 5, {2, {}}, {}, {}};
+    bytes          = protocol::encode(f);
+    f.stream_bytes = 6;
+    bytes[64]      = 6;
+  }
+  CHECK_THROWS_AS(protocol::encode(f), sirius::invalid_input_exception);
+  CHECK_THROWS_AS(protocol::decode(bytes), sirius::invalid_input_exception);
+}
+
 TEST_CASE("versioned control messages respect their exact byte budgets",
           "[exchange][transport][protocol]")
 {
