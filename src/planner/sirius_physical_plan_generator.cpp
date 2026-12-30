@@ -1160,6 +1160,11 @@ gpu_scan_leaf_spec leaf_spec_of(const sirius::op::sirius_physical_table_scan& sc
   spec.read_views            = scan.read_views;
   spec.dynamic_filters       = scan.sirius_dynamic_filters;
   if (scan.has_physical_overrides()) { spec.physical_types = scan.get_physical_types(); }
+  for (std::size_t output_idx = 0; output_idx < scan.types.size(); ++output_idx) {
+    if (scan.carries_source_dictionary(output_idx)) {
+      spec.source_dictionary_outputs.push_back(output_idx);
+    }
+  }
   spec.host_export_available = scan.host_export_available;
   return spec;
 }
@@ -1251,6 +1256,7 @@ prepared_scan_source prepare_scan_source(std::unique_ptr<InfoT> info,
     info->physical_contract.host_export_available = spec.host_export_available;
     info->bound_types      = info->physical_contract.view->identity->bound_types;
     info->semantic_columns = spec.read_views->entry(spec.contract_id).eligibility.semantic_columns;
+    info->dictionary_outputs = spec.source_dictionary_outputs;
   }
 
   prepared_scan_source prepared;

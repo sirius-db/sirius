@@ -16,7 +16,7 @@
 
 /**
  * @file test_dictionary_carrier_sources.cpp
- * @brief enable_dictionary_carrier on DuckDB-native and compressed pinned scans.
+ * @brief enable_dictionary_carrier on Parquet, DuckDB-native, and compressed pinned scans.
  *
  * The planner carries a string column as DICTIONARY32 when its storage dictionary-encodes it with
  * keys under the carrier cap and the scan does not filter it, and every query over such a carrier
@@ -30,6 +30,7 @@
 #include <duckdb/execution/column_binding_resolver.hpp>
 #include <duckdb/planner/logical_operator.hpp>
 #include <late_mat/defer_directive.hpp>
+#include <op/scan/parquet_dictionary_columns.hpp>
 #include <op/sirius_physical_table_scan.hpp>
 #include <planner/sirius_physical_plan_generator.hpp>
 #include <unistd.h>
@@ -87,6 +88,8 @@ class DictionaryCarrierFixture : public sirius::test::GpuExecutionFixture {
       "range(100000);");
     run_ok("CREATE TABLE dim AS SELECT 'k' || range AS key, range AS w FROM range(5);");
     run_ok("CHECKPOINT;");
+    parquet = "read_parquet('" + (dir / "t.parquet").string() + "')";
+    run_ok("COPY t TO '" + (dir / "t.parquet").string() + "' (FORMAT parquet);");
     run_ok("SET enable_dictionary_carrier = true;");
   }
 
@@ -217,11 +220,38 @@ class DictionaryCarrierFixture : public sirius::test::GpuExecutionFixture {
   }
 
   fs::path dir;
+  std::string parquet;
   bool pinned       = false;
   bool pinned_mixed = false;
 };
 
 }  // namespace
+
+TEST_CASE_METHOD(DictionaryCarrierFixture,
+                 "dictionary carrier - a Parquet scan carries its dictionary columns",
+                 "[integration][gpu_execution][dictionary_carrier]")
+{
+  // A reader that names its dictionary columns carries a column whatever the other columns are,
+  // and transcodes the columns its row filter does not reference.
+  constexpr std::size_t names_columns = sirius::op::scan::parquet_reader_names_dictionary_columns;
+  CHECK(carried_dictionaries("SELECT low, count(*) FROM " + parquet + " GROUP BY low") == 1);
+  CHECK(carried_dictionaries("SELECT low, x FROM " + parquet) == 1);
+  CHECK(carried_dictionaries("SELECT low, nullable, \"group\" FROM " + parquet) == 3);
+  // An older reader would return the plainly stored `distinct_values` as a dictionary too,
+  // hash-encoding it.
+  CHECK(carried_dictionaries("SELECT low, distinct_values FROM " + parquet) == names_columns);
+  CHECK(carried_dictionaries("SELECT low, max(distinct_values) FROM " + parquet +
+                             " GROUP BY low") == names_columns);
+  CHECK(carried_dictionaries("SELECT wide, count(*) FROM " + parquet + " GROUP BY wide") == 0);
+  // An older reader's row filter would turn off its dictionary transcode.
+  CHECK(carried_dictionaries("SELECT low, count(*) FROM " + parquet +
+                             " WHERE x > 10 GROUP BY low") == names_columns);
+  // A filtered column keeps its strings; the other carried column does not.
+  CHECK(carried_dictionaries("SELECT low, \"group\" FROM " + parquet + " WHERE low > 'k1'") ==
+        names_columns);
+  run_ok("SET enable_dictionary_carrier = false;");
+  CHECK(carried_dictionaries("SELECT low, count(*) FROM " + parquet + " GROUP BY low") == 0);
+}
 
 TEST_CASE_METHOD(DictionaryCarrierFixture,
                  "dictionary carrier - a DuckDB-native scan carries its low-cardinality strings",
@@ -409,6 +439,17 @@ TEST_CASE_METHOD(DictionaryCarrierFixture,
   REQUIRE(carried_dictionaries("SELECT low, count(*) FROM t GROUP BY low") == 1);
   run_ok("SET sirius_exchange_peers = '127.0.0.1:62998,127.0.0.1:62999';");
   CHECK(carried_dictionaries("SELECT low, count(*) FROM t GROUP BY low") == 0);
+}
+
+TEST_CASE_METHOD(DictionaryCarrierFixture,
+                 "dictionary carrier - queries over Parquet carriers match DuckDB",
+                 "[integration][gpu_execution][dictionary_carrier]")
+{
+  run_ok("SET enable_duckdb_fallback = false;");
+  auto const before = sirius::test::get_compressed_materialization_stats(*con);
+  compare_all(parquet);
+  auto const after = sirius::test::get_compressed_materialization_stats(*con);
+  CHECK(after.scan_dictionary_carriers > before.scan_dictionary_carriers);
 }
 
 TEST_CASE_METHOD(DictionaryCarrierFixture,

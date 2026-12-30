@@ -26,6 +26,7 @@
 #include <duckdb/common/unique_ptr.hpp>
 #include <duckdb/common/vector.hpp>
 
+#include <cstddef>
 #include <memory>
 #include <optional>
 #include <vector>
@@ -70,6 +71,8 @@ struct gpu_scan_leaf_spec {
   /// The scan's dynamic-filter channel, whether or not it has producers yet.
   std::shared_ptr<op::sirius_dynamic_filter_set> dynamic_filters;
   std::optional<std::vector<cudf::data_type>> physical_types;
+  /// Output ordinals the reader returns as DICTIONARY32 carriers of the source's dictionaries.
+  std::vector<std::size_t> source_dictionary_outputs;
   std::optional<op::scan::scan_admission_hint> admission_hint;
   bool host_export_available = true;
 };

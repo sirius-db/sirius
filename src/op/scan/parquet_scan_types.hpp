@@ -169,6 +169,9 @@ class parquet_ingestible_table_info : public ingestible_table_info {
   bool cached_rows_allowed = true;
   /// Only Lake scans carry a declaration here. A bound Parquet scan also checks its schema.
   std::shared_ptr<declared_read const> declared;
+  /// Output ordinals the plan carries as DICTIONARY32. The reader then returns dictionary columns
+  /// (it can only do so for every flat string column at once); the scan core decodes the others.
+  std::vector<std::size_t> dictionary_outputs;
 
   parquet_ingestible_table_info() = default;
 
