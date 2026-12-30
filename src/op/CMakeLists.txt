@@ -5,7 +5,9 @@ if(SIRIUS_PAIMON_MOR)
       FATAL_ERROR "Paimon MOR requires the native Paimon scan implementation")
   endif()
 endif()
-target_sources(sirius_objects PRIVATE scan/paimon/deduplicate.cpp)
+if(SIRIUS_PAIMON_MOR OR SIRIUS_BUILD_TESTS)
+  target_sources(sirius_objects PRIVATE scan/paimon/deduplicate.cpp)
+endif()
 
 target_sources(
   sirius_objects
