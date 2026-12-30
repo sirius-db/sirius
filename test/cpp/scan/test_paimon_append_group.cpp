@@ -249,7 +249,7 @@ TEST_CASE("Paimon binds DV scratch per original file before registration",
 }
 
 TEST_CASE("Paimon DV distinguishes the minimum grant from compaction headroom",
-          "[scan][paimon_append][paimon_append_host][paimon_dv]")
+          "[scan][paimon_append][paimon_append_host]")
 {
   constexpr uint64_t mib = 1 << 20;
   auto split             = dv_example();
