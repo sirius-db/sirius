@@ -56,6 +56,11 @@ can supply a read descriptor.
   partition is complete and all required pairs and slices have been claimed. If that
   side produced no batches, keep the survivor for an [orphan task](../../src/op/join_cross_schedule.cpp)
   after both producers finish. Discarding it could lose unmatched rows.
+- **Queued probes.** A [hash join](../../src/op/sirius_physical_hash_join.cpp) in
+  `BUILD_PROBE` mode builds the table and probes the first batch in one task. A request
+  for a later batch can reach the join while the table is still being built. After
+  publishing `BUILT`, the build task schedules the join again if its partition has
+  queued probes. Batches arriving after this check bring their own requests.
 - **Recorded matches.** For a [hash join that records matches](operators.md#partial-barrier-scheduling-standard--mixed_join),
   claiming the last pair is too early to decide which rows are unmatched. A recorded
   batch stays available until the opposite side of its partition is complete and all

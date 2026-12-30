@@ -16,7 +16,9 @@
 
 // A closed zero-batch probe reclaims unused builds without scheduling GPU work.
 
+#include "creator/task_creator.hpp"
 #include "data/sirius_converter_registry.hpp"
+#include "exec/query_lifecycle_registry.hpp"
 #include "memory/sirius_memory_reservation_manager.hpp"
 #include "operator_test_utils.hpp"
 #include "utils/ambient_device_resource.hpp"
@@ -233,6 +235,77 @@ std::shared_ptr<cucascade::data_batch> make_build_keys_batch(cucascade::memory::
 }
 
 }  // namespace
+
+TEST_CASE("hash_join wakes probes queued while the hash table was being built",
+          "[hash_join][build_probe]")
+{
+  struct recording_creator final : sirius::creator::task_creator {
+    using task_creator::task_creator;
+    void schedule(sirius_physical_operator* op) override { requests.push_back(op); }
+    std::vector<sirius_physical_operator*> requests;
+  };
+
+  auto manager = sirius::test::operator_utils::initialize_memory_manager();
+  auto* space  = manager->get_memory_space(Tier::GPU, 0);
+  REQUIRE(space);
+  sirius::exec::query_lifecycle_registry lifecycle;
+  recording_creator creator(lifecycle, {}, *manager);
+  auto h     = make_reclaim_join_harness(duckdb::JoinType::INNER);
+  auto& join = *h->hash_join;
+  join.set_pipeline(h->dest_pipeline);
+  h->dest_pipeline->set_task_creator(&creator);
+  // Model two broadcast slots. We execute the tasks directly on GPU 0, without device routing.
+  join.set_active_gpu_ids({0, 1});
+  auto const strategy = join.get_partition_strategy(measured_build_sizing(1024));
+  REQUIRE(strategy.build_probe);
+  REQUIRE(strategy.broadcast);
+  REQUIRE(strategy.num_partitions == 2);
+  join.set_placement(std::make_shared<const partition_placement>(strategy.placement));
+  for (std::size_t p = 0; p < 2; ++p) {
+    join.push_data_batch_partitioned("build", make_build_keys_batch(*space, 2, false), p);
+  }
+  h->build_src_pipeline->finished = true;
+  auto push_probe                 = [&](std::size_t partition) {
+    join.push_data_batch_partitioned(
+      "default",
+      sirius::test::operator_utils::make_two_column_batch<int32_t, int32_t>(
+        *space, {1}, {10}, cudf::type_id::INT32, std::nullopt, cudf::type_id::INT32),
+      partition);
+  };
+  auto claim = [&] {
+    auto const hint = join.get_next_task_hint();
+    REQUIRE(hint);
+    REQUIRE(hint->hint == TaskCreationHint::READY);
+    auto task = join.get_next_task_input_data();
+    REQUIRE(task);
+    return task;
+  };
+
+  // The second probe of slot 1 arrives while its build is in flight.
+  push_probe(1);
+  auto first = claim();
+  push_probe(1);
+  auto const wait = join.get_next_task_hint();
+  REQUIRE(wait);
+  REQUIRE(wait->hint == TaskCreationHint::WAITING_FOR_INPUT_DATA);
+  REQUIRE(wait->producer == &h->probe_op);
+
+  // The final producer notification starts slot 0. The creator drains all available work
+  // before either build publishes its table.
+  push_probe(0);
+  h->probe_src_pipeline->finished = true;
+  auto last                       = claim();
+  REQUIRE(join.get_next_task_input_data() == nullptr);
+  auto const stream = sirius::test::operator_utils::default_stream();
+  REQUIRE(join.execute(*last, stream) != nullptr);
+  CHECK(creator.requests.empty());
+  REQUIRE(join.execute(*first, stream) != nullptr);
+  REQUIRE(creator.requests.size() == 1);
+  REQUIRE(creator.requests.front() == &join);
+  auto probe = claim();
+  REQUIRE(join.execute(*probe, stream) != nullptr);
+  CHECK(join.all_ports_empty());
+}
 
 TEST_CASE("hash_join BUILD_PROBE reclaim - broadcast join with a zero-batch probe side",
           "[hash_join][build_probe_reclaim]")
