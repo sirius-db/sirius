@@ -17,6 +17,7 @@
 
 #pragma once
 
+#include "memory/runtime_event_pool.hpp"
 #include "memory/runtime_stream_pool.hpp"
 
 #include <cuda/memory_resource>
@@ -69,6 +70,7 @@ class sirius_memory_reservation_manager : public cucascade::memory::memory_reser
 
  private:
   std::vector<runtime_stream_pool::registration> runtime_stream_pools_;
+  std::vector<runtime_event_pool::registration> runtime_event_pools_;
   void restore_device_resources() noexcept;
 
   struct device_resource_registration {

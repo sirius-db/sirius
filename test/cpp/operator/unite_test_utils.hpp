@@ -43,9 +43,11 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <memory>
+#include <new>
 #include <optional>
 #include <random>
 #include <set>
@@ -296,10 +298,14 @@ class gpu_arrays {
    * @param island_ids One island id per GPU, dividing the real islands
    * @param mask Bit `m` is set iff member `m` contributes
    * @param root The member that runs the call
+   * @param host_override Optional host memory resource override (e.g. unmapped host for tests)
    * @return What `unite` returned
    */
   [[nodiscard]] std::optional<sirius::op::detail::union_report> unite(
-    std::span<std::uint8_t const> island_ids, unsigned mask, std::size_t root)
+    std::span<std::uint8_t const> island_ids,
+    unsigned mask,
+    std::size_t root,
+    cucascade::memory::fixed_size_host_memory_resource* host_override = nullptr)
   {
     std::vector<sirius::op::detail::union_member> members;
     for (std::size_t index = 0; index < _members.size(); ++index) {
@@ -316,7 +322,7 @@ class gpu_arrays {
                                       root,
                                       ::cuda::stream_ref{_members[root].root_stream->value()},
                                       _fixture.gpu(device).get_default_allocator(),
-                                      host(root)});
+                                      host_override != nullptr ? host_override : host(root)});
   }
 
   /**
@@ -442,6 +448,50 @@ class gpu_arrays {
   accumulation::fixture const& _fixture;
   std::vector<sirius::op::detail::union_shape> _shapes;
   std::vector<member> _members;
+};
+
+/**
+ * @brief Plain pageable heap upstream MR whose blocks are NOT registered pinned host memory
+ *
+ * `cudaPointerGetAttributes` reports unregistered memory, allowing tests to exercise the
+ * unmapped-host fallback to `union_plan::split` + calling-thread `or_host_spans` and normal device
+ * scratch on tiny payloads.
+ */
+struct unmapped_host_upstream_mr {
+  void* allocate_sync(std::size_t bytes, std::size_t alignment = alignof(std::max_align_t))
+  {
+    auto const aligned = std::max<std::size_t>(alignment, alignof(std::max_align_t));
+    auto const rounded = ((bytes + aligned - 1) / aligned) * aligned;
+    void* ptr          = std::aligned_alloc(aligned, std::max<std::size_t>(rounded, aligned));
+    if (ptr == nullptr) { throw std::bad_alloc{}; }
+    return ptr;
+  }
+
+  void deallocate_sync(void* ptr, std::size_t, std::size_t = alignof(std::max_align_t)) noexcept
+  {
+    std::free(ptr);
+  }
+
+  void* allocate(::cuda::stream_ref,
+                 std::size_t bytes,
+                 std::size_t alignment = alignof(std::max_align_t))
+  {
+    return allocate_sync(bytes, alignment);
+  }
+
+  void deallocate(::cuda::stream_ref,
+                  void* ptr,
+                  std::size_t bytes,
+                  std::size_t alignment = alignof(std::max_align_t)) noexcept
+  {
+    deallocate_sync(ptr, bytes, alignment);
+  }
+
+  bool operator==(unmapped_host_upstream_mr const& other) const noexcept { return this == &other; }
+
+  friend void get_property(unmapped_host_upstream_mr const&, ::cuda::mr::device_accessible) noexcept
+  {
+  }
 };
 
 }  // namespace sirius::test::unite

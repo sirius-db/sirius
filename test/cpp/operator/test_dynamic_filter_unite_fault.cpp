@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+#include "memory/runtime_event_pool.hpp"
 #include "op/dynamic_filter/detail/accumulated_bloom_builder.hpp"
 #include "op/dynamic_filter/detail/union_transfer.hpp"
 #include "sirius/exception.hpp"
@@ -72,18 +73,26 @@ struct participation {
   topology_kind topology;
   unsigned mask;
   std::size_t root;
-  bool refuse_root_scratch = false;  ///< Exercises degraded calling-thread host OR fallback
+  bool refuse_root_scratch = false;  ///< Exercises degraded zero-scratch or host-OR fallback
+  bool unmapped_host       = false;  ///< Uses unmapped host pool to force calling-thread host OR
 };
 
 /// Every stage combination: reduce-scatter, cross-island GPU-OR, and all-gather together; the
-/// cross-island GPU-OR alone; degraded host-OR fallback; and a single contributing island.
+/// cross-island GPU-OR alone; degraded zero-scratch Stage 2 and unmapped host-OR fallbacks; and a
+/// single contributing island.
 std::vector<participation> participations(std::span<std::uint8_t const> real)
 {
   std::vector<participation> result{
     {"the machine's islands, all contribute, root 0", topology_kind::REAL, 0b1111, 0, false},
     {"the machine's islands, all contribute, root 3", topology_kind::REAL, 0b1111, 3, false},
     {"separate GPUs, all contribute", topology_kind::SEPARATE, 0b1111, 1, false},
-    {"separate GPUs, degraded onto host OR", topology_kind::SEPARATE, 0b1111, 0, true},
+    {"separate GPUs, degraded onto zero-scratch Stage 2", topology_kind::SEPARATE, 0b1111, 0, true},
+    {"separate GPUs, unmapped host, degraded onto host OR",
+     topology_kind::SEPARATE,
+     0b1111,
+     0,
+     true,
+     true},
     {"the machine's islands, only the root's pair contributes",
      topology_kind::REAL,
      0b0011,
@@ -101,6 +110,13 @@ std::vector<participation> participations(std::span<std::uint8_t const> real)
      0b0101,
      0,
      false}};
+  if (real.size() >= 4 && real[0] == real[1] && real[2] == real[3]) {
+    result.push_back({"two pairs {0,1} and {2,3}, refused root scratch (zero-scratch kernels)",
+                      topology_kind::PAIRS,
+                      0b1111,
+                      0,
+                      true});
+  }
   if (real.size() >= 4 && real[0] == real[1] && real[2] == real[3] && real[0] != real[2]) {
     result.push_back(
       {"the machine's islands, one contributor per pair", topology_kind::REAL, 0b0110, 0, false});
@@ -260,14 +276,31 @@ TEST_CASE(
     if (operation == fault::acquire_stream) { return outcome::STREAM_ERROR; }
     return outcome::CUDA_ERROR_AFTER_JOIN;
   }();
+  ut::unmapped_host_upstream_mr unmapped_upstream{};
+  constexpr std::size_t unmapped_block = 256 * kib;
+  constexpr std::size_t pool_blocks    = 64;
+  constexpr std::size_t capacity       = unmapped_block * pool_blocks;
+  cucascade::memory::fixed_size_host_memory_resource unmapped_host{
+    0, unmapped_upstream, capacity, capacity, unmapped_block, pool_blocks, 1};
   for (auto const& entry : participations(real)) {
-    auto const islands = resolve_islands(entry.topology, real);
-    auto const want    = data.expected(entry.mask);
-    auto* const host   = data.host(entry.root);
+    auto const islands        = resolve_islands(entry.topology, real);
+    auto const want           = data.expected(entry.mask);
+    auto* const host_override = entry.unmapped_host ? &unmapped_host : nullptr;
+    auto* const host          = host_override != nullptr ? host_override : data.host(entry.root);
     // Fails the first call of the operation, then the second, until the unite makes fewer calls.
     for (std::size_t call = 0;; ++call) {
       CAPTURE(static_cast<int>(operation), entry.name, call);
       REQUIRE(call <= 2000);
+      // Install fresh empty event pools per call index when sweeping create_event faults so that
+      // the previous iteration's retry cannot warm the pool and skip subsequent fault indices.
+      std::vector<sirius::memory::runtime_event_pool::registration> fresh_event_pools;
+      if (operation == fault::create_event) {
+        fresh_event_pools.reserve(fixture.devices);
+        for (std::size_t d = 0; d < fixture.devices; ++d) {
+          fresh_event_pools.push_back(
+            sirius::memory::runtime_event_pool::install(fixture.gpu(static_cast<int>(d))));
+        }
+      }
       data.reset(entry.mask);
       auto const baseline    = fixture.allocated_bytes();
       auto const host_before = host->get_total_allocated_bytes();
@@ -281,7 +314,7 @@ TEST_CASE(
         if (entry.refuse_root_scratch) { REQUIRE(refusing_task); }
         fault injection{operation, cudaErrorInvalidValue, call};
         try {
-          report = data.unite(islands, entry.mask, entry.root);
+          report = data.unite(islands, entry.mask, entry.root, host_override);
         } catch (sirius::op::detail::accumulation_cuda_error const&) {
           ended = outcome::CUDA_ERROR_AFTER_JOIN;
         } catch (cucascade::cuda_error const&) {
@@ -296,8 +329,13 @@ TEST_CASE(
       }
       if (!consumed) {
         // The unite made no such call any more: it ran undisturbed.
+        if (operation == fault::create_event) { CHECK(call >= 4); }
         REQUIRE(ended == outcome::RETURNED);
         REQUIRE(report);
+        if (entry.unmapped_host && entry.refuse_root_scratch) {
+          CHECK(report->degraded);
+          CHECK(report->device_scratch_bytes == std::vector<std::size_t>{0, 0, 0, 0});
+        }
         CHECK(data.difference(want) == "");
         break;
       }
@@ -308,7 +346,7 @@ TEST_CASE(
       CHECK(fixture.allocated_bytes() == baseline);
       CHECK(host->get_total_allocated_bytes() == host_before);
       // Whatever the failed call left in the arrays, a second call completes the union.
-      auto const again = data.unite(islands, entry.mask, entry.root);
+      auto const again = data.unite(islands, entry.mask, entry.root, host_override);
       REQUIRE(again);
       CHECK(data.difference(want) == "");
     }
@@ -325,11 +363,21 @@ TEST_CASE("delaying any single submitted call of a unite never changes the union
   acc::fixture fixture({.devices = 4});
   auto const real = ut::real_islands(fixture);
   ut::gpu_arrays data{fixture, {{4 * 256 * kib + 32, 256 * kib}, {16 * 5, 16}}, 11};
-  auto const operation =
-    GENERATE(fault::copy_peer, fault::wait_event, fault::record_event, fault::enqueue_copy_batch);
+  auto const operation = GENERATE(fault::copy_peer,
+                                  fault::wait_event,
+                                  fault::record_event,
+                                  fault::enqueue_copy_batch,
+                                  fault::launch_kernel);
+  ut::unmapped_host_upstream_mr unmapped_upstream{};
+  constexpr std::size_t unmapped_block = 256 * kib;
+  constexpr std::size_t pool_blocks    = 64;
+  constexpr std::size_t capacity       = unmapped_block * pool_blocks;
+  cucascade::memory::fixed_size_host_memory_resource unmapped_host{
+    0, unmapped_upstream, capacity, capacity, unmapped_block, pool_blocks, 1};
   for (auto const& entry : participations(real)) {
-    auto const islands = resolve_islands(entry.topology, real);
-    auto const want    = data.expected(entry.mask);
+    auto const islands        = resolve_islands(entry.topology, real);
+    auto const want           = data.expected(entry.mask);
+    auto* const host_override = entry.unmapped_host ? &unmapped_host : nullptr;
     // Delays the first call of the operation, then the second, until the unite makes fewer calls.
     for (std::size_t call = 0;; ++call) {
       CAPTURE(static_cast<int>(operation), entry.name, call);
@@ -342,7 +390,7 @@ TEST_CASE("delaying any single submitted call of a unite never changes the union
           entry.refuse_root_scratch ? data.acquire_refusing_root_scratch(entry.root) : std::nullopt;
         if (entry.refuse_root_scratch) { REQUIRE(refusing_task); }
         fault injection{operation, cudaSuccess, call, nullptr, std::chrono::milliseconds{4}};
-        report   = data.unite(islands, entry.mask, entry.root);
+        report   = data.unite(islands, entry.mask, entry.root, host_override);
         consumed = injection.consumed();
       }
       REQUIRE(report);
@@ -506,9 +554,11 @@ TEST_CASE(
     // Single-error control: gate the first accepted download and fail the second enqueue without
     // failing cleanup synchronization. Cleanup must wait for the gated stream, return device
     // scratch and pinned host blocks to baseline, and leave retry working.
+    // Use > 256 KiB so normal Stage 2 device scratch is allocated and quarantined.
+    constexpr std::size_t quarantine_bytes = 512 * kib;
     {
       acc::fixture fixture({.devices = 2});
-      ut::gpu_arrays data{fixture, {{4096, 4096}}, 789};
+      ut::gpu_arrays data{fixture, {{quarantine_bytes, quarantine_bytes}}, 789};
       std::array<std::uint8_t, 2> const separate{0, 1};
       auto const want = data.expected(0b11);
       // Warm up CUDA kernels and runtime state before enqueuing behind a stream_gate.
@@ -622,8 +672,9 @@ TEST_CASE(
     }
   };
   try {
+    constexpr std::size_t quarantine_bytes = 512 * kib;
     acc::fixture fixture({.devices = 2});
-    ut::gpu_arrays data{fixture, {{4096, 4096}}, 789};
+    ut::gpu_arrays data{fixture, {{quarantine_bytes, quarantine_bytes}}, 789};
     std::array<std::uint8_t, 2> const separate{0, 1};
     auto const want = data.expected(0b11);
     data.reset(0b11);
@@ -769,7 +820,8 @@ TEST_CASE(
     return;
   }
 
-  constexpr std::size_t bytes = 4096;
+  // Use > 256 KiB so normal Stage 2 device scratch is allocated and retained on quarantine.
+  constexpr std::size_t bytes = 512 * kib;
   std::vector<std::byte> const init0(bytes, std::byte{0x5A});
   std::vector<std::byte> const init1(bytes, std::byte{0xA5});
   std::vector<std::byte> const expected(bytes, std::byte{0xFF});
@@ -1608,4 +1660,570 @@ TEST_CASE("a refused unite submits zero transfers and leaves every member unchan
   auto const retry = data.unite(separate, mask, 0);
   REQUIRE(retry);
   CHECK(data.difference(want) == "");
+}
+
+TEST_CASE(
+  "zero-scratch GPU kernel failures on refused scratch and tiny payloads join cleanly and retry "
+  "to exact union",
+  "[dynamic_filter][unite][cuda_status_fault][multi_gpu]")
+{
+  if (acc::visible_gpus() < 4) {
+    WARN("test needs 4 GPUs; skipping");
+    return;
+  }
+  acc::fixture fixture({.devices = 4});
+  auto const real = ut::real_islands(fixture);
+  if (real.size() < 4 || real[0] != real[1] || real[2] != real[3]) {
+    WARN("test needs peer access within {0,1} and {2,3}; skipping");
+    return;
+  }
+  std::vector<std::uint8_t> const pairs{0, 0, 1, 1};
+  auto const operation = GENERATE(fault::launch_kernel, fault::enqueue_copy_batch);
+
+  SECTION("refused scratch on root and GPU 2 exercises zero-scratch Stage 1 and Stage 2 kernels")
+  {
+    ut::gpu_arrays data{
+      fixture, {{2 * 256 * kib + 32, 256 * kib}, {2 * 256 * kib + 32, 256 * kib}}, 0xFA01};
+    auto const want  = data.expected(0b1111);
+    auto* const host = data.host(0);
+    for (std::size_t call = 0;; ++call) {
+      CAPTURE(static_cast<int>(operation), call);
+      REQUIRE(call <= 200);
+      data.reset(0b1111);
+      auto const baseline    = fixture.allocated_bytes();
+      auto const host_before = host->get_total_allocated_bytes();
+      bool threw_cuda_error  = false;
+      bool consumed          = false;
+      bool joined            = false;
+      std::optional<union_report> report;
+      {
+        auto refusing_task = data.acquire_refusing_root_scratch(0);
+        REQUIRE(refusing_task);
+        auto const hog = fixture.gpu(2).make_reservation_or_null(fixture.reservable(2));
+        REQUIRE(hog);
+        fault injection{operation, cudaErrorInvalidValue, call};
+        try {
+          report = data.unite(pairs, 0b1111, 0);
+        } catch (sirius::op::detail::accumulation_cuda_error const&) {
+          threw_cuda_error = true;
+        }
+        consumed = injection.consumed();
+        joined   = injection.all_submitted_streams_joined() && !injection.invalid_join();
+      }
+      if (!consumed) {
+        REQUIRE(report);
+        CHECK(report->degraded);
+        CHECK(report->islands == 2);
+        CHECK(report->device_scratch_bytes[0] == 0);
+        CHECK(report->device_scratch_bytes[2] == 0);
+        CHECK(data.difference(want) == "");
+        break;
+      }
+      CHECK(threw_cuda_error);
+      CHECK(joined);
+      CHECK(data.member_streams_idle());
+      CHECK(fixture.allocated_bytes() == baseline);
+      CHECK(host->get_total_allocated_bytes() == host_before);
+
+      auto const retry = data.unite(pairs, 0b1111, 0);
+      REQUIRE(retry);
+      CHECK(data.difference(want) == "");
+    }
+  }
+
+  SECTION(
+    "tiny 64 KiB payload exercises zero-scratch Stage 1 and Stage 2 kernels without degradation")
+  {
+    ut::gpu_arrays data{fixture, {{64 * kib, 64 * kib}}, 0xFA02};
+    auto const want  = data.expected(0b1111);
+    auto* const host = data.host(0);
+    for (std::size_t call = 0;; ++call) {
+      CAPTURE(static_cast<int>(operation), call);
+      REQUIRE(call <= 50);
+      data.reset(0b1111);
+      auto const baseline    = fixture.allocated_bytes();
+      auto const host_before = host->get_total_allocated_bytes();
+      bool threw_cuda_error  = false;
+      bool consumed          = false;
+      bool joined            = false;
+      std::optional<union_report> report;
+      {
+        fault injection{operation, cudaErrorInvalidValue, call};
+        try {
+          report = data.unite(pairs, 0b1111, 0);
+        } catch (sirius::op::detail::accumulation_cuda_error const&) {
+          threw_cuda_error = true;
+        }
+        consumed = injection.consumed();
+        joined   = injection.all_submitted_streams_joined() && !injection.invalid_join();
+      }
+      if (!consumed) {
+        REQUIRE(report);
+        CHECK_FALSE(report->degraded);
+        CHECK(report->islands == 2);
+        CHECK(report->device_scratch_bytes == std::vector<std::size_t>{0, 0, 0, 0});
+        CHECK(data.difference(want) == "");
+        break;
+      }
+      CHECK(threw_cuda_error);
+      CHECK(joined);
+      CHECK(data.member_streams_idle());
+      CHECK(fixture.allocated_bytes() == baseline);
+      CHECK(host->get_total_allocated_bytes() == host_before);
+
+      auto const retry = data.unite(pairs, 0b1111, 0);
+      REQUIRE(retry);
+      CHECK(data.difference(want) == "");
+    }
+  }
+}
+
+TEST_CASE("SOLE_CONTRIBUTOR_BROADCAST joins cleanly on CUDA faults and quarantines unjoined work",
+          "[dynamic_filter][unite][cuda_status_fault][multi_gpu]")
+{
+  bool const is_child = is_unjoined_child_process();
+  if (auto const visible = acc::visible_gpus(); visible < 4) {
+    if (is_child) {
+      std::cerr << "FAIL: isolated child expected 4 visible GPUs, found " << visible << '\n';
+      std::fflush(stderr);
+      std::_Exit(1);
+    }
+    WARN("test needs 4 GPUs; skipping");
+    return;
+  }
+
+  std::vector<std::uint8_t> const pairs{0, 0, 1, 1};
+
+  if (!is_child) {
+    acc::fixture fixture({.devices = 4});
+    auto const real = ut::real_islands(fixture);
+    if (real.size() < 4 || real[0] != real[1] || real[2] != real[3]) {
+      WARN("test needs peer access within {0,1} and {2,3}; skipping");
+      return;
+    }
+
+    // 5 chunks (odd!) across two arrays so SOLE_CONTRIBUTOR_BROADCAST exercises window wrap-around
+    // and multi-array coverage with a non-root sole contributor (GPU 1, mask 0b0010).
+    constexpr std::size_t chunk = 256 * kib;
+    constexpr unsigned mask     = 0b0010U;
+    ut::gpu_arrays data{fixture, {{3 * chunk, chunk}, {chunk + 32, chunk}}, 0x59A5};
+    auto* const host = data.host(0);
+    auto const want  = data.expected(mask);
+
+    // Exhaustive single-call fault injection + retry idempotence on SOLE_CONTRIBUTOR_BROADCAST.
+    auto const operation =
+      GENERATE(fault::copy_peer, fault::enqueue_copy_batch, fault::launch_kernel);
+
+    // Verify zero Stage 1 P2P and zero OR kernels once per relevant operation: on {0,0,1,1} with
+    // 5 chunks and sole contributor GPU 1, local peer GPU 0 receives via H2D (0 local P2P) and
+    // remote leader GPU 2 fans out via P2P to GPU 3 (exactly 5 P2P copies total, 0 kernels).
+    if (operation == fault::copy_peer) {
+      data.reset(mask);
+      std::size_t peer_copies = 0;
+      {
+        std::optional<fault> peer_counter;
+        std::function<void()> count_peer;
+        count_peer = [&] {
+          ++peer_copies;
+          peer_counter->rearm(
+            fault::copy_peer, cudaSuccess, 0, nullptr, std::chrono::milliseconds{}, count_peer);
+        };
+        peer_counter.emplace(
+          fault::copy_peer, cudaSuccess, 0, nullptr, std::chrono::milliseconds{}, count_peer);
+        auto const report = data.unite(pairs, mask, 0);
+        REQUIRE(report);
+        CHECK_FALSE(report->degraded);
+        CHECK(report->host_inputs == 1);
+        CHECK(report->device_scratch_bytes == std::vector<std::size_t>{0, 0, 0, 0});
+        CHECK(data.difference(want) == "");
+      }
+      CHECK(peer_copies == 5);
+    } else if (operation == fault::launch_kernel) {
+      data.reset(mask);
+      std::size_t kernel_launches = 0;
+      {
+        std::optional<fault> kernel_counter;
+        std::function<void()> count_kernel;
+        count_kernel = [&] {
+          ++kernel_launches;
+          kernel_counter->rearm(fault::launch_kernel,
+                                cudaSuccess,
+                                0,
+                                nullptr,
+                                std::chrono::milliseconds{},
+                                count_kernel);
+        };
+        kernel_counter.emplace(
+          fault::launch_kernel, cudaSuccess, 0, nullptr, std::chrono::milliseconds{}, count_kernel);
+        auto const report = data.unite(pairs, mask, 0);
+        REQUIRE(report);
+        CHECK(data.difference(want) == "");
+      }
+      CHECK(kernel_launches == 0);
+    }
+    for (std::size_t call = 0;; ++call) {
+      CAPTURE(static_cast<int>(operation), call);
+      REQUIRE(call <= 200);
+      data.reset(mask);
+      auto const baseline    = fixture.allocated_bytes();
+      auto const host_before = host->get_total_allocated_bytes();
+      bool threw_cuda_error  = false;
+      bool consumed          = false;
+      bool joined            = false;
+      std::optional<union_report> report;
+      {
+        fault injection{operation, cudaErrorInvalidValue, call};
+        try {
+          report = data.unite(pairs, mask, 0);
+        } catch (sirius::op::detail::accumulation_cuda_error const&) {
+          threw_cuda_error = true;
+        }
+        consumed = injection.consumed();
+        joined   = injection.all_submitted_streams_joined() && !injection.invalid_join();
+      }
+      if (!consumed) {
+        REQUIRE(report);
+        CHECK_FALSE(report->degraded);
+        CHECK(report->islands == 2);
+        CHECK(report->host_inputs == 1);
+        CHECK(report->device_scratch_bytes == std::vector<std::size_t>{0, 0, 0, 0});
+        CHECK(data.difference(want) == "");
+        break;
+      }
+      CHECK(threw_cuda_error);
+      CHECK(joined);
+      CHECK(data.member_streams_idle());
+      CHECK(fixture.allocated_bytes() == baseline);
+      CHECK(host->get_total_allocated_bytes() == host_before);
+
+      auto const retry = data.unite(pairs, mask, 0);
+      REQUIRE(retry);
+      CHECK(data.difference(want) == "");
+    }
+
+    // Isolated-child unjoined_gpu_work quarantine check for SOLE_CONTRIBUTOR_BROADCAST (once).
+    if (operation == fault::enqueue_copy_batch) {
+      auto const child = run_isolated_fault_child(Catch::getResultCapture().getCurrentTestName());
+      INFO(child.output);
+      REQUIRE_FALSE(child.timed_out);
+      REQUIRE(child.signal == -1);
+      REQUIRE(child.exit_code == 0);
+    }
+    return;
+  }
+
+  // Isolated child: gate the first host copy batch on SOLE_CONTRIBUTOR_BROADCAST (0b0001), fail
+  // the immediate next record_event on the download stream, and fail cleanup synchronization on
+  // that gated stream so unite throws sirius::unjoined_gpu_work and retains the pinned host window
+  // with zero device scratch.
+  std::optional<sirius::test::stream_gate> gate;
+  bool ok           = true;
+  auto const expect = [&](bool condition, char const* what) {
+    if (!condition) {
+      std::cerr << "FAIL: " << what << '\n';
+      ok = false;
+    }
+  };
+  try {
+    constexpr unsigned mask = 0b0001U;
+    acc::fixture fixture({.devices = 4});
+    auto const real = ut::real_islands(fixture);
+    if (real.size() < 4 || real[0] != real[1] || real[2] != real[3]) { std::_Exit(0); }
+
+    constexpr std::size_t chunk = 256 * kib;
+    ut::gpu_arrays data{fixture, {{6 * chunk, chunk}}, 0x59A6};
+    auto const want = data.expected(mask);
+    data.reset(mask);
+    expect(data.unite(pairs, mask, 0).has_value(), "warmup SOLE_CONTRIBUTOR_BROADCAST succeeded");
+    expect(data.difference(want).empty(), "warmup SOLE_CONTRIBUTOR_BROADCAST exact");
+
+    auto* const host       = data.host(0);
+    auto const baseline    = fixture.allocated_bytes();
+    auto const host_before = host->get_total_allocated_bytes();
+    std::array<std::size_t, 4> active_before{};
+    for (int g = 0; g < 4; ++g) {
+      active_before[g] = fixture.allocator(g).get_active_reservation_count();
+    }
+
+    data.reset(mask);
+    cudaStream_t blocked_stream = nullptr;
+    bool record_event_failed    = false;
+    bool cleanup_fault_fired    = false;
+    bool threw_unjoined         = false;
+    bool nested_cuda_error      = false;
+
+    {
+      std::optional<fault> injection;
+      injection.emplace(
+        fault::enqueue_copy_batch, cudaSuccess, 0, nullptr, std::chrono::milliseconds{}, [&] {
+          blocked_stream = injection->matched_stream();
+          try {
+            rmm::cuda_set_device_raii guard{rmm::cuda_device_id{0}};
+            gate.emplace(::cuda::stream_ref{blocked_stream});
+          } catch (...) {
+          }
+          // Fail the immediate next event record on the download stream so no downstream upload
+          // stream ever waits behind the gated download stream during failure cleanup.
+          injection->rearm(fault::record_event,
+                           cudaErrorInvalidValue,
+                           0,
+                           nullptr,
+                           std::chrono::milliseconds{},
+                           [&] {
+                             record_event_failed = true;
+                             injection->rearm(fault::synchronize_stream_unjoined,
+                                              cudaErrorInvalidValue,
+                                              0,
+                                              blocked_stream,
+                                              std::chrono::milliseconds{},
+                                              [&] { cleanup_fault_fired = true; });
+                           });
+        });
+
+      try {
+        (void)data.unite(pairs, mask, 0);
+      } catch (sirius::unjoined_gpu_work const& error) {
+        threw_unjoined = true;
+        try {
+          std::rethrow_if_nested(error);
+        } catch (sirius::op::detail::accumulation_cuda_error const& nested) {
+          nested_cuda_error = nested.code() == cudaErrorInvalidValue;
+        } catch (...) {
+        }
+      }
+      expect(injection->consumed(), "SOLE_CONTRIBUTOR_BROADCAST unjoined fault consumed");
+    }
+
+    auto const after_bytes = fixture.allocated_bytes();
+    auto const host_after  = host->get_total_allocated_bytes();
+    if (gate) { gate->open(); }
+    if (blocked_stream != nullptr) {
+      rmm::cuda_set_device_raii guard{rmm::cuda_device_id{0}};
+      (void)cudaStreamSynchronize(blocked_stream);
+    }
+
+    expect(gate.has_value() && !gate->timed_out(), "stream_gate healthy");
+    expect(record_event_failed, "post-download record_event failure fired");
+    expect(cleanup_fault_fired, "cleanup synchronize_stream_unjoined fired on blocked stream");
+    expect(threw_unjoined, "SOLE_CONTRIBUTOR_BROADCAST threw sirius::unjoined_gpu_work");
+    expect(nested_cuda_error, "unjoined_gpu_work nested accumulation_cuda_error");
+    expect(host_after > host_before, "pinned host window retained on quarantine");
+    expect(after_bytes == baseline, "SOLE_CONTRIBUTOR_BROADCAST holds zero device scratch");
+    for (int g = 1; g < 4; ++g) {
+      expect(fixture.allocator(g).get_active_reservation_count() == active_before[g],
+             "non-root reservation detached cleanly");
+    }
+  } catch (std::exception const& error) {
+    if (gate) { gate->open(); }
+    std::cerr << "FAIL: SOLE_CONTRIBUTOR_BROADCAST child threw: " << error.what() << '\n';
+    ok = false;
+  }
+  std::fflush(stdout);
+  std::fflush(stderr);
+  std::_Exit(ok ? 0 : 1);
+}
+
+TEST_CASE("runtime_event_pool retries transient device-selection failures and preserves ownership",
+          "[runtime_event_pool][cuda_status_fault][multi_gpu]")
+{
+  if (acc::visible_gpus() < 2) {
+    WARN("test needs 2 GPUs; skipping");
+    return;
+  }
+  acc::fixture fixture({.devices = 2});
+  auto const& space1 = fixture.gpu(1);
+
+  int original_device = -1;
+  REQUIRE(cudaGetDevice(&original_device) == cudaSuccess);
+
+  // 1. Cached event during pool teardown:
+  //    (a) A single transient select_device failure retries and destroys the event immediately.
+  {
+    REQUIRE(cudaSetDevice(0) == cudaSuccess);
+    auto reg = sirius::memory::runtime_event_pool::install(space1);
+    {
+      auto lease = sirius::memory::runtime_event_pool::acquire(space1);
+      REQUIRE(static_cast<bool>(lease));
+    }
+    std::size_t destroy_attempts = 0;
+    {
+      std::optional<fault> injection;
+      injection.emplace(
+        fault::select_device, cudaErrorInvalidDevice, 0, nullptr, std::chrono::milliseconds{}, [&] {
+          injection->rearm(
+            fault::destroy_event, cudaSuccess, 0, nullptr, std::chrono::milliseconds{}, [&] {
+              ++destroy_attempts;
+            });
+        });
+      reg.reset();
+      CHECK(injection->consumed());
+    }
+    CHECK(destroy_attempts == 1);
+    CHECK(cudaGetLastError() == cudaSuccess);
+    int current = -1;
+    REQUIRE(cudaGetDevice(&current) == cudaSuccess);
+    CHECK(current == 0);
+  }
+
+  //    (b) Persistent select_device failures retain ownership of cached handles for a subsequent
+  //        reset retry.
+  {
+    REQUIRE(cudaSetDevice(0) == cudaSuccess);
+    auto reg               = sirius::memory::runtime_event_pool::install(space1);
+    cudaEvent_t raw_handle = nullptr;
+    {
+      auto lease = sirius::memory::runtime_event_pool::acquire(space1);
+      REQUIRE(static_cast<bool>(lease));
+      raw_handle = lease.get();
+      REQUIRE(raw_handle != nullptr);
+    }
+    {
+      std::optional<fault> injection;
+      injection.emplace(
+        fault::select_device, cudaErrorInvalidDevice, 0, nullptr, std::chrono::milliseconds{}, [&] {
+          injection->rearm(fault::select_device, cudaErrorInvalidDevice, 0);
+        });
+      reg.reset();
+      CHECK(injection->consumed());
+    }
+    CHECK(cudaGetLastError() == cudaSuccess);
+    {
+      rmm::cuda_set_device_raii guard{rmm::cuda_device_id{1}};
+      CHECK(cudaEventQuery(raw_handle) == cudaSuccess);
+    }
+
+    // Second reset succeeds and destroys the retained event handle.
+    REQUIRE(cudaSetDevice(0) == cudaSuccess);
+    std::size_t destroy_attempts = 0;
+    {
+      fault observer{
+        fault::destroy_event, cudaSuccess, 0, nullptr, std::chrono::milliseconds{}, [&] {
+          ++destroy_attempts;
+        }};
+      reg.reset();
+      CHECK(observer.consumed());
+    }
+    CHECK(destroy_attempts == 1);
+    CHECK(cudaGetLastError() == cudaSuccess);
+    int current = -1;
+    REQUIRE(cudaGetDevice(&current) == cudaSuccess);
+    CHECK(current == 0);
+
+    // Third reset is a no-op because the pool was drained and released on the retry.
+    {
+      fault injection{fault::select_device, cudaErrorInvalidDevice, 0};
+      reg.reset();
+      CHECK_FALSE(injection.consumed());
+    }
+  }
+
+  // 2. Unpooled event: a single transient select_device failure retries and destroys the event.
+  {
+    REQUIRE(cudaSetDevice(0) == cudaSuccess);
+    auto lease = sirius::memory::runtime_event_pool::acquire(space1);
+    REQUIRE(static_cast<bool>(lease));
+    std::size_t destroy_attempts = 0;
+    {
+      std::optional<fault> injection;
+      injection.emplace(
+        fault::select_device, cudaErrorInvalidDevice, 0, nullptr, std::chrono::milliseconds{}, [&] {
+          injection->rearm(
+            fault::destroy_event, cudaSuccess, 0, nullptr, std::chrono::milliseconds{}, [&] {
+              ++destroy_attempts;
+            });
+        });
+      lease.reset();
+      CHECK(injection->consumed());
+    }
+    CHECK(destroy_attempts == 1);
+    CHECK(cudaGetLastError() == cudaSuccess);
+    int current = -1;
+    REQUIRE(cudaGetDevice(&current) == cudaSuccess);
+    CHECK(current == 0);
+  }
+
+  // 3. Excess event returned to a full pool:
+  //    (a) A single transient select_device failure retries and destroys the excess event.
+  //    (b) Persistent select_device failures retain the excess event in pending_destroy_ so the
+  //        subsequent pool drain destroys all max_cached_events + 1 handles.
+  {
+    constexpr auto cap = sirius::memory::runtime_event_pool::max_cached_events;
+    REQUIRE(cudaSetDevice(0) == cudaSuccess);
+    auto reg = sirius::memory::runtime_event_pool::install(space1);
+
+    std::vector<sirius::memory::runtime_event_pool::lease> leases;
+    leases.reserve(cap + 2);
+    for (std::size_t i = 0; i < cap + 2; ++i) {
+      leases.push_back(sirius::memory::runtime_event_pool::acquire(space1));
+    }
+    // Fill the pool to max_cached_events.
+    for (std::size_t i = 0; i < cap; ++i) {
+      leases[i].reset();
+    }
+
+    // (a) Transient failure on excess return #1 -> immediate retry succeeds.
+    REQUIRE(cudaSetDevice(0) == cudaSuccess);
+    std::size_t excess_destroy_attempts = 0;
+    {
+      std::optional<fault> injection;
+      injection.emplace(
+        fault::select_device, cudaErrorInvalidDevice, 0, nullptr, std::chrono::milliseconds{}, [&] {
+          injection->rearm(
+            fault::destroy_event, cudaSuccess, 0, nullptr, std::chrono::milliseconds{}, [&] {
+              ++excess_destroy_attempts;
+            });
+        });
+      leases[cap].reset();
+      CHECK(injection->consumed());
+    }
+    CHECK(excess_destroy_attempts == 1);
+    CHECK(cudaGetLastError() == cudaSuccess);
+    int current = -1;
+    REQUIRE(cudaGetDevice(&current) == cudaSuccess);
+    CHECK(current == 0);
+
+    // (b) Persistent failure on excess return #2 -> handle retained in pending_destroy_ and
+    //     destroyed when the pool drains.
+    cudaEvent_t const retained_excess = leases[cap + 1].get();
+    REQUIRE(retained_excess != nullptr);
+    {
+      std::optional<fault> injection;
+      injection.emplace(
+        fault::select_device, cudaErrorInvalidDevice, 0, nullptr, std::chrono::milliseconds{}, [&] {
+          injection->rearm(fault::select_device, cudaErrorInvalidDevice, 0);
+        });
+      leases[cap + 1].reset();
+      CHECK(injection->consumed());
+    }
+    CHECK(cudaGetLastError() == cudaSuccess);
+    {
+      rmm::cuda_set_device_raii guard{rmm::cuda_device_id{1}};
+      CHECK(cudaEventQuery(retained_excess) == cudaSuccess);
+    }
+
+    REQUIRE(cudaSetDevice(0) == cudaSuccess);
+    std::size_t drain_destroys = 0;
+    {
+      std::optional<fault> observer;
+      std::function<void()> count_destroy;
+      count_destroy = [&] {
+        ++drain_destroys;
+        observer->rearm(fault::destroy_event,
+                        cudaSuccess,
+                        0,
+                        nullptr,
+                        std::chrono::milliseconds{},
+                        count_destroy);
+      };
+      observer.emplace(
+        fault::destroy_event, cudaSuccess, 0, nullptr, std::chrono::milliseconds{}, count_destroy);
+      reg.reset();
+    }
+    CHECK(drain_destroys == cap + 1);
+    CHECK(cudaGetLastError() == cudaSuccess);
+    REQUIRE(cudaGetDevice(&current) == cudaSuccess);
+    CHECK(current == 0);
+  }
+
+  REQUIRE(cudaSetDevice(original_device) == cudaSuccess);
 }

@@ -20,10 +20,41 @@
 #include <array>
 #include <cstddef>
 #include <limits>
+#include <new>
 #include <stdexcept>
 #include <utility>
 
 namespace sirius::op::detail {
+
+namespace {
+
+constexpr std::size_t chunk_alignment           = 16;
+constexpr std::size_t coalesce_min_chunk_bytes  = std::size_t{4} << 20;
+constexpr std::size_t coalesce_min_array_bytes  = std::size_t{8} << 20;
+constexpr std::size_t coalesce_target_bytes     = std::size_t{8} << 20;
+constexpr std::size_t subdivide_min_total_bytes = std::size_t{2} << 20;
+constexpr std::size_t subdivide_floor_bytes     = std::size_t{1} << 20;
+
+[[nodiscard]] constexpr std::size_t ceil_div(std::size_t value, std::size_t divisor) noexcept
+{
+  return value == 0 ? 0 : 1 + (value - 1) / divisor;
+}
+
+[[nodiscard]] constexpr std::size_t align_up(std::size_t value, std::size_t alignment) noexcept
+{
+  auto const remainder = value % alignment;
+  if (remainder == 0) { return value; }
+  auto const pad = alignment - remainder;
+  if (value > std::numeric_limits<std::size_t>::max() - pad) {
+    // Saturate to the largest multiple of `alignment` representable in `std::size_t` rather than
+    // wrapping around on near-SIZE_MAX inputs.
+    return std::numeric_limits<std::size_t>::max() -
+           (std::numeric_limits<std::size_t>::max() % alignment);
+  }
+  return value + pad;
+}
+
+}  // namespace
 
 std::vector<std::uint8_t> union_plan::island::sources_for(std::uint8_t member) const
 {
@@ -163,6 +194,104 @@ std::optional<std::uint8_t> union_plan::sole_contributor() const noexcept
     }
   }
   return sole;
+}
+
+std::size_t union_plan::max_island_members() const noexcept
+{
+  std::size_t max_members = 0;
+  for (auto const& entry : islands) {
+    max_members = std::max(max_members, entry.members.size());
+  }
+  return max_members;
+}
+
+union_schedule union_plan::schedule() const noexcept
+{
+  if (moves_nothing()) { return union_schedule::NO_OP; }
+  if (!crosses_host()) { return union_schedule::SINGLE_ISLAND; }
+  if (sole_contributor().has_value()) { return union_schedule::SOLE_CONTRIBUTOR_BROADCAST; }
+  return union_schedule::MULTI_ISLAND;
+}
+
+union_chunk_plan plan_union_chunks(std::span<union_shape const> shapes,
+                                   std::size_t max_island_members,
+                                   bool crosses_host,
+                                   bool allow_coalesce)
+{
+  union_chunk_plan plan;
+  std::vector<std::size_t> effective_chunk_bytes(shapes.size(), 0);
+  std::size_t total_chunks = 0;
+
+  for (std::size_t i = 0; i < shapes.size(); ++i) {
+    auto const& shape = shapes[i];
+    if (shape.chunk_bytes == 0 || shape.chunk_bytes % chunk_alignment != 0 ||
+        shape.bytes % chunk_alignment != 0) {
+      throw std::invalid_argument{"[plan_union_chunks] invalid union_shape alignment or size"};
+    }
+    if (shape.bytes > std::numeric_limits<std::size_t>::max() - plan.total_bytes) {
+      throw std::overflow_error{"[plan_union_chunks] total byte count overflow"};
+    }
+    plan.total_bytes += shape.bytes;
+    if (shape.bytes == 0) { continue; }
+
+    std::size_t eff_chunk = std::min(shape.bytes, shape.chunk_bytes);
+    if (allow_coalesce && shape.chunk_bytes < coalesce_min_chunk_bytes &&
+        shape.bytes >= coalesce_min_array_bytes) {
+      eff_chunk      = std::min(coalesce_target_bytes, shape.bytes);
+      plan.coalesced = true;
+    }
+    effective_chunk_bytes[i] = eff_chunk;
+
+    auto const count = ceil_div(shape.bytes, eff_chunk);
+    if (count > std::numeric_limits<std::size_t>::max() - total_chunks) { throw std::bad_alloc{}; }
+    total_chunks += count;
+  }
+
+  auto const target_chunks = max_island_members > std::numeric_limits<std::size_t>::max() / 2
+                               ? std::numeric_limits<std::size_t>::max()
+                               : 2 * max_island_members;
+  if (total_chunks < target_chunks && plan.total_bytes >= subdivide_min_total_bytes &&
+      (crosses_host || max_island_members >= 2)) {
+    auto const desired_chunk = std::max(
+      subdivide_floor_bytes, align_up(ceil_div(plan.total_bytes, target_chunks), chunk_alignment));
+    std::size_t subdivided_chunks = 0;
+    for (std::size_t i = 0; i < shapes.size(); ++i) {
+      auto const bytes = shapes[i].bytes;
+      if (bytes == 0) { continue; }
+      auto const candidate = std::min(effective_chunk_bytes[i], desired_chunk);
+      auto const old_count = ceil_div(bytes, effective_chunk_bytes[i]);
+      auto const new_count = ceil_div(bytes, candidate);
+      if (new_count > old_count) {
+        effective_chunk_bytes[i] = candidate;
+        plan.subdivided          = true;
+      }
+      auto const final_count = ceil_div(bytes, effective_chunk_bytes[i]);
+      if (final_count > std::numeric_limits<std::size_t>::max() - subdivided_chunks) {
+        throw std::bad_alloc{};
+      }
+      subdivided_chunks += final_count;
+    }
+    total_chunks = subdivided_chunks;
+  }
+
+  if (total_chunks > plan.chunks.max_size()) { throw std::bad_alloc{}; }
+  plan.chunks.reserve(total_chunks);
+  for (std::size_t array = 0; array < shapes.size(); ++array) {
+    auto const bytes = shapes[array].bytes;
+    if (bytes == 0) { continue; }
+    auto const eff_chunk = effective_chunk_bytes[array];
+    for (std::size_t offset = 0; offset < bytes;) {
+      auto const piece_bytes = std::min(eff_chunk, bytes - offset);
+      plan.chunks.push_back(union_chunk{
+        .array  = array,
+        .offset = offset,
+        .bytes  = piece_bytes,
+      });
+      plan.slot_bytes = std::max(plan.slot_bytes, piece_bytes);
+      offset += piece_bytes;
+    }
+  }
+  return plan;
 }
 
 }  // namespace sirius::op::detail

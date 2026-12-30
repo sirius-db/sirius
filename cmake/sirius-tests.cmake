@@ -251,7 +251,8 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     "LINKER:--wrap=cudaMemcpyPeerAsync"
     "LINKER:--wrap=_ZNK6sirius4cuda17device_copy_batch7enqueueEN4cuda3__410stream_refE"
     "LINKER:--wrap=cudaEventRecord"
-    "LINKER:--wrap=cudaEventCreateWithFlags")
+    "LINKER:--wrap=cudaEventCreateWithFlags"
+    "LINKER:--wrap=cudaEventDestroy")
   set_target_properties(
     sirius_cuda_fault_test
     PROPERTIES ENABLE_EXPORTS ON

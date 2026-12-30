@@ -77,6 +77,7 @@ sirius_memory_reservation_manager::sirius_memory_reservation_manager(
   // Allocate bookkeeping before changing process-wide resources.
   prev_device_mrs_.reserve(gpu_spaces.size());
   runtime_stream_pools_.reserve(gpu_spaces.size());
+  runtime_event_pools_.reserve(gpu_spaces.size());
   auto& registry = gpu_tracking_scopes();
   try {
     {
@@ -98,6 +99,7 @@ sirius_memory_reservation_manager::sirius_memory_reservation_manager(
     }
     for (const auto* space : gpu_spaces) {
       runtime_stream_pools_.push_back(runtime_stream_pool::install(*space));
+      runtime_event_pools_.push_back(runtime_event_pool::install(*space));
       auto const device_id = space->get_device_id();
       auto replacement     = ::cuda::mr::any_device_resource{space->get_default_allocator()};
       auto previous =
@@ -147,11 +149,13 @@ void sirius_memory_reservation_manager::restore_device_resources() noexcept
         });
       }
     }
-    runtime_stream_pools_[i - 1].reset();
+    if (i - 1 < runtime_event_pools_.size()) { runtime_event_pools_[i - 1].reset(); }
+    if (i - 1 < runtime_stream_pools_.size()) { runtime_stream_pools_[i - 1].reset(); }
     rmm::mr::set_per_device_resource(rmm::cuda_device_id{registration.device_id},
                                      std::move(registration.previous));
   }
   prev_device_mrs_.clear();
+  runtime_event_pools_.clear();
   runtime_stream_pools_.clear();
   if (previous_device >= 0) { (void)cudaSetDevice(previous_device); }
 }

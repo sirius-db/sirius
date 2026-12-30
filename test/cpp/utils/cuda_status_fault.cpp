@@ -415,6 +415,7 @@ extern "C" cudaError_t __real_cudaMemcpyPeerAsync(
   void*, int, void const*, int, std::size_t, cudaStream_t);
 extern "C" cudaError_t __real_cudaEventRecord(cudaEvent_t, cudaStream_t);
 extern "C" cudaError_t __real_cudaEventCreateWithFlags(cudaEvent_t*, unsigned int);
+extern "C" cudaError_t __real_cudaEventDestroy(cudaEvent_t);
 
 extern "C" cudaError_t __wrap_cudaMemcpyAsync(void* destination,
                                               void const* source,
@@ -494,6 +495,13 @@ extern "C" cudaError_t __wrap_cudaEventCreateWithFlags(cudaEvent_t* event, unsig
   auto const injected = take_status(sirius::test::scoped_cuda_status_fault::create_event);
   if (injected != cudaSuccess) { return injected; }
   return __real_cudaEventCreateWithFlags(event, flags);
+}
+
+extern "C" cudaError_t __wrap_cudaEventDestroy(cudaEvent_t event)
+{
+  auto const injected = take_status(sirius::test::scoped_cuda_status_fault::destroy_event);
+  if (injected != cudaSuccess) { return injected; }
+  return __real_cudaEventDestroy(event);
 }
 
 // Wrap the Sirius call boundary: libcudf's internal runtime calls cannot be link-wrapped here.
