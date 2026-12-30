@@ -4,8 +4,6 @@
 #include "op/scan/paimon/append_group.hpp"
 
 #ifdef SIRIUS_PAIMON_DV
-#include "op/scan/paimon/paimon_append_plan.hpp"
-
 #include <functional>
 #endif
 
@@ -31,12 +29,13 @@ inline void bind_dv_files(append_split const& split,
   // Original descriptor coordinates, before packing or starting a worker.
   // SDK reads within a job are sequential. Live contention belongs to reserve_group.
   for (size_t file = 0; file < split.files.size(); ++file) {
+    // Only a returned size above the fixed pool is a capacity refusal.
+    // Errors from the descriptor callback retain their original type.
     auto bytes = scratch(split.split_index, file);
     if (bytes > capacity)
-      throw paimon_planning_error(
-        paimon_refusal::limit,
+      throw decode_capacity_error(
         "Paimon DV split " + std::to_string(split.split_index) + " file " + std::to_string(file) +
-          " needs " + std::to_string(bytes) + " bytes, available " + std::to_string(capacity));
+        " needs " + std::to_string(bytes) + " bytes, available " + std::to_string(capacity));
     auto const& f = split.files[file];
     if (limits && limits->workspace_bytes && limits->footer_bytes_per_file && f.row_count > 0 &&
         f.row_count <= INT32_MAX && f.file_size > 12) {
@@ -46,11 +45,10 @@ inline void bind_dv_files(append_split const& split,
                               : eff.workspace_bytes + uint64_t(f.file_size);
       auto const needed   = dv_compaction_scratch_bytes(uint64_t(f.row_count));
       if (headroom < needed)
-        throw paimon_planning_error(
-          paimon_refusal::limit,
+        throw decode_capacity_error(
           "Paimon DV split " + std::to_string(split.split_index) + " file " + std::to_string(file) +
-            " needs " + std::to_string(needed) + " compaction scratch bytes, available " +
-            std::to_string(headroom));
+          " needs " + std::to_string(needed) + " compaction scratch bytes, available " +
+          std::to_string(headroom));
     }
     paths.push_back(f.path);
   }

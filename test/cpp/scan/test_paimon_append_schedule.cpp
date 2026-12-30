@@ -1403,12 +1403,8 @@ void check_native_partition(std::string const& name,
       capacity);
   };
   if (name == "dv") {
-    try {
-      bind(0);
-      FAIL("expected a DV scratch refusal before registration");
-    } catch (scan::paimon_planning_error const& e) {
-      CHECK(e.reason == scan::paimon_refusal::limit);
-    }
+    REQUIRE_THROWS_AS(bind(0), decode_capacity_error);
+    REQUIRE(storage.expired());
     REQUIRE(registrations == 0);
     REQUIRE(grants == 0);
   }

@@ -2,6 +2,9 @@
 #include "op/scan/paimon/append_packing.hpp"
 #include "op/scan/paimon/append_trace.hpp"
 #include "op/scan/paimon/field_mapping.hpp"
+#ifdef SIRIUS_PAIMON_DV
+#include "op/scan/paimon/paimon_append_plan.hpp"
+#endif
 #ifdef SIRIUS_PAIMON_MOR
 #include "op/scan/paimon/merge_admission.hpp"
 #endif
@@ -27,7 +30,7 @@ append_split example()
           append_split::eligibility::independent_append};
 }
 
-TEST_CASE("Paimon trace appends only to regular files", "[scan][paimon_append_host]")
+TEST_CASE("Paimon trace appends only to regular files", "[scan][paimon_append][paimon_append_host]")
 {
   namespace fs = std::filesystem;
   auto dir     = (fs::temp_directory_path() / "paimon-trace-XXXXXX").string();
@@ -130,7 +133,7 @@ TEST_CASE("Paimon admission validates every branch before row group pruning",
 }
 
 TEST_CASE("Paimon budgets only translatable reader predicates before building device literals",
-          "[scan][paimon_append_host]")
+          "[scan][paimon_append][paimon_append_host]")
 {
   using op = filter_node::op;
   std::unordered_set<int32_t> cols{1};
@@ -215,8 +218,7 @@ TEST_CASE("Paimon binds DV scratch per original file before registration",
   try {
     bind_dv_files(split, scratch, 60, paths);
     FAIL("oversized final file accepted");
-  } catch (scan::paimon_planning_error const& e) {
-    CHECK(e.reason == scan::paimon_refusal::limit);
+  } catch (decode_capacity_error const& e) {
     CHECK(std::string{e.what()} == "Paimon DV split 1 file 1 needs 61 bytes, available 60");
   }
   REQUIRE(seen == std::vector<std::pair<size_t, size_t>>{{0, 0}, {0, 1}, {1, 0}, {1, 1}});
@@ -227,22 +229,59 @@ TEST_CASE("Paimon binds DV scratch per original file before registration",
     throw std::invalid_argument("invalid length");
   };
   REQUIRE_THROWS_AS(bind_dv_files(split, malformed, 0, paths), std::invalid_argument);
-  // A single DV file that fits minimum decode+reduction+delivery (~48.6 MiB) yet whose
-  // O(rows) stream-compaction scratch (16 MB) cannot fit under grant_limit (56 MiB) is
-  // declined with paimon_planning_error(limit) at bind time, and accepted once grant_limit
-  // leaves enough room (68 MiB).
-  split.files = {{"/huge", 4096, 1000000, 0}};
-  group_limits capped_dv{8, 1 << 20, 4 << 20, 128 << 20, 4096, 1 << 20, 56 << 20};
+  // An indexed scan requests at least one byte even with a zero-sized pool.
   paths.clear();
-  try {
-    bind_dv_files(split, [](size_t, size_t) { return uint64_t{0}; }, 64, paths, capped_dv);
-    FAIL("expected DV compaction scratch refusal");
-  } catch (scan::paimon_planning_error const& e) {
-    CHECK(e.reason == scan::paimon_refusal::limit);
+  auto one = [](size_t, size_t) { return uint64_t{1}; };
+  REQUIRE_THROWS_AS(bind_dv_files(split, one, 0, paths), decode_capacity_error);
+  REQUIRE(paths.empty());
+  for (auto reason : {scan::paimon_refusal::limit, scan::paimon_refusal::pressure}) {
+    auto fail = [reason](size_t, size_t) -> uint64_t {
+      throw scan::paimon_planning_error(reason, "SDK failure");
+    };
+    try {
+      bind_dv_files(split, fail, 0, paths);
+      FAIL("lost SDK error");
+    } catch (scan::paimon_planning_error const& e) {
+      CHECK(e.reason == reason);
+      CHECK(std::string_view{e.what()} == "SDK failure");
+    }
   }
-  capped_dv.grant_limit = 68 << 20;
-  REQUIRE_NOTHROW(
-    bind_dv_files(split, [](size_t, size_t) { return uint64_t{0}; }, 64, paths, capped_dv));
+}
+
+TEST_CASE("Paimon DV distinguishes the minimum grant from compaction headroom",
+          "[scan][paimon_append][paimon_append_host][paimon_dv]")
+{
+  constexpr uint64_t mib = 1 << 20;
+  auto split             = dv_example();
+  // Original compact fixture and the connector's 160 MiB DV workspace.
+  auto const large = GENERATE(false, true);
+  split.files      = {{"/huge", large ? 16 << 20 : 4096, large ? 1 << 24 : 1000000, 0}};
+  auto const& f    = split.files.front();
+  auto const bytes = uint64_t(f.file_size);
+  group_limits limits{8, bytes, UINT64_MAX, UINT64_MAX, 2 * mib, large ? 160 * mib : mib};
+  auto const minimum = next_group(split.files, 2, limits, true).device_bytes;
+  auto const scratch = dv_compaction_scratch_bytes(f.row_count);
+  auto const retired = limits.workspace_bytes + bytes;
+  REQUIRE(scratch > retired);
+  auto const sufficient = minimum + (scratch - retired);
+  CAPTURE(minimum, sufficient, scratch);
+  std::vector<std::string> paths;
+  auto bind = [&](uint64_t cap) {
+    limits.grant_limit = cap;
+    if (large) limits.device_bytes = cap;
+    bind_dv_files(split, [](size_t, size_t) { return uint64_t{0}; }, 0, paths, limits);
+  };
+  REQUIRE_THROWS_AS(bind(minimum - 1), decode_capacity_error);
+  for (auto cap : {minimum, sufficient - 1}) {
+    try {
+      bind(cap);
+      FAIL("missing compaction refusal");
+    } catch (decode_capacity_error const& e) {
+      CHECK(std::string_view{e.what()}.find("compaction scratch") != std::string_view::npos);
+    }
+  }
+  CHECK(paths.empty());
+  REQUIRE_NOTHROW(bind(sufficient));
   CHECK(paths == std::vector<std::string>{"/huge"});
 }
 
@@ -271,7 +310,7 @@ TEST_CASE("Paimon DV compaction accounts for temporary storage within retired de
   // 512 B workspace + 1024 B compressed fits decode but not even the
   // observed 1543 B request peak. Each file must be safe on its own.
   REQUIRE(next_group(split.files, 2, limits, true).files == 2);
-  CHECK_THROWS_AS(bind(), sirius::op::scan::paimon_planning_error);
+  CHECK_THROWS_AS(bind(), decode_capacity_error);
   auto const needed = dv_compaction_scratch_bytes(2);
   REQUIRE(needed > 1024);
   limits.workspace_bytes = needed - 1024;
@@ -290,7 +329,7 @@ TEST_CASE("Paimon DV compaction accounts for temporary storage within retired de
   CHECK(group.device_bytes == both.device_bytes);
   CHECK(dv_compaction_scratch_bytes(group.rows) <= limits.workspace_bytes + group.compressed_bytes);
   --limits.workspace_bytes;
-  CHECK_THROWS_AS(bind(), sirius::op::scan::paimon_planning_error);
+  CHECK_THROWS_AS(bind(), decode_capacity_error);
 }
 #endif
 
@@ -741,7 +780,7 @@ TEST_CASE("Paimon MERGE never schedules a prefix or borrows the delivery grant",
 
 #endif
 TEST_CASE("Paimon only reports capacity for valid pre-execution grants",
-          "[scan][paimon_append_host]")
+          "[scan][paimon_append][paimon_append_host]")
 {
   auto files = example().files;
   group_limits limits{3, 4096, 4096, 1 << 20, 32, 512};
