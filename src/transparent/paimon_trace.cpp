@@ -94,8 +94,13 @@ void paimon_trace::consume(op::scan::gpu_ingestible const& source,
   if (dynamic_cast<duckdb_native_ingestible_table_info const*>(&source.table_info())) ++native;
   auto group = input ? paimon_parquet::append_identity(*input) : std::nullopt;
   if (!identity || !group || group->snapshot_id != identity->second ||
-      group->scan_id != identity->first || (group->raw_dv && group->merge) ||
-      ((group->raw_dv || group->merge) ? rows > group->rows : rows != group->rows)) {
+      group->scan_id != identity->first || (group->raw_dv && group->merge) || rows > group->rows) {
+    ++other;
+    return;
+  }
+  // RAW selection precedes cuDF filtering. Only the decoded group proves
+  // how many rows this batch must deliver, including a fully pruned group.
+  if (!group->raw_dv && !group->merge && paimon_parquet::take_raw_decoded_rows(*input) != rows) {
     ++other;
     return;
   }

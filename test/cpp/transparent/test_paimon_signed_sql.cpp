@@ -72,13 +72,14 @@ auto observe_files(duckdb::ClientContext& context, scan_files& files)
 }
 
 // A fresh file covers exactly one query. Decodes carry scan_id, not query_id.
-// The signed RAW control has no filter. Keyed groups can lose rows after decode.
+// Only the filtered RAW fixtures expect a reduction inside the reader.
 void check_scan_trace(std::filesystem::path const& path,
                       std::string const& sql,
                       uint64_t snapshot,
                       uint64_t rows,
                       std::string_view reduction,
-                      scan_files inventory)
+                      scan_files inventory,
+                      std::optional<uint64_t> filtered_selection = std::nullopt)
 {
   using namespace duckdb_yyjson;
   struct group {
@@ -89,7 +90,9 @@ void check_scan_trace(std::filesystem::path const& path,
   std::optional<uint64_t> query, scan;
   uint64_t planned = 0;
   std::set<std::pair<uint64_t, uint64_t>> files;
-  bool complete = false;
+  std::set<uint64_t> batches;
+  uint64_t selected = 0;
+  bool complete     = false;
   std::ifstream input(path);
   REQUIRE(input.good());
   for (std::string line; std::getline(input, line);) {
@@ -154,8 +157,11 @@ void check_scan_trace(std::filesystem::path const& path,
       CHECK(text("path") == item.mapped());
       ++g.files;
       if (index == first) {
-        g.decoded = number("decoded_rows");
-        CHECK(*g.decoded == number("selected_rows"));
+        g.decoded    = number("decoded_rows");
+        auto const n = number("selected_rows");
+        REQUIRE(*g.decoded <= n);
+        if (!filtered_selection) CHECK(*g.decoded == n);
+        selected += n;
       }
     } else if (event == "visibility" || event == "merge") {
       REQUIRE(event == reduction);
@@ -177,6 +183,8 @@ void check_scan_trace(std::filesystem::path const& path,
       REQUIRE(g.decoded);
       REQUIRE(number("query_id") == *query);
       CHECK(text("operator") == "GPU_SCAN");
+      CHECK(text("input") == "scheduled_group");
+      REQUIRE(batches.insert(number("batch_id")).second);
       REQUIRE_FALSE(g.consumed);
       g.consumed = number("rows");
     }
@@ -185,6 +193,7 @@ void check_scan_trace(std::filesystem::path const& path,
   REQUIRE(complete);
   CHECK(files.size() == planned);
   CHECK(inventory.empty());
+  if (filtered_selection) CHECK(selected == *filtered_selection);
   uint64_t delivered = 0;
   for (auto const& [key, g] : groups) {
     CHECK(g.files == key.back());
@@ -540,6 +549,34 @@ TEST_CASE("Bound Paimon joins keep their original rows or fail before execution"
     route_rows(sql, {{"1"}, {"2"}, {"8"}});
     check_scan_trace(trace, sql, 2, 3, {}, std::move(inventory));
   }
+  // id=2 keeps one of three selected rows. Snapshot 2 also schedules a
+  // fully pruned file. Its empty batch cannot stand in for the matching one.
+  auto check_raw = [&](uint64_t snapshot,
+                       std::string const& predicate,
+                       std::vector<std::vector<std::string>> const& expected,
+                       std::optional<uint64_t> selected = std::nullopt) {
+    auto sql = "SELECT id,amount FROM paimon_scan(" + duckdb::Value(table.string()).ToSQLString() +
+               ", snapshot_from_id=" + std::to_string(snapshot) + ")" + predicate;
+    CAPTURE(sql);
+    sirius::test::scoped_temp_directory dir;
+    auto trace = (std::filesystem::path(dir.directory) / "raw.trace").string();
+    sirius::util::env_guard const trace_env("SIRIUS_PAIMON_TRACE", trace);
+    scan_files inventory;
+    auto hooks  = observe_files(*con.context, inventory);
+    auto result = con.Query(sql);
+    INFO((result->HasError() ? result->GetError() : ""));
+    REQUIRE_FALSE(result->HasError());
+    REQUIRE(result->ColumnCount() == 2);
+    CHECK(result->GetTypes().at(0) == duckdb::LogicalType::BIGINT);
+    CHECK(result->GetTypes().at(1) == duckdb::LogicalType::DECIMAL(12, 2));
+    CHECK(fixture.collect_rows(*result) == expected);
+    REQUIRE(inventory.size() == snapshot);
+    check_scan_trace(trace, sql, snapshot, expected.size(), {}, std::move(inventory), selected);
+  };
+  check_raw(1, "", {{"1", "10.00"}, {"1", "10.00"}, {"2", "NULL"}});
+  check_raw(1, " WHERE id=2", {{"2", "NULL"}}, 3);
+  check_raw(2, " WHERE id=2", {{"2", "NULL"}}, 3);
+  check_raw(2, " WHERE id=3", {{"3", "5.00"}}, 1);
 #endif
   route_rows("SELECT id" + from + " WHERE amount IS NULL", {{"2"}});
   route_rows("SELECT x FROM paimon_scan(" + duckdb::Value(table.string()).ToSQLString() +
