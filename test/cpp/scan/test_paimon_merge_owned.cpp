@@ -175,8 +175,8 @@ TEST_CASE("Paimon merges many reverse-ordered singleton files at the admitted li
           }
         }
       }
-      leased_table_owner input{std::make_shared<int>(0),
-                               upload(data, 4, cudf::get_current_device_resource_ref(), true)};
+      std::shared_ptr<cudf::table> input =
+        upload(data, 4, cudf::get_current_device_resource_ref(), true);
       std::vector<cudf::bitmask_type> cents_bits((data.size() + 31) / 32, 0);
       std::vector<std::size_t> winners(2 * per_file, data.size());
       cudf::size_type input_nulls = 0;
@@ -194,7 +194,7 @@ TEST_CASE("Paimon merges many reverse-ordered singleton files at the admitted li
       }
       rmm::cuda_stream stream;
       auto const sref = ::cuda::stream_ref{stream};
-      auto& cents_col = input.table->get_column(4);
+      auto& cents_col = input->get_column(4);
       REQUIRE(cudaMemcpyAsync(cents_col.mutable_view().null_mask(),
                               cents_bits.data(),
                               cents_bits.size() * sizeof(cudf::bitmask_type),
@@ -202,20 +202,36 @@ TEST_CASE("Paimon merges many reverse-ordered singleton files at the admitted li
                               stream.value()) == cudaSuccess);
       stream.synchronize();
       cents_col.set_null_count(input_nulls);
-      auto view = input.table->view();
+      auto view = input->view();
       merge_stats stats{};
       auto const grant = deduplicate_workspace(plan, count);
-      REQUIRE(grant > (8ULL << 20));
-      auto result  = merge_owned(plan,
-                                domain,
-                                sirius::op::scan::owning_table_view{std::move(input), view},
-                                count,
-                                grant,
-                                grant,
-                                sref,
-                                cudf::get_current_device_resource_ref(),
-                                 {},
-                                stats);
+      REQUIRE(grant == 8'518'656);
+      using resource = cuda::mr::any_resource<cuda::mr::device_accessible>;
+      rmm::mr::statistics_resource_adaptor tracker{
+        resource{cudf::get_current_device_resource_ref()}};
+      auto run = [&](uint64_t bytes) {
+        // Share this exact upload (including its varied validity mask) across both calls.
+        return merge_owned(plan,
+                           domain,
+                           sirius::op::scan::owning_table_view{input, view},
+                           count,
+                           bytes,
+                           bytes,
+                           sref,
+                           rmm::device_async_resource_ref{tracker},
+                           {},
+                           stats);
+      };
+      REQUIRE_THROWS_MATCHES(run(grant - 1),
+                             std::length_error,
+                             Catch::Matchers::Message("Paimon MERGE workspace limit"));
+      REQUIRE(tracker.get_bytes_counter().peak == 0);
+      REQUIRE(stats.groups == 0);
+      auto result     = run(grant);
+      auto const peak = tracker.get_bytes_counter().peak;
+      CAPTURE(peak, grant);
+      REQUIRE(peak > 0);
+      REQUIRE(peak <= static_cast<int64_t>(grant));
       auto const t = result.view();
       REQUIRE(stats.merge_inputs == static_cast<uint64_t>(count));
       REQUIRE(stats.packed_rows == static_cast<uint64_t>(data.size()));
@@ -255,6 +271,8 @@ TEST_CASE("Paimon merges many reverse-ordered singleton files at the admitted li
       }
       REQUIRE(out_row == per_file);
       REQUIRE(t.column(2).null_count() == expected_nulls);
+      result = {};
+      CHECK(tracker.get_bytes_counter().value == 0);
     }
   }
 }
@@ -311,8 +329,10 @@ TEST_CASE("Paimon validates decoded runs before concatenating physical sections"
     {2, 1, 0, 20}, {1, 2, 2, 11}, {1, 1, 0, 10}, {3, 1, 0, 30}, {3, 2, 3, 31}};
   std::weak_ptr<int> grant;
   merge_stats stats{};
-  auto run = [&] {
-    auto bytes = deduplicate_workspace(layout, 2);
+  using resource = cuda::mr::any_resource<cuda::mr::device_accessible>;
+  rmm::mr::statistics_resource_adaptor tracker{resource{cudf::get_current_device_resource_ref()}};
+  auto const limit = deduplicate_workspace(layout, 2);
+  auto run         = [&](uint64_t bytes) {
     return merge_owned(layout,
                        domain,
                        leased_input(grant, data),
@@ -320,21 +340,25 @@ TEST_CASE("Paimon validates decoded runs before concatenating physical sections"
                        bytes,
                        bytes,
                        cudf::get_default_stream(),
-                       cudf::get_current_device_resource_ref(),
-                       {},
+                       rmm::device_async_resource_ref{tracker},
+                               {},
                        stats);
   };
   SECTION("nonempty sections retain descriptor order")
   {
     data.back().kind = 2;
-    auto output      = run();
+    REQUIRE_THROWS_MATCHES(
+      run(limit - 1), std::length_error, Catch::Matchers::Message("Paimon MERGE workspace limit"));
+    REQUIRE(grant.expired());
+    REQUIRE(tracker.get_bytes_counter().peak == 0);
+    auto output = run(limit);
     REQUIRE(download(output.view()) == rows{{1, 11}, {2, 20}, {3, 31}});
     CHECK(stats.output_rows == 3);
     CHECK_FALSE(grant.expired());
   }
   SECTION("a deleted section contributes zero rows")
   {
-    auto output = run();
+    auto output = run(limit);
     REQUIRE(download(output.view()) == rows{{1, 11}, {2, 20}});
     CHECK(stats.groups == 2);
     CHECK(stats.runs == 4);
@@ -344,15 +368,20 @@ TEST_CASE("Paimon validates decoded runs before concatenating physical sections"
   SECTION("a tie in the last section cannot publish the first section")
   {
     data.back().sequence = 1;
-    REQUIRE_THROWS_WITH(run(), "Paimon MERGE ambiguous sequence");
+    REQUIRE_THROWS_WITH(run(limit), "Paimon MERGE ambiguous sequence");
     CHECK(stats.groups == 0);
   }
   SECTION("overlap between sections is an error even for a losing version")
   {
     data[3] = {2, 1, 0, 30};
-    REQUIRE_THROWS_WITH(run(), "Paimon MERGE unordered run or section");
+    REQUIRE_THROWS_WITH(run(limit), "Paimon MERGE unordered run or section");
     CHECK(stats.groups == 0);
   }
+  auto const peak = tracker.get_bytes_counter().peak;
+  CAPTURE(peak, limit);
+  CHECK(peak > 0);
+  CHECK(peak <= static_cast<int64_t>(limit));
+  CHECK(tracker.get_bytes_counter().value == 0);
   REQUIRE(grant.expired());
 }
 
@@ -492,7 +521,7 @@ TEST_CASE("Paimon retires a complete merge before publishing stats and releasing
     REQUIRE(fault.retained.has_value());
     REQUIRE_FALSE(grant.expired());
   }
-  SECTION("standalone group reduction withholds stats on unconfirmed join or late stop")
+  SECTION("withhold stats on unconfirmed join or late stop")
   {
     constexpr int n = 4096;
     merge_layout single{{{"a", n, {}, {}}}, {{{{0}}}}};
@@ -533,7 +562,8 @@ TEST_CASE("Paimon retires a complete merge before publishing stats and releasing
       REQUIRE(stats.output_rows == 0);
       REQUIRE(tracker.get_bytes_counter().value == 0);
     }
-    {
+    for (bool owned : {false, true}) {
+      CAPTURE(owned);
       struct post_check_state {
         rmm::device_async_resource_ref upstream;
         std::stop_source& source;
@@ -555,16 +585,28 @@ TEST_CASE("Paimon retires a complete merge before publishing stats and releasing
         },
         &late_cfg,
         &late_cfg};
-      REQUIRE_THROWS_AS(
-        deduplicate_groups(single,
-                           files,
-                           1,
-                           budget,
-                           stream,
-                           rmm::device_async_resource_ref{late_stop},
-                           sirius::scan_manager::preparation_stop_token{stop.get_token()},
-                           &stats),
-        std::system_error);
+      auto token        = sirius::scan_manager::preparation_stop_token{stop.get_token()};
+      auto resource_ref = rmm::device_async_resource_ref{late_stop};
+      if (!owned) {
+        REQUIRE_THROWS_AS(
+          deduplicate_groups(single, files, 1, budget, stream, resource_ref, token, &stats),
+          std::system_error);
+      } else {
+        scan::lineage_domain one_file{{{"a", n}}, {{0, 0, n}}};
+        auto bytes = deduplicate_workspace(single, 1);
+        REQUIRE_THROWS_AS(merge_owned(single,
+                                      one_file,
+                                      leased_input(grant, data),
+                                      1,
+                                      bytes,
+                                      bytes,
+                                      stream,
+                                      resource_ref,
+                                      token,
+                                      stats),
+                          std::system_error);
+        REQUIRE(grant.expired());
+      }
       REQUIRE(stop.stop_requested());
       REQUIRE(stats.runs == 99);
       REQUIRE(stats.output_rows == 0);

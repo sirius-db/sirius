@@ -101,6 +101,13 @@ TEST_CASE("Paimon GPU merges signed versions before filtering or dropping retrac
     std::erase_if(result, [](auto row) { return row.second % 100 != 7; });
     REQUIRE(result == rows{{3, 307}});
   }
+  SECTION("a retraction at the first row suppresses all older adds and the final add survives")
+  {
+    data[3].kind = 1;
+    data[6].kind = 2;
+    REQUIRE(download(run()) == rows{{3, 307}, {4, 407}, {5, 8}});
+    REQUIRE(stats.output_rows == 3);
+  }
   SECTION("reinsert after delete across three runs")
   {
     data[5] = {1, -3, 3, 107};
@@ -617,6 +624,124 @@ TEST_CASE("Paimon packs hundreds of nonadjacent batches under the workspace cap"
   REQUIRE(cudaStreamSynchronize(::cuda::stream_ref{stream}.get()) == cudaSuccess);
   REQUIRE(stats.packed_rows == n);
   REQUIRE(download(result->view()) == expected);
+}
+
+TEST_CASE("Paimon packs fragmented date runs and checks every section boundary",
+          "[paimon_deduplicate]")
+{
+  merge_layout plan{{{"a", 2, 1, 2}, {"b", 2, 3, 4}, {"c", 2, 5, 6}, {"d", 2, 7, 8}},
+                    {{{{0, 1}}}, {{{2, 3}}}}};
+  plan.payload   = {{merge_field::date}};
+  auto stream    = cudf::get_default_stream();
+  using resource = cuda::mr::any_resource<cuda::mr::device_accessible>;
+  rmm::mr::statistics_resource_adaptor tracker{resource{cudf::get_current_device_resource_ref()}};
+  merge_stats stats{99};
+  auto run = [&](int first_key) {
+    std::vector<version> input;
+    for (int k = 1; k <= 8; ++k) {
+      // Omit every other row so that even a single run has to be packed.
+      input.push_back({k == 5 ? first_key : k, 1, 0, 0, 0, -k});
+      input.push_back({});
+    }
+    auto table = upload(input, -1, cudf::get_current_device_resource_ref(), true);
+    auto v     = table->view();
+    cudf::table_view dates{
+      std::vector<cudf::column_view>{v.column(0), v.column(1), v.column(2), v.column(5)}};
+    std::vector<decoded_merge_file> files;
+    int i = 0;
+    for (auto const& f : plan.files) {
+      files.push_back({f.path, cudf::slice(dates, {i, i + 1, i + 2, i + 3}, stream)});
+      i += 4;
+    }
+    auto const grant = deduplicate_workspace(plan, files, 1);
+    rmm::mr::limiting_resource_adaptor cap{resource{rmm::device_async_resource_ref{tracker}},
+                                           grant};
+    auto reduce = [&](uint64_t bytes) {
+      return deduplicate_groups(
+        plan, files, 1, bytes, stream, rmm::device_async_resource_ref{cap}, {}, &stats);
+    };
+    REQUIRE_THROWS_MATCHES(reduce(grant - 1),
+                           std::length_error,
+                           Catch::Matchers::Message("Paimon MERGE workspace limit"));
+    REQUIRE(stats.runs == 99);
+    REQUIRE(tracker.get_bytes_counter().peak == 0);
+    auto outputs = reduce(grant);
+    REQUIRE(outputs.size() == 2);
+    REQUIRE(stats.packed_rows == 8);
+    REQUIRE(stats.merge_inputs == 0);
+    REQUIRE(stats.output_rows == 8);
+    for (int section = 0; section < 2; ++section) {
+      auto t = outputs[section]->view();
+      auto k = 4 * section + 1;
+      REQUIRE(t.num_columns() == 2);
+      REQUIRE(t.column(1).type().id() == cudf::type_id::TIMESTAMP_DAYS);
+      REQUIRE(copy_col<int64_t>(t.column(0), stream) ==
+              std::vector<int64_t>{k, k + 1, k + 2, k + 3});
+      REQUIRE(copy_col<int32_t>(t.column(1), stream) ==
+              std::vector<int32_t>{-k, -k - 1, -k - 2, -k - 3});
+    }
+    auto const peak = tracker.get_bytes_counter().peak;
+    CAPTURE(peak, grant);
+    REQUIRE(peak > 0);
+    REQUIRE(peak <= static_cast<int64_t>(grant));
+  };
+  SECTION("explicit file bounds and one fragmented run per section") { run(5); }
+  SECTION("only decoded endpoints reveal equal adjacent section keys")
+  {
+    plan.decoded_bounds = true;
+    for (auto& file : plan.files) {
+      file.min_key.reset();
+      file.max_key.reset();
+    }
+    REQUIRE_THROWS_WITH(run(4), "Paimon MERGE unordered run or section");
+    REQUIRE(stats.runs == 99);
+    REQUIRE(stats.output_rows == 0);
+    REQUIRE(tracker.get_bytes_counter().peak > 0);
+  }
+  REQUIRE(tracker.get_bytes_counter().value == 0);
+}
+
+TEST_CASE("Paimon suppresses an older insert across a selection boundary", "[paimon_deduplicate]")
+{
+  // In merged order the delete and its older insert straddle a 1024-row
+  // boundary. Both inputs are nonzero-offset slices of the same allocation.
+  constexpr int n = 1024;
+  merge_layout plan{{{"base", n + 1, 0, n}, {"delta", 1, n - 1, n - 1}}, {{{{0}, {1}}}}};
+  std::vector<version> data{{-1, 0, -1, 0}};
+  rows expected;
+  for (int i = 0; i <= n; ++i) {
+    data.push_back({i, 1, 0, i + 1});
+    if (i != n - 1) expected.emplace_back(i, i + 1);
+  }
+  data.push_back({n - 1, 2, 3, 0});
+  auto stream = cudf::get_default_stream();
+  auto input  = upload(data);
+  auto parts  = cudf::slice(input->view(), {1, n + 2, n + 2, n + 3}, stream);
+  std::vector<decoded_merge_file> files{{"base", {parts[0]}}, {"delta", {parts[1]}}};
+  merge_stats stats{99};
+  auto run = [&] {
+    return deduplicate(plan,
+                       files,
+                       2,
+                       deduplicate_workspace(plan, files, 2),
+                       stream,
+                       cudf::get_current_device_resource_ref(),
+                       {},
+                       &stats);
+  };
+  SECTION("neither the older insert nor the prefix sentinel survives")
+  {
+    auto output = run();
+    REQUIRE(download(output->view()) == expected);
+    REQUIRE(stats.input_rows == n + 2);
+    REQUIRE(stats.output_rows == n);
+  }
+  SECTION("empty input cannot reach adjacent comparison")
+  {
+    files[1].batches = cudf::slice(input->view(), {1, 1}, stream);
+    REQUIRE_THROWS_WITH(run(), "Paimon MERGE batch shape");
+    REQUIRE(stats.runs == 99);
+  }
 }
 
 TEST_CASE("Paimon single-row merge keeps an insert in its own group", "[paimon_deduplicate]")
