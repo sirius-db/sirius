@@ -860,6 +860,7 @@ if (mode == "exit" and not listing) or (mode=="discovery-exit" and listing) or (
             ("paimon_signed_capabilities", "statement floor"),
             ("paimon_signed_capabilities", "MOR value pushdown"),
             ("paimon_append", "projected chunks stay"),
+            ("paimon_append", "minimum grant from compaction"),
             ("paimon_append", "DV compaction accounts"),
             ("paimon_signed_sql", "HOST admission waits"),
             ("paimon_append", "DV pruning fits"),

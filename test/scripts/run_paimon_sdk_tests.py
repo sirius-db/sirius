@@ -118,6 +118,7 @@ NATIVE_CASES = {
         "Paimon retries only before the scheduled append take",
         "Paimon retries only before taking the scheduled MOR input",
         "Paimon retries only before taking the scheduled DV input",
+        "Paimon DV distinguishes the minimum grant from compaction headroom",
         "Paimon DV compaction accounts for temporary storage within retired decode space",
         "Paimon DV pruning fits both mask allocations before scheduled decode",
         "Paimon binds DV scratch per original file before registration",
