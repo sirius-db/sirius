@@ -111,7 +111,12 @@ install_provider() {
   local installed=("$HOME"/.duckdb/extensions/*/*/paimon.duckdb_extension)
   [[ ${#installed[@]} == 1 && -f "${installed[0]}" ]]
   export SIRIUS_PAIMON_TEST_EXTENSION="$(realpath "$(dirname "${installed[0]}")")/$(basename "${installed[0]}")"
-  echo "$provider_sha  $SIRIUS_PAIMON_TEST_EXTENSION" | sha256sum --check -
+  local actual
+  actual=$(sha256sum "$SIRIUS_PAIMON_TEST_EXTENSION" | cut -d' ' -f1)
+  if [[ "$actual" != "$provider_sha" ]]; then
+    echo "Community Paimon SHA256 mismatch at $SIRIUS_PAIMON_TEST_EXTENSION: expected $provider_sha, got $actual" >&2
+    exit 1
+  fi
   sha256sum "$SIRIUS_PAIMON_TEST_EXTENSION"{,.info} > "$REPORT_DIR/provider.sha256"
 }
 
@@ -163,12 +168,13 @@ if [[ "$phase" == build || "$phase" == test ]]; then
   fi
   if [[ ${PAIMON_NATIVE:-0} == 1 || -n "$(git ls-tree -r --name-only HEAD -- "$keyed_root")" ]]; then
     git ls-files --error-unmatch -- "$keyed_root/manifest.sha256" "$keyed_root/README.md" >/dev/null
-    for table in "$keyed"/{history,mor}; do
+    for table in "$keyed"/{history,groups,mor}; do
       git ls-files --error-unmatch -- "$table"/{schema/schema-0,snapshot/EARLIEST,snapshot/LATEST} \
         "$table"/bucket-*/data-*.parquet "$table"/manifest/manifest-* >/dev/null
     done
     git ls-files --error-unmatch -- "$keyed"/history/snapshot/snapshot-{1,2,3,4,5,6} \
-      "$keyed"/mor/snapshot/snapshot-{1,2,3,4} \
+      "$keyed"/{groups,mor}/snapshot/snapshot-{1,2,3,4} \
+      "$keyed/groups/index/index-"* "$keyed/groups/manifest/index-manifest-"* \
       "$keyed/history/index/index-"* "$keyed/history/manifest/index-manifest-"* >/dev/null
     (
       cd "$keyed_root"
@@ -189,6 +195,9 @@ if [[ "$phase" == signed-cpu ]]; then
     --binary "$host" --sha256 "$(sha256sum "$host" | cut -d' ' -f1)" \
     --provider-sha256 "$provider_sha" --output "$REPORT_DIR/signed-cpu"
 elif [[ "$phase" == build ]]; then
+  # Cross-compile for the Integration T4 unless a different target is requested.
+  arch=${SIRIUS_PAIMON_CUDA_ARCH-75}
+  [[ "$arch" =~ ^[1-9][0-9]+$ ]] || { echo "Expected a numeric CUDA architecture" >&2; exit 2; }
   sdk_source="$PAIMON_CI_ROOT/source"
   sdk_build="$PAIMON_CI_ROOT/sdk-build"
   sdk_prefix="$PAIMON_CI_ROOT/install"
@@ -232,10 +241,8 @@ elif [[ "$phase" == build ]]; then
   grep -Fx 'PAIMON_USE_CXX11_ABI:BOOL=ON' "$sdk_build/CMakeCache.txt"
   cmake --build "$sdk_build" 2>&1 | tee "$REPORT_DIR/sdk-build.log"
   cmake --install "$sdk_build" 2>&1 | tee "$REPORT_DIR/sdk-install.log"
-  if [[ -n "$native" ]]; then
-    # The pinned SDK must provide the descriptor API even for planner-only builds.
-    probe_descriptor_sdk "$sdk_prefix/include" "$sdk_build/arrow_ep-install/include"
-  fi
+  # The pinned SDK contract also applies to standalone builds.
+  probe_descriptor_sdk "$sdk_prefix/include" "$sdk_build/arrow_ep-install/include"
   sha256sum "$sdk_prefix/lib/"{libpaimon,libpaimon_local_file_system,libpaimon_avro_file_format,libpaimon_parquet_file_format}.so \
     "$sdk_build/arrow_ep-install/include/arrow/c/abi.h" | tee "$REPORT_DIR/sdk.sha256"
   export LD_LIBRARY_PATH="$sdk_prefix/lib:$CONDA_PREFIX/lib:$CONDA_PREFIX/targets/x86_64-linux/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
@@ -243,11 +250,11 @@ elif [[ "$phase" == build ]]; then
   sdk_lib="$PAIMON_CI_ROOT/install/lib"
   cmake --preset release -B "$sirius_build" "${features[@]}" \
     -DSIRIUS_DUCKDB_SOURCE_DIR="$PWD/duckdb" -DSIRIUS_TPCH_HAVOC=OFF \
-    -DCMAKE_CUDA_ARCHITECTURES:STRING=75 \
+    -DCMAKE_CUDA_ARCHITECTURES:STRING="$arch" \
     -DSIRIUS_BUILD_TESTS=ON -DSIRIUS_ENABLE_PAIMON_SDK:BOOL=ON -DPaimon_DIR="$sdk_lib/cmake/Paimon" \
     2>&1 | tee "$REPORT_DIR/sirius-configure.log"
   grep -Fx 'SIRIUS_ENABLE_PAIMON_SDK:BOOL=ON' "$sirius_build/CMakeCache.txt"
-  grep -Fx 'CMAKE_CUDA_ARCHITECTURES:STRING=75' "$sirius_build/CMakeCache.txt" \
+  grep -Fx "CMAKE_CUDA_ARCHITECTURES:STRING=$arch" "$sirius_build/CMakeCache.txt" \
     | tee -a "$REPORT_DIR/build-revisions.txt"
   cmake --build "$sirius_build" --target sirius_unittest 2>&1 | tee "$REPORT_DIR/sirius-build.log"
   runtime="$PAIMON_CI_ROOT/runtime"
@@ -380,6 +387,9 @@ elif [[ "$phase" == test ]]; then
         args+=(--component "${component%:*}")
       fi
     done
+  fi
+  if [[ -n ${provider_home:-} ]]; then
+    args+=(--provider-sha256 "$provider_sha")
   fi
   python test/scripts/run_paimon_sdk_tests.py "${args[@]}" \
     2>&1 | tee "$REPORT_DIR/tests.log"

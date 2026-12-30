@@ -164,8 +164,10 @@ void qualify_append_snapshot(bool gpu,
     auto const* path = std::getenv("SIRIUS_PAIMON_TRACE");
     REQUIRE(path);
     auto const trace_size = [path] { return fs::exists(path) ? fs::file_size(path) : 0; };
-    auto const start      = trace_size();
-    bool delegated        = false;
+    // Only the second history statement may append to a prior trace.
+    if (!omit_snapshot) REQUIRE_FALSE(fs::exists(fs::symlink_status(path)));
+    auto const start = trace_size();
+    bool delegated   = false;
     {
       recorded_sql_log capture(directory / "sql.log");
       std::exception_ptr query_error;
@@ -199,11 +201,7 @@ void qualify_append_snapshot(bool gpu,
     }
     auto const end = trace_size();
     receipt << "trace_range=" << start << "," << end << '\n';
-    if (gpu) {
-      REQUIRE(end > start);
-    } else {
-      REQUIRE(end == start);
-    }
+    receipt.flush();
     REQUIRE(result);
     if (result->HasError()) FAIL(result->GetError());
     REQUIRE(state->current_query_ordinal() == ordinal);
@@ -225,7 +223,6 @@ void qualify_append_snapshot(bool gpu,
             << " gpu_task_starts=" << observation.task_starts << '\n'
             << result->ToString() << '\n';
     receipt.flush();
-    auto const actual = read_append_rows(*result);
     if (auto const* id = std::getenv("SIRIUS_PAIMON_RUNTIME_IDENTITY");
         id && std::string_view(id) == "1") {
       sirius::test::paimon_runtime::observe(
@@ -241,8 +238,26 @@ void qualify_append_snapshot(bool gpu,
       maps << paimon_q::read_file("/proc/self/maps");
       maps.close();
     }
-    for (auto const& [id, amount] : actual)
-      receipt << "observed_row=" << id << "," << amount.value_or("NULL") << '\n';
+    auto const actual = read_append_rows(*result);
+    for (auto const& [id, cents] : actual) {
+      receipt << "observed_row=" << id << ",";
+      if (cents) {
+        // Preserve the scale-two receipt format independently of DuckDB display settings.
+        auto const magnitude =
+          *cents < 0 ? 0 - static_cast<std::uint64_t>(*cents) : static_cast<std::uint64_t>(*cents);
+        receipt << (*cents < 0 ? "-" : "") << magnitude / 100 << "." << (magnitude / 10) % 10
+                << magnitude % 10;
+      } else {
+        receipt << "NULL";
+      }
+      receipt << '\n';
+    }
+    receipt.flush();
+    if (gpu) {
+      REQUIRE(end > start);
+    } else {
+      REQUIRE(end == start);
+    }
     REQUIRE(actual == expected);
     if (omit_snapshot) {
       REQUIRE(actual != expected_append_rows(1));

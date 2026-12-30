@@ -1,8 +1,8 @@
 # Keyed Paimon Qualification Fixtures (`tpch.db`)
 
-This directory contains two compact, committed Apache Paimon primary-key tables
-under `tpch.db/` (`116` files, `168.6 KiB` total) sealed by `manifest.sha256`.
-They back the `[paimon_signed_capabilities]` GPU SQL qualification suite
+This directory contains three compact, committed Apache Paimon primary-key tables
+under `tpch.db/` (`139` files) sealed by `manifest.sha256`.
+The `history` and `mor` tables back the `[paimon_signed_capabilities]` GPU SQL qualification suite
 (`SIRIUS_PAIMON_KEYED_DB`, mounted automatically by `test/scripts/paimon_sdk.sh`
 and `test/scripts/run_paimon_sdk_tests.py` in native descriptor mode) to verify
 Deletion Vector (DV) masking and Merge-on-Read (MOR) primary-key deduplication
@@ -14,7 +14,7 @@ across multi-run appends and compaction with `SET enable_duckdb_fallback=false`.
 
 ## Common Table Specification
 
-Both tables were written with the **Apache Paimon 1.3.1** Java Table API
+All three tables were written with the **Apache Paimon 1.3.1** Java Table API
 (table format `version = 3`, `schemaId = 0`, unpartitioned):
 
 | Field ID | Column Name | Paimon Type | Role |
@@ -24,12 +24,21 @@ Both tables were written with the **Apache Paimon 1.3.1** Java Table API
 
 Shared table options (`schema/schema-0`):
 
-- `"bucket" = "16"` (fixed 16 hash buckets)
+- `"bucket" = "16"` for `history` and `mor`, `1` for `groups`
 - `"file.format" = "parquet"`
 - `"manifest.format" = "avro"`
 - `"merge-engine" = "deduplicate"`
 
 ---
+
+## Row-group offsets in `tpch.db/groups`
+
+The full SDK runner uses `history` and `groups` for the hidden DV tests.
+The same Java command below writes `groups/tpch.db/dv`. Copy that table
+to `tpch.db/groups`. At snapshot 4, six updates to keys 2, 2100, 2300,
+4401, 7800 and 11000 mask positions in the original 12,000-row file.
+The original has 27 row groups. Groups 4, 9 and 26 start at rows 1816,
+4086 and 11804. This fixture uses 32-bit bitmap positions.
 
 ## 1. `tpch.db/history` — Deletion Vectors (`snapshot-1..6`)
 

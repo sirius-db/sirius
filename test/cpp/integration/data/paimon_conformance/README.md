@@ -7,6 +7,21 @@ The CPU conformance suite compares values and SQL types, then checks connection
 liveness. [Sirius #2213](https://github.com/sirius-db/sirius/issues/2213) tracks
 acceptance of the native GPU path.
 
+## Qualification coverage
+
+Use [#2181](https://github.com/sirius-db/sirius/issues/2181) for the support
+contract and [#2213](https://github.com/sirius-db/sirius/issues/2213) for
+acceptance. The entries below describe what each test can establish on a
+specific build. They do not certify a release.
+
+| Input and mode | Evidence | Limits |
+| --- | --- | --- |
+| Local append, main branch, Parquet and Avro manifests | The direct pair and history check BIGINT and DECIMAL(12,2), NULLs, duplicates, fallback disabled, GPU consumption and forced CPU rejection. | One GPU. No claim for every filter, join, prepared statement or DECIMAL(15,2) route. |
+| Signed SQL and SDK controls | Typed results, snapshot and refusal checks. The SDK oracle compares physical plans with writer expectations and checks copied append rows through TableRead. | A CPU result or execution counter alone cannot prove GPU consumption. The unit host registers Sirius before loading Paimon. |
+| Primary keys | The full build runs deletion-vector and merge-on-read component checks and signed SQL on the keyed fixtures. | Separate from append. First-row signed GPU qualification, DV64 and continuous per-query keyed trace coverage remain open. |
+| Wide TPC-H tables | Report automatic result correctness and strict GPU coverage separately. The full SF10 and SF100 layouts include unsupported columns even in queries projecting only numeric fields. | Historical qualification observed 22/22 correct with fallback and 0/22 strict GPU at each scale. Recheck the tested revision before quoting coverage. |
+| Performance and resource bounds | Record cold start separately from warm paired orders, CPU and GPU limits, correct completions, fallbacks, queue delays, read bytes, row groups and peak memory. | These correctness tests measure no speedup, page pruning, late materialization, concurrent throughput, multi-GPU or object store behavior. |
+
 ## Pinned source build
 
 The optional native suite builds `paimon.duckdb_extension` from source before
@@ -150,7 +165,12 @@ forced-CPU rejection, GPU pair, historical GPU case and direct decode
 
 The [Integration workflow](../../../../../.github/workflows/integration.yml)
 uses the repository Pixi lock and runs alongside Test on relevant pull requests,
-weekly and on manual dispatch. Both profiles build `sirius_unittest` with
+weekly and on manual dispatch. It does not run for every merge queue entry.
+The CPU builder targets the T4 runner (CUDA architecture `75`). For a different
+build target set `SIRIUS_PAIMON_CUDA_ARCH` to its numeric architecture.
+Preinstall `patchutils` for `lsdiff` to avoid the Ubuntu package download.
+The SDK supports its own `PAIMON_THIRDPARTY_MIRROR_URL` prefix for bundled
+dependencies. Keep its upstream checksum checks enabled. Both profiles build `sirius_unittest` with
 `SIRIUS_ENABLE_PAIMON_SDK=ON` and the same upstream Apache Paimon C++ SDK
 commit pinned by `PAIMON_REVISION` in the workflow.
 The GPU job verifies the archive, revisions and fixtures before discovery.
@@ -176,9 +196,12 @@ SIRIUS_TEST_SINGLE_GPU=1 pixi run --locked python3 test/scripts/run_paimon_sdk_t
 For the routing cases, install the signed provider in a fresh home as above
 and use that same `HOME` when running the command. Add `--sql-policy bound`
 for the original veto or `--sql-policy session` when the session option is
-available. CI chooses from the source tree before inspecting test reports.
+available. Both require `--provider-sha256` with the independently verified
+extension digest from the signed CPU instructions. CI chooses from the source tree before inspecting test reports.
 
-The stock command checks copied append rows and a known PK filtering discrepancy against
+The stock command also probes the descriptor API at build time and checks
+reordered append mappings, an empty table, an unknown snapshot, deletion
+masks and merge runs at runtime. It checks copied append rows and a known PK filtering discrepancy against
 the committed answers, plus the shared Arrow driver suite. Neither control
 qualifies a SQL GPU route. For a planner-only build with the pinned SDK,
 replace `--stock-controls` with `--planner-read-plan` to require descriptor
@@ -278,6 +301,7 @@ hashes alone do not establish build provenance.
 ```bash
 SIRIUS_TEST_SINGLE_GPU=1 pixi run --locked python3 test/scripts/run_paimon_sdk_tests.py \
   build/release/test/cpp/sirius_unittest build/paimon-direct --read-plan --sql-policy session \
+  --provider-sha256 79e70c45fd422c9ce859c6e30797dde739c0c08f2a19fe77950b46cf509e8eed \
   --descriptor-revisions "$REVISIONS_JSON"
 ```
 
@@ -303,14 +327,18 @@ Enable `SIRIUS_PAIMON_NATIVE_SCAN`, `SIRIUS_PAIMON_DV`, and `SIRIUS_PAIMON_MOR`
 for this command. It requires physical planning, file mapping and merge
 tests and runs both hidden groups. It fails on missing trace data.
 For planner-only builds, use the stock command above with `--planner-read-plan`
-instead of `--stock-controls`. Omit `--descriptor-revisions` and add
-`--sql-policy session` only if session routing is present.
+instead of `--stock-controls`. Omit `--descriptor-revisions`. Add both
+`--sql-policy session` and `--provider-sha256` only if session routing is present.
 For standalone components, add `--component append`, `--component dv` or
 `--component mor` for each linked suite. These run without native SQL.
 The CI wrapper selects them from the checkout. The full `--read-plan` profile
-requires all three and their native cases. The separate hidden `[dv3073sdk]`
-suite needs `SIRIUS_TEST_DV_ROOT` with both `history` and `groups` and is
-not covered by the committed keyed database.
+requires all three and their native cases. It sets `SIRIUS_TEST_DV_ROOT` to
+the committed keyed database and requires the disjoint `[dv3073sdk_host]`
+and `[dv3073sdk_device]` groups. Do not also run the aggregate selector.
+The generated `[paimon_native_partitions]` and `[paimon_native_multi_rg]`
+inputs are outside this profile. To run the partition component separately,
+set `SIRIUS_TEST_PAIMON_PARTITION_ROOT` to the generated absolute
+`warehouse/tpch.db` path. Its First Row check is separate from signed SQL.
 
 For a separate run with pinned installation receipts, follow the steps below.
 
@@ -354,6 +382,10 @@ The report records `sdk_reader_counters` as `N/A` because the community SDK
 does not expose process-wide reader attempts, batches or rows. A passing
 route cannot establish those three counts or prove a specific number of
 descriptor calls. Missing counters always fail the default instrumented run.
+
+**Run the pair with `--order decl`** (the launcher supplies it) and a fresh
+trace path. The forced CPU case must precede process-lifetime SDK module
+loading. Preserve failed attempts and use a different directory for retries.
 
 The two `[paimon_e2e]` cases read `append_basic` snapshot 2 with fallback disabled
 and compare its typed rows to the independent append oracle. The same checker

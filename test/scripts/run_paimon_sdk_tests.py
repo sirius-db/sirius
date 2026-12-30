@@ -116,6 +116,21 @@ NATIVE_CASES = {
     "paimon_deduplicate": {"Paimon independent merge grants retire out of order"},
 }
 
+DV_SDK_CASES = {
+    "dv3073sdk_host": {
+        "Paimon DV distinguishes the planning pool limit from allocator failure",
+        "Paimon DV reservation bounds actual peak and returns partial allocations on refusal",
+        "Paimon descriptor retains original bitmap coordinates across nonadjacent groups",
+        "Paimon shared DV reads overlap allocation and release without mixing file positions",
+        "Paimon packed DV checks all descriptors before reading and restarts file positions",
+        "Paimon descriptor distinguishes missing decisions from a file with no deletions",
+        "Paimon descriptor rejects a missing referenced index without exposing its path",
+    },
+    "dv3073sdk_device": {
+        "Paimon descriptor filters decoded Paimon files at snapshots four six and four"
+    },
+}
+
 CAPABILITY_CASES = {
     "Paimon native SQL requires the selected keyed reader before admission",
     "Paimon statement floor decline preserves the bound join in every registration order",
@@ -179,6 +194,8 @@ NATIVE_SIGNED_CASES = SIGNED_CASES | {
 }
 
 ORACLE_CASES = {
+    "Paimon SDK distinguishes a table without snapshots from an unknown snapshot",
+    "Paimon SDK exposes deletion masks and complete merge runs at bound snapshots",
     "Paimon SDK copies append rows at the bound snapshot before closing the reader",
     "Paimon SDK optimized PK planning omits a live row at the same snapshot",
 }
@@ -212,7 +229,7 @@ def canonical_parent(raw, variable):
     return path.parent.resolve(strict=True) / path.name
 
 
-def descriptor_receipt(binary, config, revisions, env):
+def descriptor_receipt(binary, config, revisions, env, provider_sha):
     lib = canonical_directory(
         env["SIRIUS_TEST_PAIMON_SDK_LIB_DIR"], "SIRIUS_TEST_PAIMON_SDK_LIB_DIR"
     )
@@ -243,12 +260,14 @@ def descriptor_receipt(binary, config, revisions, env):
             for role, path in paths.items()
         },
     }
+    if receipt["artifacts"]["paimon_provider"]["sha256"] != provider_sha:
+        raise ValueError("Provider SHA256 changed before descriptor execution")
     path = config.with_name("descriptor-inputs.json")
     path.write_text(json.dumps(receipt, indent=2))
     return path
 
 
-def run_direct(binary, reports, revisions, ci_revisions=None):
+def run_direct(binary, reports, revisions, provider_sha, ci_revisions=None):
     """Use the same installed binary and provider as the signed SQL controls."""
     with binary.open("rb") as stream:
         sha = hashlib.file_digest(stream, "sha256").hexdigest()
@@ -285,7 +304,7 @@ def run_direct(binary, reports, revisions, ci_revisions=None):
             env["SIRIUS_TEST_PAIMON_SDK_LIB_DIR"] = str(sdk_lib)
         flags = []
         if revisions is not None:
-            receipt = descriptor_receipt(binary, config, revisions, env)
+            receipt = descriptor_receipt(binary, config, revisions, env, provider_sha)
             flags = ["--descriptor-sdk", "--input-receipt", str(receipt)]
             if ci_revisions is not None:
                 flags.extend(["--ci-build-revisions", str(ci_revisions)])
@@ -329,6 +348,9 @@ def main():
         action="store_true",
         help="Require the physical read plan, native scan, DV and MOR build",
     )
+    parser.add_argument(
+        "--provider-sha256", help="Expected Community extension digest for signed SQL"
+    )
     parser.add_argument("--sql-policy", choices=("bound", "session"))
     parser.add_argument(
         "--descriptor-revisions",
@@ -367,6 +389,23 @@ def main():
             if not raw_ci.is_absolute():
                 raw_ci = Path.cwd() / raw_ci
             ci_revisions = canonical_parent(str(raw_ci), "--ci-build-revisions")
+    if args.sql_policy:
+        if not args.provider_sha256:
+            parser.error("--sql-policy requires --provider-sha256")
+        provider = canonical_parent(
+            os.environ["SIRIUS_PAIMON_TEST_EXTENSION"], "SIRIUS_PAIMON_TEST_EXTENSION"
+        )
+
+        def check_provider():
+            actual = digest(provider)
+            if actual != args.provider_sha256:
+                raise ValueError(
+                    f"Provider SHA256 mismatch: expected {args.provider_sha256}, got {actual}"
+                )
+
+        check_provider()
+    elif args.provider_sha256:
+        parser.error("--provider-sha256 requires --sql-policy")
     binary = args.binary.resolve(strict=True)
     groups = GROUPS.copy()
     if args.read_plan or args.planner_read_plan:
@@ -405,10 +444,16 @@ def main():
         signed = NATIVE_SIGNED_CASES if args.read_plan else SIGNED_CASES
         groups["signed-sql"] = (SIGNED_SQL, len(signed), signed)
     keyed_env = {}
+    if args.read_plan:
+        # Require the two disjoint hidden groups exactly once. The signed SQL
+        # database override must not redirect the committed DV fixtures.
+        default_keyed = CORPUS.resolve(strict=True).parent / "paimon_keyed/tpch.db"
+        keyed_env["SIRIUS_TEST_DV_ROOT"] = str(default_keyed.resolve(strict=True))
+        for tag, required in DV_SDK_CASES.items():
+            groups[tag] = (f"[{tag}]", len(required), required)
     if args.read_plan and args.sql_policy == "session":
         keyed_db = os.environ.get("SIRIUS_PAIMON_KEYED_DB")
-        default_keyed = CORPUS.resolve(strict=True).parent / "paimon_keyed/tpch.db"
-        if keyed_db is None and default_keyed.is_dir():
+        if keyed_db is None:
             keyed_db = str(default_keyed)
         if keyed_db:
             keyed_path = canonical_directory(keyed_db, "SIRIUS_PAIMON_KEYED_DB")
@@ -450,7 +495,7 @@ def main():
         count = verify_execution(execution, selector, locations)
         print(f"{group}: {count} cases passed", flush=True)
     if args.read_plan and args.sql_policy == "session":
-        run_direct(binary, args.reports, revisions, ci_revisions)
+        run_direct(binary, args.reports, revisions, args.provider_sha256, ci_revisions)
         direct = "Direct pair and history passed"
     else:
         for key, selector, required in (
@@ -479,6 +524,8 @@ def main():
             ):
                 raise ValueError(f"Unexpected hidden cases for {selector}")
         direct = "Direct pair and history NOT RUN (requires a physical read plan and SQL routing)"
+    if args.sql_policy:
+        check_provider()
     print(direct, flush=True)
     message = (
         "Stock SDK and Arrow passed. Native planning NOT RUN."

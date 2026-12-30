@@ -171,6 +171,18 @@ class RouteReplay(unittest.TestCase):
             ]
             self.replay(gpu, 1, "Unreleased GPU pool")
 
+    def test_pool_overflow_rejected(self):
+        gpu = copy.deepcopy(self.fixtures["gpu"])
+        gpu["log"] = [
+            (
+                line.replace("peak=1600 ", f"peak={2**64} ")
+                if "QueryEnd " in line
+                else line
+            )
+            for line in gpu["log"]
+        ]
+        self.replay(gpu, 1, "GPU pool peak exceeds uint64")
+
     def test_pool_zero_peak_rejected(self):
         gpu = copy.deepcopy(self.fixtures["gpu"])
         gpu["log"] = [

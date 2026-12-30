@@ -2,6 +2,7 @@
 # Copyright 2026, Sirius Contributors. SPDX-License-Identifier: Apache-2.0
 
 from io import StringIO
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -16,6 +17,7 @@ from run_paimon_sdk_tests import (
     CAPABILITY_CASES,
     COMPONENT_CASES,
     DESCRIPTOR_CASES,
+    DV_SDK_CASES,
     MOR_POLICY_CASES,
     NATIVE_CASES,
     GROUPS,
@@ -262,6 +264,10 @@ if not listing:
     doc.set("xml-format-version", "3")
     doc.set("filters", tag if mode != "wrong-filter" else "[other]")
 tags = "[other]" + tag + "[more]"
+if tag in ("[dv3073sdk_host]", "[dv3073sdk_device]"):
+    tags = "[.][dv3073sdk]" + tag
+    root = Path(os.environ["SIRIUS_TEST_DV_ROOT"])
+    assert root.is_absolute() and (root / "groups/snapshot/snapshot-4").is_file() and (root / "history/snapshot/snapshot-6").is_file()
 if tag in ("[paimon_signed_sql]", "[paimon_signed_capabilities]") and mode != "signed-visible":
     tags = "[.]" + tag
 if tag in ("[paimon_e2e]", "[paimon_e2e_history]"):
@@ -386,6 +392,8 @@ if (mode == "exit" and not listing) or (mode=="discovery-exit" and listing) or (
                     for tag, required in cases.items():
                         names[f"[{tag}]"] = sorted(required)
             if "--read-plan" in options:
+                for tag, required in DV_SDK_CASES.items():
+                    names[f"[{tag}]"] = sorted(required)
                 for tag, required in NATIVE_CASES.items():
                     names[f"[{tag}]"].extend(sorted(required))
             extra_env = {}
@@ -603,6 +611,19 @@ if (mode == "exit" and not listing) or (mode=="discovery-exit" and listing) or (
                     selected.clear()
             env = os.environ.copy()
             env.pop("SIRIUS_PAIMON_KEYED_DB", None)
+            env["SIRIUS_TEST_DV_ROOT"] = str(root / "wrong")
+            if mode != "stock":
+                provider = root / "provider"
+                if not provider.exists():
+                    provider.write_bytes(b"not an ELF")
+                extra_env.setdefault("SIRIUS_PAIMON_TEST_EXTENSION", str(provider))
+                options.extend(
+                    ["--provider-sha256", hashlib.sha256(b"not an ELF").hexdigest()]
+                )
+                if mode == "missing-provider-pin":
+                    del options[-2:]
+                if mode == "wrong-provider":
+                    provider.write_bytes(b"wrong")
             result = subprocess.run(
                 [
                     sys.executable,
@@ -630,6 +651,19 @@ if (mode == "exit" and not listing) or (mode=="discovery-exit" and listing) or (
                 capture_output=True,
                 text=True,
             )
+            if mode in ("wrong-provider", "missing-provider-pin"):
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(
+                    (
+                        "Provider SHA256 mismatch"
+                        if mode == "wrong-provider"
+                        else "requires --provider-sha256"
+                    ),
+                    result.stderr,
+                )
+                self.assertFalse((reports / "plan").exists())
+                self.assertFalse((root / "summary").exists())
+                return
             if omit:
                 self.assertNotEqual(result.returncode, 0)
                 if tag in ("paimon_sql_policy", "paimon_append_plan"):
@@ -735,7 +769,12 @@ if (mode == "exit" and not listing) or (mode=="discovery-exit" and listing) or (
                 self.assertFalse((root / "summary").exists())
             elif mode.startswith("physical-"):
                 self.assertEqual(result.returncode, 0, result.stderr)
-                for group in ("read-plan", "merge"):
+                for group in (
+                    "read-plan",
+                    "merge",
+                    "dv3073sdk_host",
+                    "dv3073sdk_device",
+                ):
                     self.assertEqual(
                         (reports / group / "run.xml").exists(), mode == "physical-full"
                     )
@@ -790,6 +829,8 @@ if (mode == "exit" and not listing) or (mode=="discovery-exit" and listing) or (
 
     def test_required_native_cases(self):
         for tag, fragment in (
+            ("paimon_sdk_oracle", "complete merge runs"),
+            ("paimon_sdk_oracle", "unknown snapshot"),
             ("paimon_append_plan", "budget coordinator"),
             ("paimon_append_plan", "validates corrupt file metadata"),
             ("paimon_append_plan", "SDK predicate pushdown"),
@@ -804,6 +845,8 @@ if (mode == "exit" and not listing) or (mode=="discovery-exit" and listing) or (
             ("paimon_admission_failure", None),
             ("paimon_limit_fanout", None),
             ("paimon_dv", None),
+            ("dv3073sdk_host", "nonadjacent groups"),
+            ("dv3073sdk_device", "snapshots four six and four"),
             ("paimon_deduplicate", "validates decoded runs"),
         ):
             with self.subTest(tag=tag, fragment=fragment):
@@ -821,6 +864,8 @@ if (mode == "exit" and not listing) or (mode=="discovery-exit" and listing) or (
         for mode in (
             "ok",
             "physical-full",
+            "wrong-provider",
+            "missing-provider-pin",
             "physical-session",
             "physical-opt-out",
             "physical-ci-revisions-pass",

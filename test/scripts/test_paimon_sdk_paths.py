@@ -166,6 +166,36 @@ class FixtureTests(unittest.TestCase):
         patterns = re.findall(r'^      - "([^"]+)"$', paths, re.MULTILINE)
         self.assertIn("test/cpp/scan/data/paimon/**", patterns)
         for name in (
+            "pixi.toml",
+            "pixi.lock",
+            "cmake/sirius-config.cmake.in",
+            "src/planner/connector_registry.cpp",
+            "src/creator/task_creator.hpp",
+            "src/parallel/task_executor.cpp",
+            "src/exec/query_admission.hpp",
+            "src/op/scan/composite_scan_driver.hpp",
+            "src/op/scan/parquet_materialize.cpp",
+            "src/op/scan/parquet_metadata.hpp",
+            "src/op/scan/sirius_gpu_scan_operator.cpp",
+            "src/op/scan/table_scan/bound_read_view.hpp",
+            "src/op/scan/table_scan/parquet_physical_profile.cpp",
+            "src/pipeline/task_scheduler.cpp",
+            "src/pipeline/sirius_pipeline_converter.cpp",
+            "src/sirius_context.cpp",
+            "src/sirius_extension.cpp",
+            "src/transparent/CMakeLists.txt",
+            "src/transparent/physical_sirius_execution.hpp",
+            "src/transparent/gpu_plan_validation.cpp",
+            "src/transparent/read_view_registry.hpp",
+            "test/cpp/scan_manager/test_preparation_ledger.cpp",
+            "test/cpp/downgrade/test_downgrade_executor.cpp",
+            "test/scripts/generate_paimon_wide.py",
+        ):
+            with self.subTest(path=name):
+                self.assertTrue(
+                    any(PurePosixPath(name).match(pattern) for pattern in patterns)
+                )
+        for name in (
             "test_paimon_resources.cpp",
             "test_paimon_signed_sql.cpp",
             "test_paimon_sql_policy.cpp",
@@ -173,10 +203,10 @@ class FixtureTests(unittest.TestCase):
             "test_plan_source_policy.cpp",
             "test_other.cpp",
         ):
-            path = PurePosixPath("test/cpp/transparent", name)
+            path = "test/cpp/transparent/" + name
             with self.subTest(path=path):
                 self.assertEqual(
-                    any(path.match(pattern) for pattern in patterns),
+                    any(PurePosixPath(path).match(pattern) for pattern in patterns),
                     name != "test_other.cpp",
                 )
 
@@ -231,6 +261,9 @@ class FixtureTests(unittest.TestCase):
                 "import os, sys; from pathlib import Path\n"
                 "assert Path(os.environ['SIRIUS_TEST_PROJECT_ROOT']) == Path.cwd()\n"
                 "if '--read-plan' in sys.argv:\n"
+                "    assert sys.argv[sys.argv.index('--provider-sha256') + 1] == "
+                + repr(hashlib.sha256(b"").hexdigest())
+                + "\n"
                 "    print(Path(os.environ['SIRIUS_PAIMON_KEYED_DB']).resolve())\n"
                 "else: print(sys.argv[3:])",
             )
@@ -432,6 +465,11 @@ class FixtureTests(unittest.TestCase):
             fixtures.append(last)
             inventory.write_bytes(manifest())
             check(database.resolve(), native=True)
+            installer.write_text(
+                installer.read_text() + 'echo drift >"$base/paimon.duckdb_extension"\n'
+            )
+            check(native=True)
+            installer.write_text(installer.read_text().split("echo drift")[0])
             extra = f"{scan}/unexpected.parquet"
             write(extra)
             check(native=True)
@@ -459,9 +497,10 @@ class FixtureTests(unittest.TestCase):
                 (keyed_root / f"tpch.db/history/snapshot/snapshot-{snap}").is_file()
             )
         for snap in range(1, 5):
-            self.assertTrue(
-                (keyed_root / f"tpch.db/mor/snapshot/snapshot-{snap}").is_file()
-            )
+            for table in ("mor", "groups"):
+                self.assertTrue(
+                    (keyed_root / f"tpch.db/{table}/snapshot/snapshot-{snap}").is_file()
+                )
         actual = {
             str(path.relative_to(keyed_root)): hashlib.sha256(
                 path.read_bytes()

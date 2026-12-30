@@ -8,6 +8,7 @@
 #include <paimon/reader/batch_reader.h>
 #include <paimon/scan_context.h>
 #include <paimon/table/source/plan.h>
+#include <paimon/table/source/split_read_descriptor.h>
 #include <paimon/table/source/table_read.h>
 #include <paimon/table/source/table_scan.h>
 
@@ -18,6 +19,7 @@
 #include <memory>
 #include <optional>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace sirius::test {
@@ -94,31 +96,78 @@ void append_rows(ArrowSchema const& schema, ArrowArray const& array, std::vector
   REQUIRE(nulls == amount.null_count);
 }
 
+struct deduplicate final : paimon::FileReaderCapabilities {
+  bool SupportsMerge(paimon::MergeSpec const& spec) const override
+  {
+    return spec.GetMergeEngine() == paimon::MergeEngine::DEDUPLICATE;
+  }
+};
+
+std::string fixture_schema(std::string const& root)
+{
+  load_paimon_modules();
+  std::ifstream schema(root + "/schema/schema-0");
+  REQUIRE(schema.good());
+  return std::string((std::istreambuf_iterator<char>(schema)), {});
+}
+
+auto fixture_plan(std::string const& root,
+                  std::string const& json,
+                  std::optional<int> snapshot,
+                  std::map<std::string, std::string> options = {})
+{
+  if (snapshot) {
+    options.emplace("scan.mode", "from-snapshot-full");
+    options.emplace("scan.snapshot-id", std::to_string(*snapshot));
+  }
+  auto scan = checked(paimon::TableScan::Create(checked(paimon::ScanContextBuilder(root)
+                                                          .SetTableSchema(json)
+                                                          .SetOptions(options)
+                                                          .WithMemoryPool(paimon::GetMemoryPool())
+                                                          .Finish())));
+  return scan->CreatePlan();
+}
+
 std::vector<row> read_fixture(std::string const& table,
                               int snapshot,
                               std::map<std::string, std::string> scan_options)
 {
-  load_paimon_modules();
   auto root = (paimon_reference_db() / table).string();
-  std::ifstream schema(root + "/schema/schema-0");
-  REQUIRE(schema.good());
-  std::string json((std::istreambuf_iterator<char>(schema)), {});
-  std::shared_ptr<paimon::MemoryPool> pool = paimon::GetMemoryPool();
-  scan_options.emplace("scan.mode", "from-snapshot-full");
-  scan_options.emplace("scan.snapshot-id", std::to_string(snapshot));
-  auto scan = checked(paimon::TableScan::Create(checked(paimon::ScanContextBuilder(root)
-                                                          .SetTableSchema(json)
-                                                          .SetOptions(scan_options)
-                                                          .WithMemoryPool(pool)
-                                                          .Finish())));
-  auto plan = checked(scan->CreatePlan());
+  auto json = fixture_schema(root);
+  auto plan = checked(fixture_plan(root, json, snapshot, std::move(scan_options)));
   REQUIRE(plan->SnapshotId() == snapshot);
-  if (plan->Splits().empty()) return {};
+  if (plan->Splits().empty() && table != "append_basic") return {};
+  if (table == "append_basic") {
+    // Reverse the projection to distinguish logical positions from writer order.
+    auto builder = checked(paimon::SplitReadDescriptorBuilder::Create(checked(
+      paimon::ReadContextBuilder(root).SetTableSchema(json).SetReadFieldIds({1, 0}).Finish())));
+    REQUIRE(builder);
+    std::vector<int64_t> counts;
+    for (auto const& split : plan->Splits()) {
+      auto descriptor = checked(builder->Build(split, paimon::FileReaderCapabilities{}));
+      REQUIRE(descriptor.GetReadType() == paimon::SplitReadDescriptor::ReadType::RAW_FILE);
+      REQUIRE_FALSE(descriptor.GetMergeReadInfo());
+      for (auto const& file : descriptor.Files()) {
+        auto const& mapping = file.FieldMapping();
+        REQUIRE(mapping.size() == 2);
+        for (int i = 0; i < 2; ++i) {
+          REQUIRE(mapping[i].source == paimon::FieldReadInfo::Source::FILE);
+          REQUIRE(mapping[i].source_index == 1 - i);
+        }
+        REQUIRE(checked(file.ReadRowSelection()).type == paimon::RowSelection::Type::ALL);
+        counts.push_back(file.FileMeta().row_count);
+      }
+    }
+    std::sort(counts.begin(), counts.end());
+    std::vector<int64_t> const expected =
+      snapshot == 1 ? std::vector<int64_t>{3} : std::vector<int64_t>{1, 3};
+    REQUIRE(counts == expected);
+  }
   auto read   = checked(paimon::TableRead::Create(checked(paimon::ReadContextBuilder(root)
                                                           .SetTableSchema(json)
                                                           .SetOptions({{"read.batch-size", "2"}})
                                                           .SetReadFieldIds({0, 1})
-                                                          .WithMemoryPool(pool)
+                                                          .WithMemoryPool(paimon::GetMemoryPool())
                                                           .EnablePrefetch(false)
                                                           .EnableMultiThreadRowToBatch(false)
                                                           .EnableLateMaterializing(false)
@@ -173,5 +222,76 @@ TEST_CASE("Paimon SDK optimized PK planning omits a live row at the same snapsho
   std::vector<row> expected;
   if (!optimized) expected.emplace_back(201, 5000);
   REQUIRE(actual == expected);
+}
+TEST_CASE("Paimon SDK distinguishes a table without snapshots from an unknown snapshot",
+          "[paimon_sdk_oracle]")
+{
+  auto root  = (paimon_reference_db() / "empty_table").string();
+  auto empty = checked(fixture_plan(root, fixture_schema(root), std::nullopt));
+  REQUIRE_FALSE(empty->SnapshotId());
+  REQUIRE(empty->Splits().empty());
+
+  root         = (paimon_reference_db() / "append_basic").string();
+  auto missing = fixture_plan(root, fixture_schema(root), 999);
+  REQUIRE_FALSE(missing.ok());
+  REQUIRE(missing.status().IsInvalid());
+  REQUIRE(missing.status().ToString().find(
+            "snapshotId 999 is out of available snapshotId range [1, 2]") != std::string::npos);
+}
+
+TEST_CASE("Paimon SDK exposes deletion masks and complete merge runs at bound snapshots",
+          "[paimon_sdk_oracle]")
+{
+  using type         = paimon::SplitReadDescriptor::ReadType;
+  using selection    = paimon::RowSelection::Type;
+  bool const dv      = GENERATE(true, false);
+  int const snapshot = dv ? 4 : 3;
+  auto root          = (test_project_root() / "test/cpp/integration/data/paimon_keyed/tpch.db" /
+               (dv ? "history" : "mor"))
+                .string();
+  auto json = fixture_schema(root);
+  auto plan = checked(fixture_plan(root, json, snapshot));
+  REQUIRE(plan->SnapshotId() == snapshot);
+  REQUIRE(plan->Splits().size() == (dv ? 1 : 16));
+  auto builder = checked(paimon::SplitReadDescriptorBuilder::Create(checked(
+    paimon::ReadContextBuilder(root).SetTableSchema(json).SetReadFieldIds({0, 1}).Finish())));
+  REQUIRE(builder);
+  int64_t rows = 0;
+  for (auto const& split : plan->Splits()) {
+    auto descriptor   = checked(builder->Build(split, deduplicate{}));
+    auto const& files = descriptor.Files();
+    auto const* merge = descriptor.GetMergeReadInfo();
+    if (dv) {
+      REQUIRE(descriptor.GetReadType() == type::RAW_FILE);
+      REQUIRE_FALSE(merge);
+      REQUIRE(files.size() == 2);
+      for (auto const& file : files) {
+        auto mask = checked(file.ReadRowSelection());
+        REQUIRE_FALSE(mask.bitmap);
+        REQUIRE((file.FileMeta().row_count == 4 || file.FileMeta().row_count == 3));
+        REQUIRE(mask.type == (file.FileMeta().row_count == 4 ? selection::NONE : selection::ALL));
+      }
+    } else {
+      REQUIRE(checked(builder->Build(split, paimon::FileReaderCapabilities{})).GetReadType() ==
+              type::TABLE_READ);
+      REQUIRE(descriptor.GetReadType() == type::MERGE_FILE);
+      REQUIRE(merge);
+      REQUIRE(merge->merge_spec.GetSequenceFieldSortOrder() == paimon::SortOrder::ASCENDING);
+      REQUIRE(files.size() == 3);
+      REQUIRE(merge->sections.size() == 1);
+      auto const& runs = merge->sections.front().sorted_runs;
+      REQUIRE(runs.size() == 3);
+      std::vector<std::size_t> indices;
+      for (auto const& run : runs) {
+        REQUIRE(run.file_indices.size() == 1);
+        indices.push_back(run.file_indices.front());
+      }
+      std::sort(indices.begin(), indices.end());
+      REQUIRE(indices == std::vector<std::size_t>{0, 1, 2});
+    }
+    for (auto const& file : files)
+      rows += file.FileMeta().row_count;
+  }
+  REQUIRE(rows == (dv ? 7 : 3070));
 }
 }  // namespace sirius::test

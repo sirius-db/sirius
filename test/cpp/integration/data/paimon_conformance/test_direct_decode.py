@@ -634,6 +634,7 @@ class DecodeTests(unittest.TestCase):
                 check_run(trace, bad, receipts, root, 1)
         for before, after in [
             ("10.00", "10.0"),
+            ("10.00", "10.01"),
             ("recovery=42", "recovery=0"),
             ("cpu_route_rejection", "error"),
             ("starts=0", "starts=1"),

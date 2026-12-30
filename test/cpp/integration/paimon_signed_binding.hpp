@@ -48,13 +48,13 @@ bool setting(duckdb::Connection& connection, std::string const& name)
   return value.GetValue<bool>();
 }
 
-using append_row = std::tuple<std::int64_t, std::optional<std::string>>;
+using append_row = std::tuple<std::int64_t, std::optional<std::int64_t>>;
 
 std::vector<append_row> expected_append_rows(std::uint64_t snapshot)
 {
   // Independent append_a and append_b write intent, with scale and duplicate.
-  std::vector<append_row> rows{{1, "10.00"}, {1, "10.00"}, {2, std::nullopt}};
-  if (snapshot == 2) rows.emplace_back(3, "5.00");
+  std::vector<append_row> rows{{1, 1000}, {1, 1000}, {2, std::nullopt}};
+  if (snapshot == 2) rows.emplace_back(3, 500);
   return rows;
 }
 
@@ -66,28 +66,17 @@ std::vector<append_row> read_append_rows(duckdb::QueryResult& result)
   REQUIRE(result.GetTypes()[0] == duckdb::LogicalType::BIGINT);
   REQUIRE(result.GetTypes()[1] == duckdb::LogicalType::DECIMAL(12, 2));
   REQUIRE(result.GetTypes()[1].InternalType() == duckdb::PhysicalType::INT64);
-  using keyed_row =
-    std::tuple<std::int64_t, std::optional<std::int64_t>, std::optional<std::string>>;
-  std::vector<keyed_row> keyed;
+  std::vector<append_row> actual;
   for (duckdb::idx_t row = 0; row < result.RowCount(); ++row) {
     auto id     = result.Collection().GetValue(0, row);
     auto amount = result.Collection().GetValue(1, row);
     REQUIRE_FALSE(id.IsNull());
-    if (amount.IsNull()) {
-      keyed.emplace_back(id.GetValue<std::int64_t>(), std::nullopt, std::nullopt);
-    } else {
-      REQUIRE(amount.type().InternalType() == duckdb::PhysicalType::INT64);
-      keyed.emplace_back(
-        id.GetValue<std::int64_t>(), amount.GetValueUnsafe<std::int64_t>(), amount.ToString());
-    }
+    REQUIRE(amount.type() == duckdb::LogicalType::DECIMAL(12, 2));
+    std::optional<std::int64_t> cents;
+    if (!amount.IsNull()) cents = amount.GetValueUnsafe<std::int64_t>();
+    actual.emplace_back(id.GetValue<std::int64_t>(), cents);
   }
-  std::sort(keyed.begin(), keyed.end());
-  std::vector<append_row> actual;
-  actual.reserve(keyed.size());
-  for (auto& [id, cents, text] : keyed) {
-    (void)cents;
-    actual.emplace_back(id, std::move(text));
-  }
+  std::sort(actual.begin(), actual.end());
   return actual;
 }
 

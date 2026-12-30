@@ -4,6 +4,7 @@
 #include "paimon_evidence.hpp"
 
 #include <array>
+#include <charconv>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -23,6 +24,18 @@
 
 namespace paimon_q {
 namespace {
+std::uint64_t route_number(std::string_view text, char const* field)
+{
+  std::uint64_t value{};
+  auto const end          = text.data() + text.size();
+  auto const [ptr, error] = std::from_chars(text.data(), end, value);
+  if (error == std::errc::result_out_of_range)
+    throw std::runtime_error(std::string(field) + " exceeds uint64");
+  if (error != std::errc{} || ptr != end || (text.size() > 1 && text.front() == '0'))
+    throw std::runtime_error(std::string("Noncanonical ") + field);
+  return value;
+}
+
 std::string uuid_text(std::string const& text)
 {
   if (text.size() != 36) throw std::runtime_error("Quent UUID malformed");
@@ -348,11 +361,10 @@ gpu_window require_gpu(std::string const& log,
       if (window.empty() || match[3] != instance || match[4] != connection || match[5] != window ||
           match[6] != ordinal)
         throw std::runtime_error("Production pool record belongs to another window");
-      auto const device = std::stoull(match[1]);
-      if (match[1] != std::to_string(device) || match[7] != std::to_string(std::stoull(match[7])) ||
-          match[8] != std::to_string(std::stoull(match[8])) ||
-          match[9] != std::to_string(std::stoull(match[9])))
-        throw std::runtime_error("Noncanonical GPU pool counters");
+      auto const device = route_number(match[1].str(), "GPU pool device");
+      route_number(match[7].str(), "GPU pool allocated");
+      route_number(match[8].str(), "GPU pool peak");
+      route_number(match[9].str(), "GPU pool reserved");
       if (match[2] == "QueryBegin") {
         if (!query.empty() || pool_device)
           throw std::runtime_error("GPU pool begin is out of order or duplicated");
@@ -443,8 +455,8 @@ gpu_window require_gpu(std::string const& log,
         match[1] != physical_scan || match[2] != physical_collector)
       throw std::runtime_error("Quent operators differ from the production GPU pipeline");
     pipeline        = event.id;
-    scan_index      = std::stoull(match[1]);
-    collector_index = std::stoull(match[2]);
+    scan_index      = route_number(match[1].str(), "scan index");
+    collector_index = route_number(match[2].str(), "collector index");
   }
   if (pipeline.empty() || scan_index == collector_index)
     throw std::runtime_error("Measured Query GPU scan pipeline missing");
@@ -458,7 +470,7 @@ gpu_window require_gpu(std::string const& log,
                                              {*pool_device},
                                              observation.task_starts,
                                              observation.process_id);
-  return {*pool_device, std::stoull(window), std::move(batches)};
+  return {*pool_device, route_number(window, "execution window"), std::move(batches)};
 }
 
 }  // namespace
