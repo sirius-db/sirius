@@ -1267,6 +1267,67 @@ TEST_CASE("versioned ends, credits and failures are self-contained",
   CHECK(std::get<protocol::abort>(protocol::decode(failure)).execution == key.execution);
 }
 
+TEST_CASE("versioned writes must fit even before the peer frame size is known",
+          "[exchange][transport][protocol]")
+{
+  using namespace sirius::exchange;
+  using sirius::invalid_input_exception;
+  protocol::frame f{{{1, 2}, 3, 4, 5}, 7, 1, 3, 256, 1, 512, {1, {}}, UINT64_MAX, {}};
+  auto bytes = protocol::encode(f);
+  REQUIRE(protocol::decode(bytes) == protocol::notification{f});
+  SECTION("the write cannot contain an empty frame")
+  {
+    f.frames  = 257;
+    bytes[57] = 1;
+  }
+  SECTION("a continuation must leave space for every preceding full frame")
+  {
+    f.k       = 2;
+    bytes[40] = 2;
+  }
+  SECTION("the ordinal cannot overflow its one-past-the-end count")
+  {
+    f.sequence = UINT64_MAX;
+    bytes.replace(32, 8, 8, '\xff');
+  }
+  CHECK_THROWS_AS(protocol::encode(f), invalid_input_exception);
+  CHECK_THROWS_AS(protocol::decode(bytes), invalid_input_exception);
+}
+
+TEST_CASE("versioned control messages respect their exact byte budgets",
+          "[exchange][transport][protocol]")
+{
+  using namespace sirius::exchange;
+  using sirius::invalid_input_exception;
+  protocol::end e{{{3, 7}, 8, 2, 1}, 0, {1, {}}};
+  for (auto const& input :
+       {input_estimate{}, input_estimate{{1, 2}, {3, 4}, {}}, input_estimate{{1, 2}, {}, 0}}) {
+    e.input      = input;
+    auto const n = input.observed_rows ? 101u : (input == input_estimate{} ? 60u : 93u);
+    auto bytes   = protocol::encode(e, n);
+    CHECK(protocol::decode(bytes, n) == protocol::notification{e});
+    CHECK_THROWS_AS(protocol::encode(e, n - 1), invalid_input_exception);
+    CHECK_THROWS_AS(protocol::decode(bytes, n - 1), invalid_input_exception);
+    if (input.observed_rows) {
+      bytes[92] = 2;
+      CHECK_THROWS_AS(protocol::decode(bytes), invalid_input_exception);
+    }
+  }
+  auto credits = protocol::encode(credit_message{{3, 7}}, 16);
+  credits.replace(4, 4, 4, '\xff');
+  CHECK_THROWS_AS(protocol::decode(credits), invalid_input_exception);
+
+  // One byte short of the complete three-byte UTF-8 character.
+  protocol::abort a{{1, 2}, 0xffff, 0xfffe, 0xfffd, "a\xe4\xb8\xad"};
+  auto const clipped = std::get<protocol::abort>(protocol::decode(protocol::encode(a, 31)));
+  CHECK(clipped.what == "a");
+  CHECK(protocol::decode(protocol::encode(a, 32)) == protocol::notification{a});
+  CHECK_THROWS_AS(protocol::encode(a, 27), invalid_input_exception);
+  CHECK(protocol::encode(a, 28).size() == 28);
+  CHECK_THROWS_AS(protocol::encode(error_message{"reason"}, 5), invalid_input_exception);
+  CHECK(protocol::encode(error_message{"reason"}, 6).size() == 6);
+}
+
 TEST_CASE("static routes check both workers before unpacking a logical key", "[exchange][protocol]")
 {
   using namespace sirius::exchange;

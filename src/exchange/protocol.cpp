@@ -16,7 +16,7 @@
 
 #include "exchange/protocol.hpp"
 
-#include "sirius/exception.hpp"
+#include "sirius/message_exception.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -92,9 +92,16 @@ stream_binding take_binding(std::string_view& in)
 
 void check_frame(frame const& f, std::size_t header)
 {
-  require(f.frames && f.bytes && f.bytes <= f.stream_bytes && f.k <= UINT32_MAX - f.frames &&
-            f.recv_frame <= UINT32_MAX - f.frames && f.sequence != UINT64_MAX,
+  require(f.frames && f.frames <= f.bytes && f.bytes <= f.stream_bytes &&
+            f.k <= UINT32_MAX - f.frames && f.recv_frame <= UINT32_MAX - f.frames &&
+            f.sequence != UINT64_MAX,
           "invalid write range");
+  if (f.k) {
+    // Every earlier frame is full. This write gives a lower bound on the frame size
+    // even when its last frame is partial. The transport checks the negotiated size.
+    auto const min_frame_bytes = 1 + (f.bytes - 1) / f.frames;
+    require(f.k <= (f.stream_bytes - f.bytes) / min_frame_bytes, "invalid write range");
+  }
   require((f.k == 0) == (header != 0), "only frame zero carries a header");
 }
 

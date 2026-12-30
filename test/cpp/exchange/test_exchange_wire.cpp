@@ -547,3 +547,50 @@ TEST_CASE("wide compact headers are independent of frame size", "[exchange][wire
   CHECK(bytes.size() > 256 * 1024);
   CHECK(stream_map(decode_compact_header(bytes).columns) == stream_map(b.columns));
 }
+
+TEST_CASE("compact STRING offsets cannot lose mask metadata", "[exchange][wire][compact]")
+{
+  auto batch             = columns_batch();
+  auto& offsets          = batch.columns.back().children.front();
+  offsets.null_mask_size = 64;
+  CHECK_THROWS_AS(encode_compact_header(batch), sirius::invalid_input_exception);
+  offsets.null_mask_size   = 0;
+  offsets.null_mask_offset = 256;
+  CHECK_THROWS_AS(encode_compact_header(batch), sirius::invalid_input_exception);
+}
+
+TEST_CASE("compact descriptors validate lengths before reconstructing buffers",
+          "[exchange][wire][compact]")
+{
+  using sirius::invalid_input_exception;
+  auto const bytes = encode_compact_header(columns_batch());
+  CHECK_THROWS_AS(decode_compact_header(bytes, bytes.size() - 1), invalid_input_exception);
+  CHECK(encode_compact_header(decode_compact_header(bytes, bytes.size())) == bytes);
+  auto bad = bytes;
+  poke<std::uint32_t>(bad, body_at, UINT32_MAX);
+  CHECK_THROWS_AS(decode_compact_header(bad), invalid_input_exception);
+  bad = bytes;
+  poke<std::uint64_t>(bad, rows_at, INT32_MAX);
+  CHECK_THROWS_AS(decode_compact_header(bad), invalid_input_exception);
+  bad = bytes;
+  poke<std::uint64_t>(bad, stream_at, UINT64_MAX);
+  CHECK_THROWS_AS(decode_compact_header(bad), invalid_input_exception);
+
+  // Two large character buffers leave the cursor close enough to SIZE_MAX that aligning
+  // the second string's offsets would wrap. No payload allocation is needed.
+  auto col                     = string_column(0, 1, 256);
+  col.children[0].type_id      = static_cast<std::int32_t>(cudf::type_id::INT64);
+  col.children[0].data_size    = (rows + 1) * 8;
+  auto next                    = col;
+  next.data_offset             = rmm::align_up(256 + col.children[0].data_size, stream_alignment);
+  next.children[0].data_offset = next.data_offset + stream_alignment;
+  auto wide                    = encode_compact_header(
+    {rows, next.children[0].data_offset + next.children[0].data_size, {col, next}});
+  poke<std::uint64_t>(wide, stream_at, UINT64_MAX);
+  poke<std::uint64_t>(wide, 32, INT64_MAX);
+  auto const second =
+    (std::uint64_t{1} << 63) + rmm::align_up(col.children[0].data_size, stream_alignment);
+  poke<std::uint64_t>(wide, 48, UINT64_MAX - second);
+  CHECK_THROWS_WITH(decode_compact_header(wide),
+                    Catch::Matchers::ContainsSubstring("alignment overflow"));
+}

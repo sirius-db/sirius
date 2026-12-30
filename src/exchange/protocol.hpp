@@ -32,14 +32,19 @@ namespace sirius::exchange::protocol {
 inline constexpr std::uint8_t version        = 2;
 inline constexpr std::size_t staged_overhead = 17;
 
-/// Limits are measured in bytes, at the fabric boundary including any staging envelope.
+/// The local and peer limits include any staging envelope. The result is the budget
+/// for encode() and decode(), excluding that envelope.
 /// UINT32_MAX is a representation bound, not a promise about any specific backend.
 [[nodiscard]] std::size_t notification_budget(std::size_t local, std::size_t peer, bool staged);
+/// Space left for the compact descriptor in a first write, after the frame fields.
 [[nodiscard]] std::size_t header_budget(std::size_t budget, bool positioned);
 
 /// Only the static adapter identifies logical workers with physical ranks.
 [[nodiscard]] stream_id static_stream(stream_key key, worker_t from, worker_t self);
 
+/// A single write covers [k, k + frames) in the batch. Only the first write
+/// carries the compact descriptor. The codec checks the envelope independently
+/// of the descriptor and the peer's negotiated frame size.
 struct frame {
   stream_key key;
   std::uint64_t sequence;

@@ -361,8 +361,9 @@ void check_compact_column(column_metadata const& c, std::uint64_t rows, layout& 
   auto const offsets = (rows + 1) * (wide ? 8 : 4);
   require((wide || child.type_id == static_cast<std::int32_t>(id::INT32)) &&
             size <= (wide ? INT64_MAX : INT32_MAX) && child.num_rows == c.num_rows + 1 &&
-            !child.null_count && !child.has_null_mask && !child.scale && child.children.empty() &&
-            child.has_data && child.data_size == offsets && child.data_offset == out.place(offsets),
+            !child.null_count && !child.has_null_mask && !child.null_mask_offset &&
+            !child.null_mask_size && !child.scale && child.children.empty() && child.has_data &&
+            child.data_size == offsets && child.data_offset == out.place(offsets),
           "invalid STRING offsets");
 }
 
