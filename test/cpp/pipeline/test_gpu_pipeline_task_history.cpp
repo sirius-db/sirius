@@ -1549,11 +1549,19 @@ TEST_CASE("gpu_pipeline_task does not reschedule dynamic filter cleanup with unj
     retained_inputs.emplace_back(owner, destroy);
   };
   REQUIRE_THROWS_AS(task->execute(stream), sirius::unjoined_gpu_work);
+  REQUIRE(retained.has_value());
+  // The injected failure follows a successful stream wait. Release the reservation that
+  // execute() deliberately leaves attached when GPU work may still be in flight.
+  auto* allocator =
+    f.gpu_space->get_memory_resource_as<cucascade::memory::reservation_aware_resource_adaptor>();
+  CHECK(allocator->is_stream_tracked(stream));
+  allocator->reset_stream_reservation(stream);
+  CHECK(f.gpu_space->get_active_reservation_count() == 0);
+
   REQUIRE(execute_calls == 1);
   REQUIRE(sink_calls == 0);
   REQUIRE(global->get_memory_history().size() == 0);
   REQUIRE(local->get_retry_reservation_floor() == 0);
-  REQUIRE(retained.has_value());
   REQUIRE(sirius::op::scan::detail::gate_test_access::needs_combined_sample(
     consumer_access::gate(consumer), channel->snapshot()));
   REQUIRE_FALSE(sirius::op::scan::detail::gate_test_access::filter_keep_ratio(
