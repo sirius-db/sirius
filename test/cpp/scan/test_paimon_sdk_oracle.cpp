@@ -114,7 +114,10 @@ std::string fixture_schema(std::string const& root)
   return std::string((std::istreambuf_iterator<char>(schema)), {});
 }
 
-auto fixture_plan(std::string const& root,
+// Split metadata owns Bytes that free through a borrowed MemoryPool*. Keep the
+// pool and scan in the caller until after the plan and all readers are gone.
+auto fixture_scan(std::shared_ptr<paimon::MemoryPool> const& pool,
+                  std::string const& root,
                   std::string const& json,
                   std::optional<int> snapshot,
                   std::map<std::string, std::string> options = {})
@@ -123,12 +126,11 @@ auto fixture_plan(std::string const& root,
     options.emplace("scan.mode", "from-snapshot-full");
     options.emplace("scan.snapshot-id", std::to_string(*snapshot));
   }
-  auto scan = checked(paimon::TableScan::Create(checked(paimon::ScanContextBuilder(root)
-                                                          .SetTableSchema(json)
-                                                          .SetOptions(options)
-                                                          .WithMemoryPool(paimon::GetMemoryPool())
-                                                          .Finish())));
-  return scan->CreatePlan();
+  return checked(paimon::TableScan::Create(checked(paimon::ScanContextBuilder(root)
+                                                     .SetTableSchema(json)
+                                                     .SetOptions(options)
+                                                     .WithMemoryPool(pool)
+                                                     .Finish())));
 }
 
 void check_file(paimon::SimpleDataFileMeta const& meta,
@@ -148,9 +150,11 @@ std::vector<row> read_fixture(std::string const& table,
                               int snapshot,
                               std::map<std::string, std::string> scan_options)
 {
-  auto root = (paimon_reference_db() / table).string();
-  auto json = fixture_schema(root);
-  auto plan = checked(fixture_plan(root, json, snapshot, std::move(scan_options)));
+  auto root                                = (paimon_reference_db() / table).string();
+  auto json                                = fixture_schema(root);
+  std::shared_ptr<paimon::MemoryPool> pool = paimon::GetMemoryPool();
+  auto scan = fixture_scan(pool, root, json, snapshot, std::move(scan_options));
+  auto plan = checked(scan->CreatePlan());
   REQUIRE(plan->SnapshotId() == snapshot);
   if (plan->Splits().empty() && table != "append_basic") return {};
   if (table == "append_basic") {
@@ -185,7 +189,7 @@ std::vector<row> read_fixture(std::string const& table,
                                                           .SetTableSchema(json)
                                                           .SetOptions({{"read.batch-size", "2"}})
                                                           .SetReadFieldIds({0, 1})
-                                                          .WithMemoryPool(paimon::GetMemoryPool())
+                                                          .WithMemoryPool(pool)
                                                           .EnablePrefetch(false)
                                                           .EnableMultiThreadRowToBatch(false)
                                                           .EnableLateMaterializing(false)
@@ -244,13 +248,16 @@ TEST_CASE("Paimon SDK optimized PK planning omits a live row at the same snapsho
 TEST_CASE("Paimon SDK distinguishes a table without snapshots from an unknown snapshot",
           "[paimon_sdk_oracle]")
 {
-  auto root  = (paimon_reference_db() / "empty_table").string();
-  auto empty = checked(fixture_plan(root, fixture_schema(root), std::nullopt));
+  auto root                                = (paimon_reference_db() / "empty_table").string();
+  std::shared_ptr<paimon::MemoryPool> pool = paimon::GetMemoryPool();
+  auto empty_scan = fixture_scan(pool, root, fixture_schema(root), std::nullopt);
+  auto empty      = checked(empty_scan->CreatePlan());
   REQUIRE_FALSE(empty->SnapshotId());
   REQUIRE(empty->Splits().empty());
 
-  root         = (paimon_reference_db() / "append_basic").string();
-  auto missing = fixture_plan(root, fixture_schema(root), 999);
+  root              = (paimon_reference_db() / "append_basic").string();
+  auto missing_scan = fixture_scan(pool, root, fixture_schema(root), 999);
+  auto missing      = missing_scan->CreatePlan();
   REQUIRE_FALSE(missing.ok());
   REQUIRE(missing.status().IsInvalid());
   REQUIRE(missing.status().ToString().find(
@@ -263,7 +270,9 @@ void check_keyed_descriptors(
 {
   auto root = test_project_root() / "test/cpp/integration/data/paimon_keyed/tpch.db" / table;
   auto json = fixture_schema(root.string());
-  auto plan = checked(fixture_plan(root.string(), json, snapshot));
+  std::shared_ptr<paimon::MemoryPool> pool = paimon::GetMemoryPool();
+  auto scan                                = fixture_scan(pool, root.string(), json, snapshot);
+  auto plan                                = checked(scan->CreatePlan());
   REQUIRE(plan->SnapshotId() == snapshot);
   REQUIRE(plan->Splits().size() == static_cast<std::size_t>(buckets));
   auto builder = checked(
