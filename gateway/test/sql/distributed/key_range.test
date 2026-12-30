@@ -31,6 +31,17 @@ COPY (SELECT CASE WHEN i % 7 = 0 THEN NULL ELSE i END AS k, i % 11 AS v FROM ran
 statement ok
 COPY (SELECT (i * 7919) % 100000 AS k, i % 3 AS v FROM range(0, 100000) t(i)) TO '{TEST_DIR}/key_range_ku.parquet' (FORMAT PARQUET, ROW_GROUP_SIZE 2000);
 
+# kh: Hive partitions k=7 and k=200, whose files store k as well. One file of k=200 stores k = 1,
+# which the scan replaces with 200: its footer says nothing about the rows the scan returns.
+statement ok
+COPY (SELECT 7 AS k, i % 3 AS v FROM range(0, 20000) t(i)) TO '{TEST_DIR}/key_range_kh' (FORMAT PARQUET, PARTITION_BY (k), WRITE_PARTITION_COLUMNS true, ROW_GROUP_SIZE 2000, OVERWRITE);
+
+statement ok
+COPY (SELECT 200 AS k, i % 7 AS v FROM range(0, 20000) t(i)) TO '{TEST_DIR}/key_range_kh' (FORMAT PARQUET, PARTITION_BY (k), WRITE_PARTITION_COLUMNS true, ROW_GROUP_SIZE 2000, APPEND);
+
+statement ok
+COPY (SELECT 1 AS k, i % 5 AS v FROM range(0, 20000) t(i)) TO '{TEST_DIR}/key_range_kh/k=200/f1.parquet' (FORMAT PARQUET, ROW_GROUP_SIZE 2000);
+
 statement ok
 CREATE OR REPLACE VIEW customer AS FROM read_parquet('{SIRIUS_TPCH_DIR}/customer/*.parquet');
 
@@ -66,6 +77,9 @@ CREATE OR REPLACE VIEW kn AS FROM read_parquet('{TEST_DIR}/key_range_kn.parquet'
 
 statement ok
 CREATE OR REPLACE VIEW ku AS FROM read_parquet('{TEST_DIR}/key_range_ku.parquet');
+
+statement ok
+CREATE OR REPLACE VIEW kh AS FROM read_parquet('{TEST_DIR}/key_range_kh/*/*.parquet', hive_partitioning = true);
 
 # The runner's DuckDB answers first; every distributed run must match it.
 query IIII rowsort q_3
@@ -253,6 +267,14 @@ query III rowsort q_unsorted_partner
 SELECT u.k % 10, count(*), sum(a.v) FROM kt a JOIN ku u ON a.k = u.k GROUP BY ALL;
 ----
 
+query III rowsort q_hive_group
+SELECT k, count(*), sum(v) FROM kh GROUP BY k;
+----
+
+query III rowsort q_hive_join
+SELECT h.k, count(*), sum(h.v * a.v) FROM kh h JOIN kt a ON h.k = a.k GROUP BY h.k;
+----
+
 statement ok
 SET GLOBAL sirius_gateway_duckdb_binary = '{BUILD_DIRECTORY}/duckdb';
 
@@ -303,6 +325,9 @@ FROM sirius_gateway_run('CREATE OR REPLACE VIEW kn AS FROM read_parquet(''{TEST_
 
 statement ok
 FROM sirius_gateway_run('CREATE OR REPLACE VIEW ku AS FROM read_parquet(''{TEST_DIR}/key_range_ku.parquet'')');
+
+statement ok
+FROM sirius_gateway_run('CREATE OR REPLACE VIEW kh AS FROM read_parquet(''{TEST_DIR}/key_range_kh/*/*.parquet'', hive_partitioning = true)');
 
 statement ok
 FROM sirius_gateway_run('SET distributed_key_range_splits = false');
@@ -490,6 +515,14 @@ FROM sirius_gateway_run('SELECT count(*), count(b.k), sum(a.v) FROM kn a LEFT JO
 
 query III rowsort q_unsorted_partner
 FROM sirius_gateway_run('SELECT u.k % 10, count(*), sum(a.v) FROM kt a JOIN ku u ON a.k = u.k GROUP BY ALL');
+----
+
+query III rowsort q_hive_group
+FROM sirius_gateway_run('SELECT k, count(*), sum(v) FROM kh GROUP BY k');
+----
+
+query III rowsort q_hive_join
+FROM sirius_gateway_run('SELECT h.k, count(*), sum(h.v * a.v) FROM kh h JOIN kt a ON h.k = a.k GROUP BY h.k');
 ----
 
 query I
@@ -543,6 +576,9 @@ statement ok
 FROM sirius_gateway_run('CREATE OR REPLACE VIEW ku AS FROM read_parquet(''{TEST_DIR}/key_range_ku.parquet'')');
 
 statement ok
+FROM sirius_gateway_run('CREATE OR REPLACE VIEW kh AS FROM read_parquet(''{TEST_DIR}/key_range_kh/*/*.parquet'', hive_partitioning = true)');
+
+statement ok
 FROM sirius_gateway_run('SET distributed_key_range_splits = true');
 
 query IIII rowsort q_3
@@ -730,6 +766,14 @@ query III rowsort q_unsorted_partner
 FROM sirius_gateway_run('SELECT u.k % 10, count(*), sum(a.v) FROM kt a JOIN ku u ON a.k = u.k GROUP BY ALL');
 ----
 
+query III rowsort q_hive_group
+FROM sirius_gateway_run('SELECT k, count(*), sum(v) FROM kh GROUP BY k');
+----
+
+query III rowsort q_hive_join
+FROM sirius_gateway_run('SELECT h.k, count(*), sum(h.v * a.v) FROM kh h JOIN kt a ON h.k = a.k GROUP BY h.k');
+----
+
 query I
 SELECT count(*) FROM sirius_gateway_stop() WHERE state = 'up';
 ----
@@ -779,6 +823,9 @@ FROM sirius_gateway_run('CREATE OR REPLACE VIEW kn AS FROM read_parquet(''{TEST_
 
 statement ok
 FROM sirius_gateway_run('CREATE OR REPLACE VIEW ku AS FROM read_parquet(''{TEST_DIR}/key_range_ku.parquet'')');
+
+statement ok
+FROM sirius_gateway_run('CREATE OR REPLACE VIEW kh AS FROM read_parquet(''{TEST_DIR}/key_range_kh/*/*.parquet'', hive_partitioning = true)');
 
 statement ok
 FROM sirius_gateway_run('SET distributed_key_range_splits = false');
@@ -968,6 +1015,14 @@ query III rowsort q_unsorted_partner
 FROM sirius_gateway_run('SELECT u.k % 10, count(*), sum(a.v) FROM kt a JOIN ku u ON a.k = u.k GROUP BY ALL');
 ----
 
+query III rowsort q_hive_group
+FROM sirius_gateway_run('SELECT k, count(*), sum(v) FROM kh GROUP BY k');
+----
+
+query III rowsort q_hive_join
+FROM sirius_gateway_run('SELECT h.k, count(*), sum(h.v * a.v) FROM kh h JOIN kt a ON h.k = a.k GROUP BY h.k');
+----
+
 query I
 SELECT count(*) FROM sirius_gateway_stop() WHERE state = 'up';
 ----
@@ -1017,6 +1072,9 @@ FROM sirius_gateway_run('CREATE OR REPLACE VIEW kn AS FROM read_parquet(''{TEST_
 
 statement ok
 FROM sirius_gateway_run('CREATE OR REPLACE VIEW ku AS FROM read_parquet(''{TEST_DIR}/key_range_ku.parquet'')');
+
+statement ok
+FROM sirius_gateway_run('CREATE OR REPLACE VIEW kh AS FROM read_parquet(''{TEST_DIR}/key_range_kh/*/*.parquet'', hive_partitioning = true)');
 
 statement ok
 FROM sirius_gateway_run('SET distributed_key_range_splits = true');
@@ -1204,6 +1262,14 @@ FROM sirius_gateway_run('SELECT count(*), count(b.k), sum(a.v) FROM kn a LEFT JO
 
 query III rowsort q_unsorted_partner
 FROM sirius_gateway_run('SELECT u.k % 10, count(*), sum(a.v) FROM kt a JOIN ku u ON a.k = u.k GROUP BY ALL');
+----
+
+query III rowsort q_hive_group
+FROM sirius_gateway_run('SELECT k, count(*), sum(v) FROM kh GROUP BY k');
+----
+
+query III rowsort q_hive_join
+FROM sirius_gateway_run('SELECT h.k, count(*), sum(h.v * a.v) FROM kh h JOIN kt a ON h.k = a.k GROUP BY h.k');
 ----
 
 query I

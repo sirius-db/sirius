@@ -571,7 +571,8 @@ Running such an operator on each worker's share would return a wrong answer.
   if any differs, and none runs before every worker has built its plan. A worker that was given
   a description by `sirius_worker_use_plan` builds that one and hashes it. Before that it
   compares its scans with the description's, one by one in the order they are lowered: the record
-  it made of a scan (the files, their sizes, the shards) must be the description's. It stops on
+  it made of a scan (the files, their sizes, the shards, and a key-range split's column and
+  boundaries) must be the description's. It stops on
   a difference (see [Shared plan](distributed-gateway.md#shared-plan)).
 
 ### Adding a distributed behaviour

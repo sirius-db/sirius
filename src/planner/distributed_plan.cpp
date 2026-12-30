@@ -1085,6 +1085,12 @@ std::string encode(plan_description const& description)
         number(split.length);
       }
     }
+    number(scan.key_column.size());
+    bytes += scan.key_column;
+    number(scan.key_boundaries.size());
+    for (auto const boundary : scan.key_boundaries) {
+      number(static_cast<std::uint64_t>(boundary));
+    }
   }
   return bytes;
 }
@@ -1166,6 +1172,9 @@ plan_description decode(std::string_view bytes)
         }
       }
     }
+    scan.key_column     = in.text();
+    scan.key_boundaries = in.list<std::int64_t>(
+      [](std::uint64_t boundary) { return static_cast<std::int64_t>(boundary); });
   }
   if (in.at != bytes.size()) {
     throw sirius::invalid_input_exception(
@@ -1411,6 +1420,22 @@ plan_description::scan const& plan_scans::bind(plan_description::scan own)
       own.bytes[i],
       record.bytes[i]);
   }
+  if (record.key_column != own.key_column || record.key_boundaries != own.key_boundaries) {
+    auto const split_of = [](plan_description::scan const& s) {
+      if (s.key_column.empty()) { return std::string{"by byte range"}; }
+      auto out = "on " + s.key_column + " at";
+      for (auto const b : s.key_boundaries) {
+        out += " " + std::to_string(b);
+      }
+      return out;
+    };
+    throw sirius::invalid_input_exception(
+      "distributed execution: the plan's description splits a scan of {} files {}, and this "
+      "worker splits it {}. Every worker must split a scan alike",
+      record.files.size(),
+      split_of(record),
+      split_of(own));
+  }
   if (record != own) {
     throw sirius::invalid_input_exception(
       "distributed execution: the plan's description gives {} workers their shards of a scan "
@@ -1465,7 +1490,9 @@ void assign_files_to_worker(op::scan::parquet_ingestible_table_info& info,
         }
       }
     }
-    own.files = std::move(files);
+    own.files          = std::move(files);
+    own.key_column     = split->column;
+    own.key_boundaries = split->boundaries;
   } else {
     own = build_shards(std::move(files), listed_bytes, world);
   }

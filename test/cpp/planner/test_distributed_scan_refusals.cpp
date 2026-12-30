@@ -269,6 +269,11 @@ TEST_CASE("a plan description is the same after its bytes", "[planner][distribut
   description.scans     = {{.files  = {"/data/t/part.0.parquet", "/data/t/part.1.parquet"},
                             .bytes  = {7, 0},
                             .shards = {{{0, 0, 4}}, {{0, 4, 3}}}},
+                           {.files          = {"/data/k/part.0.parquet"},
+                            .bytes          = {9},
+                            .shards         = {{{0, 4, 1}}, {{0, 4, 1}, {0, 6, 1}}},
+                            .key_column     = "k",
+                            .key_boundaries = {-8, 1'000'000'000'000}},
                            {.files = {"s3://bucket/a", ""}, .bytes = {}, .shards = {{{1, 0, 0}}}}};
 
   auto const bytes = encode(description);
@@ -278,6 +283,9 @@ TEST_CASE("a plan description is the same after its bytes", "[planner][distribut
   // What differs in one record differs in the bytes: the workers compare them.
   auto other = description;
   other.joins[4].bloom_keys += 1;
+  CHECK(encode(other) != bytes);
+  other = description;
+  other.scans[1].key_boundaries[0] += 1;
   CHECK(encode(other) != bytes);
 
   SECTION("bytes that are not a whole description are refused")
@@ -398,6 +406,37 @@ TEST_CASE("a scan's record holds every worker's shard, and a follower must make 
     CHECK(scans.made.empty());
     CHECK_THROWS_WITH(scans.bind(record),
                       Catch::Matchers::ContainsSubstring("more scans than the 2"));
+  }
+
+  SECTION("a key-range split must be the description's, though its shards are the same")
+  {
+    // Row groups at offsets 4 and 500: k in [0, 10] and [15, 20]. A boundary of 8 or 9 gives both
+    // the same shares, and a FILTER above the scan keeps other keys.
+    plan_description::scan split{.files          = {"/t/k"},
+                                 .bytes          = {600},
+                                 .shards         = {{{0, 4, 1}}, {{0, 4, 1}, {0, 500, 1}}},
+                                 .key_column     = "k",
+                                 .key_boundaries = {8}};
+    std::vector<plan_description::scan> const given{split};
+    auto const follow = [&](plan_description::scan own) {
+      plan_scans scans;
+      scans.given = &given;
+      return scans.bind(std::move(own));
+    };
+    CHECK(follow(split) == split);
+    auto other_boundary           = split;
+    other_boundary.key_boundaries = {9};
+    CHECK_THROWS_WITH(follow(other_boundary),
+                      Catch::Matchers::ContainsSubstring(
+                        "splits a scan of 1 files on k at 8, and this worker splits it on k at 9"));
+    auto other_column       = split;
+    other_column.key_column = "b";
+    CHECK_THROWS_WITH(follow(other_column), Catch::Matchers::ContainsSubstring("on b at 8"));
+    auto by_bytes = split;
+    by_bytes.key_column.clear();
+    by_bytes.key_boundaries.clear();
+    CHECK_THROWS_WITH(follow(by_bytes),
+                      Catch::Matchers::ContainsSubstring("splits it by byte range"));
   }
 }
 

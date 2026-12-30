@@ -133,6 +133,11 @@ struct plan_description {
     std::vector<std::string> files;
     std::vector<std::uint64_t> bytes;
     std::vector<std::vector<file_byte_range>> shards;
+    /// A scan split by key range (planner/key_range_split.hpp): the key's column in the files and
+    /// the split's boundaries. Empty for a split by byte range. Two splits can give the same
+    /// shards and still filter different keys above the scan.
+    std::string key_column;
+    std::vector<std::int64_t> key_boundaries;
     bool operator==(scan const&) const = default;
   };
 
@@ -275,7 +280,7 @@ class plan_scans : public duckdb::ClientContextState {
    *
    * @param own The record this worker made of the scan (build_shards).
    * @throws sirius::invalid_input_exception naming how @p own differs from the given record:
-   *         its files, the size of a file, or its shards.
+   *         its files, the size of a file, its key-range split, or its shards.
    */
   [[nodiscard]] plan_description::scan const& bind(plan_description::scan own);
 };

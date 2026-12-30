@@ -592,6 +592,86 @@ TEST_CASE("a range partition of narrow keys routes by boundaries outside their t
         std::vector<std::vector<int64_t>>{{0, 1, 2}, {}, {}});
 }
 
+TEST_CASE("a range partition of unsigned keys routes by boundaries past the signed range",
+          "[batch_properties]")
+{
+  // UBIGINT keys 1, 2^63 + 5 and 2^64 - 1 against boundaries 2^63 and 2^64 - 1.
+  constexpr auto top = std::numeric_limits<uint64_t>::max();
+  std::vector<std::unique_ptr<cudf::column>> columns;
+  columns.push_back(column_of<uint64_t>({1, (uint64_t{1} << 63) + 5, top}, cudf::type_id::UINT64));
+  columns.push_back(column_of<int64_t>({0, 1, 2}));
+  auto const batch = sirius::make_data_batch(
+    std::make_unique<cudf::table>(std::move(columns)), *env().gpu, stream(), {});
+  auto const parts =
+    sirius::op::gpu_partition_impl::range_partition(batch->to_read_only(),
+                                                    0,
+                                                    {__int128_t{1} << 63, __int128_t{top}},
+                                                    stream(),
+                                                    *env().gpu,
+                                                    {},
+                                                    {},
+                                                    true);
+  std::vector<std::vector<int64_t>> rows;
+  for (auto const& p : parts) {
+    rows.push_back(host_of<int64_t>(sirius::get_cudf_table_view(*p).column(1)));
+  }
+  CHECK(rows == std::vector<std::vector<int64_t>>{{0}, {1}, {2}});
+}
+
+TEST_CASE("a range partition past a narrow key's boundaries sends NULL keys last and keeps order",
+          "[batch_properties]")
+{
+  auto const huge = __int128_t{std::numeric_limits<int64_t>::max()};
+  sirius::data::batch_properties_policy const policy{.enabled = true, .verify = true};
+  auto const rows_of = [&](auto const& parts) {
+    std::vector<std::vector<int64_t>> rows;
+    for (auto const& p : parts) {
+      rows.push_back(host_of<int64_t>(sirius::get_cudf_table_view(*p).column(1)));
+    }
+    return rows;
+  };
+
+  SECTION("NULL keys go to the last partition, past the ones no key reaches")
+  {
+    std::vector<std::unique_ptr<cudf::column>> columns;
+    columns.push_back(column_of<int32_t>({5, 0, 7}, cudf::type_id::INT32, 1));
+    columns.push_back(column_of<int64_t>({0, 1, 2}));
+    auto const batch = sirius::make_data_batch(
+      std::make_unique<cudf::table>(std::move(columns)), *env().gpu, stream(), {});
+    auto const route = [&](std::vector<__int128_t> const& boundaries) {
+      return rows_of(sirius::op::gpu_partition_impl::range_partition(
+        batch->to_read_only(), 0, boundaries, stream(), *env().gpu, {}, {}, false));
+    };
+    CHECK(route({6, huge}) == std::vector<std::vector<int64_t>>{{0}, {2}, {1}});
+    CHECK(route({huge, huge + 1}) == std::vector<std::vector<int64_t>>{{0, 2}, {}, {1}});
+  }
+
+  SECTION("a sorted batch's slices carry their bounds, an empty one none")
+  {
+    std::vector<std::unique_ptr<cudf::column>> columns;
+    columns.push_back(column_of<int32_t>({1, 2, 3}, cudf::type_id::INT32));
+    columns.push_back(column_of<int64_t>({0, 1, 2}));
+    auto const batch =
+      sirius::make_data_batch(std::make_unique<cudf::table>(std::move(columns)),
+                              *env().gpu,
+                              stream(),
+                              {},
+                              ordering({0}, value_bounds{1, 3}, value_bounds{1, 3}));
+    auto const parts = sirius::op::gpu_partition_impl::range_partition(
+      batch->to_read_only(), 0, {2, huge}, stream(), *env().gpu, {}, policy);
+    CHECK(rows_of(parts) == std::vector<std::vector<int64_t>>{{0}, {1, 2}, {}});
+    REQUIRE(sirius::data::ordering_of(*parts[1]));
+    CHECK(sirius::data::ordering_of(*parts[1])->bounds_of(0) == value_bounds{2, 3});
+    REQUIRE(sirius::data::ordering_of(*parts[2]));
+    CHECK_FALSE(sirius::data::ordering_of(*parts[2])->bounds_of(0));
+    auto const all = sirius::op::gpu_partition_impl::range_partition(
+      batch->to_read_only(), 0, {huge}, stream(), *env().gpu, {}, policy);
+    CHECK(rows_of(all) == std::vector<std::vector<int64_t>>{{0, 1, 2}, {}});
+    REQUIRE(sirius::data::ordering_of(*all[0]));
+    CHECK(sirius::data::ordering_of(*all[0])->bounds_of(0) == value_bounds{1, 3});
+  }
+}
+
 TEST_CASE("a hash partition keeps a proven order without checking it", "[batch_properties]")
 {
   std::vector<int64_t> keys(1000);
