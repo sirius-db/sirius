@@ -36,6 +36,7 @@ sirius:
       rest_n_reactors: 6
       reserve_rest_reactor_cpus: false
       httpfs_external_file_cache: true
+      httpfs_parquet_footer_cache: false
       cufile_bulk_read: off
       max_readahead_scans: 5
       readahead_strategy: opportunistic

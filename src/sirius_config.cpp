@@ -538,9 +538,10 @@ try {
   sm_cfg.backend                       = sm.backend.get();
   assign_if_set(sm.uring_n_reactors, sm_cfg.uring_n_reactors);
   assign_if_set(sm.rest_n_reactors, sm_cfg.rest_n_reactors);
-  sm_cfg.reserve_rest_reactor_cpus  = sm.reserve_rest_reactor_cpus.get();
-  sm_cfg.httpfs_external_file_cache = sm.httpfs_external_file_cache.get();
-  sm_cfg.cufile_bulk_read           = sm.cufile_bulk_read.get();
+  sm_cfg.reserve_rest_reactor_cpus   = sm.reserve_rest_reactor_cpus.get();
+  sm_cfg.httpfs_external_file_cache  = sm.httpfs_external_file_cache.get();
+  sm_cfg.httpfs_parquet_footer_cache = sm.httpfs_parquet_footer_cache.get();
+  sm_cfg.cufile_bulk_read            = sm.cufile_bulk_read.get();
   if (auto const* scans = sm.max_readahead_scans.get_if()) { sm_cfg.max_readahead_scans = *scans; }
   if (auto const* strategy = sm.readahead_strategy.get_if()) {
     sm_cfg.readahead_strategy = *strategy;

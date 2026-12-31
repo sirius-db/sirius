@@ -276,6 +276,7 @@ set(TEST_SOURCES
     test/cpp/cuda/test_device_copy_batch.cpp
     test/cpp/io/test_parquet_helpers.cpp
     test/cpp/io/test_path_utils.cpp
+    test/cpp/io/s3/test_parquet_footer_cache.cpp
     test/cpp/io/rest/test_rest_datasource_integration.cpp
     test/cpp/log/test_cucascade_bridge.cpp
     test/cpp/log/test_duckdb_sink.cpp
