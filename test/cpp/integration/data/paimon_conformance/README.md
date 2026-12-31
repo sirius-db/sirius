@@ -93,8 +93,12 @@ typed rows, session settings, executor starts and the measured Quent pipeline.
 They record the byte range emitted by each SQL statement. After process exit,
 `run_e2e.py` checks the matching bind, file and row-group decodes, GPU scan
 consumption and completion against the committed append writes. Every trace
-byte must belong to a measured window. The SDK must emit a separate ready/end
-pair for the child PID with zero reader attempts, batches and rows. The
+byte must belong to a measured window. For these unfiltered append scans,
+the descriptor trace must report selected and decoded row counts on the
+first file of each group. Both must match the sum of the group's file rows
+and the consumed row count. Only an instrumented SDK emits a separate
+ready/end pair for the child PID with zero reader attempts, batches and rows.
+With the official descriptor SDK, the launcher reports those counters as `N/A`. The
 signed CPU control uses its own extension. A passing Catch2 report alone
 cannot qualify a route. The standalone launcher checks file coverage and
 order. It has no independent snapshot of the SDK plan before packing, so

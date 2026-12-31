@@ -95,6 +95,11 @@ def check_scan(
         unit = number(event, "unit")
         key = split, first, size, unit
         require(unit not in used, "reused decode unit")
+        if event["event"] != "decode" or event["file_index"] != first:
+            require(
+                "selected_rows" not in event and "decoded_rows" not in event,
+                "selected_rows or decoded_rows outside group leader",
+            )
         if event["event"] == "decode":
             index = number(event, "file_index")
             require(
@@ -160,18 +165,29 @@ def check_scan(
                         "handle_share" not in event and "group_row_groups" not in event,
                         "unexpected handle_share or group_row_groups",
                     )
-            pending.setdefault(key, []).append(rows)
+            pending.setdefault(key, {})[index] = event
         else:
             require(
                 key in pending and len(pending[key]) == size, "incomplete decode group"
             )
+            # These append queries have no reader filter. The first file carries
+            # both group totals, even when its decode record arrives out of order.
+            group = pending.pop(key)
+            rows = sum(file["rows"] for file in group.values())
+            leader = group[first]
+            if descriptor or "selected_rows" in leader or "decoded_rows" in leader:
+                require(
+                    "selected_rows" in leader and "decoded_rows" in leader,
+                    "missing decode group totals",
+                )
+                check(leader, selected_rows=rows, decoded_rows=rows)
             check(
                 event,
                 event="consume",
                 query_id=query,
                 operator="GPU_SCAN",
                 input="scheduled_group",
-                rows=sum(pending.pop(key)),
+                rows=rows,
             )
             batch = number(event, "batch_id")
             require(batch not in batches, "duplicate GPU batch")

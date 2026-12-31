@@ -65,6 +65,7 @@ COMPONENT_CASES = {
             "Paimon filters physical INT64 decimals and retains residual NULL rows",
             "Paimon predicates only trust current INT64 statistics with type order",
             "Paimon trace appends only to regular files",
+            "Paimon scheduled RAW exposes exact reader rows once after decode",
             "Paimon budgets only translatable reader predicates before building device literals",
             "Paimon only reports capacity for valid pre-execution grants",
             "Paimon projected chunks stay between the leading magic and the serialized footer",

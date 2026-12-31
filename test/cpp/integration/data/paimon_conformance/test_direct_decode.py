@@ -118,6 +118,7 @@ def fixture(root, pid, history=False, mutate=None):
 
 
 def descriptor_events(events):
+    totals = {e["unit"]: e["rows"] for e in events if e["event"] == "consume"}
     events[0].update(
         handle_share=events[0]["snapshot_id"],
         scan_count=1,
@@ -139,6 +140,8 @@ def descriptor_events(events):
             )
             if event["file_index"] == event["first_file"]:
                 event.update(
+                    selected_rows=totals[event["unit"]],
+                    decoded_rows=totals[event["unit"]],
                     handle_share=events[0]["handle_share"],
                     group_row_groups=event["files"],
                 )
@@ -204,6 +207,8 @@ class DecodeTests(unittest.TestCase):
             (1, dict(snapshot_id=1)),
             (2, dict(scan_id=2)),
             (2, dict(accepted_files=1)),
+            (2, dict(selected_rows=3)),
+            (3, dict(decoded_rows=0)),
             (2, dict(prepare_task=99)),
             (2, dict(device_read_bytes=0)),
             (2, dict(query_id=9)),
@@ -236,6 +241,7 @@ class DecodeTests(unittest.TestCase):
             check_route(trace, receipts, root, 1, descriptor=True)
             for before, after in (
                 (b'"planned_files": 2', b'"planned_files": 1'),
+                (b'"decoded_rows": 4', b'"decoded_rows": 0'),
                 (b'"planned_splits": 1', b'"planned_splits": 2'),
                 (b'"sdk_plan_bytes": 1', b'"sdk_plan_bytes": 0'),
                 (b'"sdk_current_bytes": 0', b'"sdk_current_bytes": false'),
@@ -294,6 +300,11 @@ class DecodeTests(unittest.TestCase):
             (0, "partition_pruned_empty", True),
             (2, "partition", [{"field_id": 0, "value": 1}]),
             (2, "file_rows", 9),
+            (1, "selected_rows", 3),
+            (1, "decoded_rows", 4.0),
+            (2, "selected_rows", 4),
+            (2, "decoded_rows", 4),
+            (3, "selected_rows", 4),
             (1, "device_read_bytes", 0),
             (1, "device_read_bytes", False),
             (2, "device_read_bytes", 1),
@@ -311,13 +322,43 @@ class DecodeTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, field):
                     check_route(trace, receipts, root, 1, descriptor=True)
 
+    def test_descriptor_requires_both_group_totals(self):
+        root = Path("/warehouse")
+        for fields in (
+            ("selected_rows",),
+            ("decoded_rows",),
+            ("selected_rows", "decoded_rows"),
+        ):
+
+            def omit(events):
+                descriptor_events(events)
+                for field in fields:
+                    del events[1][field]
+
+            trace, _, receipts = fixture(root, 1, mutate=omit)
+            with self.subTest(fields=fields), self.assertRaisesRegex(
+                ValueError, "group totals"
+            ):
+                check_route(trace, receipts, root, 1, descriptor=True)
+
     def test_instrumented_trace_cannot_contradict_scan(self):
         root = Path("/warehouse")
+        check_run(
+            *fixture(
+                root, 1, mutate=lambda es: es[1].update(selected_rows=4, decoded_rows=4)
+            ),
+            root,
+            1,
+        )
         for index, changes in (
             (0, dict(scan_count=2)),
             (0, dict(partition_pruned_empty=True)),
             (0, dict(planned_files=0)),
             (1, dict(file_rows=999)),
+            (1, dict(selected_rows=4)),
+            (1, dict(decoded_rows=4)),
+            (1, dict(selected_rows=4, decoded_rows=0)),
+            (1, dict(selected_rows=3, decoded_rows=4)),
             (1, dict(device_read_bytes=0)),
         ):
             with self.subTest(changes=changes), self.assertRaises(ValueError):
@@ -513,6 +554,24 @@ class DecodeTests(unittest.TestCase):
             "after=1 gpu_task_starts=1", "after=2 gpu_task_starts=2"
         )
         check_run(trace, sdk, receipts, root, 1)
+
+        # Two leaders, consumed in reverse order. True compares equal to 1.
+        events = direct_decode.records(trace)
+        descriptor_events(events)
+
+        def verify():
+            raw = encode(events)
+            gpu = receipts["gpu"].replace(
+                f"trace_range=0,{len(trace)}", f"trace_range=0,{len(raw)}"
+            )
+            check_route(raw, {**receipts, "gpu": gpu}, root, 1, descriptor=True)
+
+        verify()
+        for field in ("selected_rows", "decoded_rows"):
+            events[2][field] = True
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, field):
+                verify()
+            events[2][field] = 1
 
     def test_torn_records_cannot_qualify(self):
         root = Path("/warehouse")
