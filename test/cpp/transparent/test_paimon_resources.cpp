@@ -589,9 +589,17 @@ TEST_CASE("Paimon MERGE admits whole splits by file demand and validates their r
       CHECK_FALSE(std::filesystem::exists(trace_file));
       CHECK(host_space->get_available_memory() == host_before);
     };
-    CHECK_THROWS_AS(run_prepare([&](size_t, uint64_t& share, uint64_t&) { share = 2 * count - 1; }),
-                    paimon_read_plan_declined);
-    check_clean();
+    // This synthetic plan has no SDK owner. A short handle share must never
+    // hide that error. The signed SQL tests exercise valid bound plans.
+    REQUIRE_FALSE(planned->owner);
+    for (auto available : {2 * count - 1, 2 * count}) {
+      CAPTURE(available);
+      CHECK_THROWS_MATCHES(
+        run_prepare([available](size_t, uint64_t& share, uint64_t&) { share = available; }),
+        std::invalid_argument,
+        Catch::Matchers::Message("Expected a bound Paimon scan plan"));
+      check_clean();
+    }
 
     auto const plenty = [&](size_t, uint64_t& share, uint64_t&) { share = 2 * count; };
     // Classification follows the producer's type, never a diagnostic string.

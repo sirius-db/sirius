@@ -2319,6 +2319,7 @@ TEST_CASE("Paimon native SQL requires the selected keyed reader before admission
   check("history", 4, nullptr, {{"3552389", "93107"}});
 #endif
 #ifdef SIRIUS_PAIMON_MOR
+  decline("mor", 2, true, {{"4", "407"}});
   // Even when no complete split fits, a bad SDK ordinal is a plan error.
   // Mutate only the private SDK-owned MergeReadInfo before publication.
   {
