@@ -926,6 +926,8 @@ std::unique_ptr<operator_data> run_next_join_task(
   REQUIRE(hint->hint == TaskCreationHint::READY);
   inputs.push_back(h.hash_join->get_next_task_input_data());
   REQUIRE(inputs.back() != nullptr);
+  // As the executor does: each task has an id of its own.
+  inputs.back()->set_delivery({.original_task_id = inputs.size(), .retry_count = 0});
   auto output = h.hash_join->execute(*inputs.back(), stream);
   allocator.reset_stream_reservation(stream);
   REQUIRE(output != nullptr);
@@ -1135,6 +1137,53 @@ TEST_CASE("hash_join kept build slices its kept rows by hash_partition_bytes",
   CHECK(kept == expected);
   // A join that keeps no row still returns one batch, with no rows.
   CHECK(batches.size() >= std::max<std::size_t>(1, expected.size() * sizeof(int32_t) / max_bytes));
+}
+
+// One probe batch can reach the join twice: both arms of a UNION ALL over one materialized CTE
+// forward the same batch. Each delivery is a probe task of the build, so the build's last step
+// waits for both and is then issued. Counted by the batch's id, the second looked like a retry
+// of the first and the last step was never issued.
+TEST_CASE("hash_join kept build counts a probe batch delivered twice as two probe tasks",
+          "[hash_join][build_probe][kept_build]")
+{
+  auto const join_type = GENERATE(duckdb::JoinType::RIGHT_SEMI, duckdb::JoinType::RIGHT_ANTI);
+  CAPTURE(join_type);
+  auto manager =
+    sirius::test::operator_utils::initialize_memory_manager(1, {.per_stream_tracking = false});
+  auto* space = manager->get_memory_space(Tier::GPU, 0);
+  REQUIRE(space != nullptr);
+  auto* allocator = space->get_memory_resource_as<reservation_aware_resource_adaptor>();
+  REQUIRE(allocator != nullptr);
+
+  auto h = make_reclaim_join_harness(join_type, sirius::config::DEFAULT_MAX_BUILD_HASH_TABLE_BYTES);
+  h->hash_join->set_kept_build_streaming(true);
+  auto const strategy = h->hash_join->get_partition_strategy(measured_build_sizing(1024));
+  REQUIRE(strategy.build_probe);
+  REQUIRE(strategy.num_partitions == 1);
+  h->hash_join->set_placement(std::make_shared<const partition_placement>(strategy.placement));
+
+  // Build keys 0 to 99; the probe has 1, 2 and 3.
+  h->hash_join->push_data_batch_partitioned(
+    "build", make_build_keys_batch(*space, 100, /*narrow=*/false), 0);
+  auto const probe = sirius::test::operator_utils::make_two_column_batch<int32_t, int32_t>(
+    *space, {1, 2, 3}, {10, 20, 30}, cudf::type_id::INT32, std::nullopt, cudf::type_id::INT32);
+  h->hash_join->push_data_batch_partitioned("default", probe, 0);
+  h->hash_join->push_data_batch_partitioned("default", probe, 0);
+  h->probe_src_pipeline->finished = true;
+  h->build_src_pipeline->finished = true;
+
+  std::vector<std::unique_ptr<operator_data>> inputs;
+  run_next_join_task(*h, *allocator, *space, inputs);  // builds, probes the first delivery
+  run_next_join_task(*h, *allocator, *space, inputs);  // probes the second
+  auto const output = run_next_join_task(*h, *allocator, *space, inputs);
+  CHECK(dynamic_cast<const hash_join_match_task_data*>(inputs.back().get()) != nullptr);
+  std::size_t kept = 0;
+  for (auto const& batch :
+       dynamic_cast<const pipelineable_operator_data&>(*output).get_data_batches()) {
+    kept += static_cast<std::size_t>(sirius::get_cudf_table_view(*batch).num_rows());
+  }
+  CHECK(kept == (join_type == duckdb::JoinType::RIGHT_SEMI ? 3u : 97u));
+  CHECK(h->hash_join->get_next_task_input_data() == nullptr);
 }
 
 // One creation pass issues a kept build's last step together with another slot's build, so that

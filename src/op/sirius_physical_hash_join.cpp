@@ -2812,7 +2812,7 @@ static constexpr std::size_t k_max_kept_build_pairs_per_probe_row = 8;
 std::unique_ptr<operator_data> sirius_physical_hash_join::execute_kept_build(
   std::vector<cucascade::read_only_data_batch> const& input_batches,
   per_partition_build_state& slot,
-  std::uint64_t probe_batch_id,
+  std::uint64_t probe_task_id,
   ::cuda::stream_ref stream)
 {
   auto make_output = [&](std::unique_ptr<cudf::table> table,
@@ -2952,7 +2952,7 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::execute_kept_build(
                             *input_batches[0].get_memory_space());
   // The last step runs on another stream once every probe task has completed.
   stream.sync();
-  _matches.complete_pair(join::join_side::build, build_id, probe_batch_id);
+  _matches.complete_pair(join::join_side::build, build_id, probe_task_id);
   // Nothing else polls this join once its probe pipeline has finished, so a probe task that ends
   // after that asks for a poll, which closes the build's record and issues its last step. If the
   // probe pipeline finishes later, its completion polls instead.
@@ -3603,10 +3603,16 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::execute(const operator
     }
     auto& slot = _partition_build_states[partition];
     if (kept_build_streaming()) {
-      // The id the probe batch was issued with, which a batch replacing it for a retry keeps.
+      // The probe task's identity, which a retry of the task keeps. Not the probe batch's id: one
+      // batch can reach the join in two tasks (both arms of a UNION ALL over one CTE), and each
+      // of them is a pair of the build. Without an executor the batch's id as issued stands in.
+      auto const* delivery  = input_data.delivery();
       auto const issued_ids = partitioned->original_batch_ids();
-      return execute_kept_build(
-        input_batches, slot, issued_ids.empty() ? 0 : issued_ids.front(), stream);
+      return execute_kept_build(input_batches,
+                                slot,
+                                delivery != nullptr ? delivery->original_task_id
+                                                    : (issued_ids.empty() ? 0 : issued_ids.front()),
+                                stream);
     }
 
     if (streams_right_join() && slot.unmatched_issued.load(std::memory_order_acquire)) {

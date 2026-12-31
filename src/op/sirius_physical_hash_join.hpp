@@ -923,11 +923,12 @@ class sirius_physical_hash_join : public sirius_physical_partition_consumer_oper
   bool _kept_build_streaming = false;
 
   /// Kept-build BUILD_PROBE task for one slot: build it (SCHEDULED), then mark the kept rows that
-  /// match the probe batch, whose id as issued is @p probe_batch_id.
+  /// match the probe batch. @p probe_task_id identifies this task among the build's probe tasks
+  /// and is the same when the task is retried.
   std::unique_ptr<operator_data> execute_kept_build(
     std::vector<cucascade::read_only_data_batch> const& input_batches,
     per_partition_build_state& slot,
-    std::uint64_t probe_batch_id,
+    std::uint64_t probe_task_id,
     ::cuda::stream_ref stream);
 
   /// Kept-build: once the probe pipeline has finished, tells `_matches` of every slot with no
