@@ -276,10 +276,9 @@ void require_safe_paimon_predicates(duckdb::ClientContext& context,
   if (statement) syntax.inspect(*statement);
   if (syntax.unknown || syntax.calls != syntax.scans || syntax.scans != scans)
     throw duckdb::InvalidInputException("Cannot verify Paimon predicates for an opaque scan");
-  if (syntax.has_not && syntax.has_and)
-    throw duckdb::InvalidInputException("Cannot verify Paimon pruning for a negated conjunction");
-  if (!syntax.aliases) return;
-  // A column alias by itself is harmless on a direct unfiltered read.
+  bool const possible_negation = syntax.has_not && syntax.has_and;
+  if (!syntax.aliases && !possible_negation) return;
+  // Neither aliases nor projected booleans prune a direct unfiltered read.
   if (statement && statement->type == duckdb::StatementType::SELECT_STATEMENT) {
     auto& node = *statement->Cast<duckdb::SelectStatement>().node;
     if (node.type == duckdb::QueryNodeType::SELECT_NODE) {
@@ -290,6 +289,8 @@ void require_safe_paimon_predicates(duckdb::ClientContext& context,
         return;
     }
   }
+  if (possible_negation)
+    throw duckdb::InvalidInputException("Cannot verify Paimon pruning for a negated conjunction");
   throw duckdb::InvalidInputException("Cannot verify Paimon pruning with column aliases");
 }
 

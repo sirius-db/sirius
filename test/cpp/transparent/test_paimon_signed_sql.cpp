@@ -651,6 +651,10 @@ TEST_CASE("Bound Paimon joins keep their original rows or fail before execution"
       "SELECT (NOT (id=1))::BIGINT AS flag" + source + ") WHERE id>0 AND id<10 ORDER BY id",
       {{"0"}, {"1"}, {"1"}},
       "flag");
+    fallback_rows(
+      "SELECT (id>0 AND id<10)::BIGINT + (NOT (id=1))::BIGINT AS flag" + source + ") ORDER BY id",
+      {{"1"}, {"2"}, {"2"}},
+      "flag");
     auto const risky = "SELECT amount" + same + " WHERE id=10";
     fixture.run_ok("SET gpu_execution=false");
     fixture.run_ok("PREPARE ins AS INSERT INTO sink " + risky);
