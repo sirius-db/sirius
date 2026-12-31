@@ -20,9 +20,15 @@ set_target_properties(
 add_executable(sirius_unittest ${TEST_SOURCES} src/sirius_extension_entry.cpp
                                test/cpp/utils/sirius_extension_loader.cpp)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND SIRIUS_ENABLE_PAIMON_SDK)
-  target_sources(
-    sirius_unittest PRIVATE test/cpp/integration/test_paimon_e2e.cpp
-                            test/cpp/scan/test_paimon_sdk_oracle.cpp)
+  target_sources(sirius_unittest
+                 PRIVATE test/cpp/integration/test_paimon_e2e.cpp)
+  # Only the planner probes for legacy SDKs. Standalone qualification uses the
+  # pinned descriptor SDK and must still build the oracle.
+  if(NOT DEFINED SIRIUS_PAIMON_SPLIT_DESCRIPTOR
+     OR SIRIUS_PAIMON_SPLIT_DESCRIPTOR)
+    target_sources(sirius_unittest
+                   PRIVATE test/cpp/scan/test_paimon_sdk_oracle.cpp)
+  endif()
   if(SIRIUS_PAIMON_SPLIT_DESCRIPTOR
      AND SIRIUS_PAIMON_NATIVE_SCAN
      AND SIRIUS_PAIMON_DV

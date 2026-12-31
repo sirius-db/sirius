@@ -177,6 +177,8 @@ The SDK supports its own `PAIMON_THIRDPARTY_MIRROR_URL` prefix for bundled
 dependencies. Keep its upstream checksum checks enabled. Both profiles build `sirius_unittest` with
 `SIRIUS_ENABLE_PAIMON_SDK=ON` and the same upstream Apache Paimon C++ SDK
 commit pinned by `PAIMON_REVISION` in the workflow.
+Planner builds with older SDKs that lack split descriptors omit the SDK
+oracle and cannot run this qualification suite.
 The GPU job verifies the archive, revisions and fixtures before discovery.
 For the bound-scan veto it runs the policy and signed SQL groups. Session
 routing adds checks for provider authentication, predicate safety and
