@@ -215,6 +215,11 @@ TEST_CASE("match tracker: misuse is an error", "[match_tracker]")
   CHECK_THROWS_AS(tracker.note_pair_issued(join_side::probe, 1, 0), std::logic_error);
   CHECK(tracker.complete_pair(join_side::probe, 1, 9));
   CHECK_THROWS_AS(tracker.complete_pair(join_side::probe, 1, 8), std::logic_error);
+
+  // A batch closed with two pairs and issued one cannot be closed at the pairs issued.
+  tracker.note_pair_issued(join_side::build, 5, 0);
+  CHECK_FALSE(tracker.close(join_side::build, 5, 0, 2));
+  CHECK_THROWS_AS(tracker.close_issued(join_side::build, 5, 0), std::logic_error);
 }
 
 // A kept build is one recorded build batch. Its pairs are its probe tasks, which are issued one

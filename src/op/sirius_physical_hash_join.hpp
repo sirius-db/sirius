@@ -499,10 +499,12 @@ class sirius_physical_hash_join : public sirius_physical_partition_consumer_oper
   }
 
   /// Whether an unmatched row of a recorded batch comes out with the other side's columns NULL
-  /// (LEFT, RIGHT, FULL OUTER) and not alone (ANTI, RIGHT_ANTI).
+  /// (LEFT, RIGHT, FULL OUTER). The other joins with a last step return their own rows alone
+  /// (ANTI, RIGHT_ANTI, RIGHT_SEMI).
   [[nodiscard]] bool pads_unmatched_rows() const
   {
-    return join_type != duckdb::JoinType::ANTI && join_type != duckdb::JoinType::RIGHT_ANTI;
+    return join_type == duckdb::JoinType::LEFT || join_type == duckdb::JoinType::RIGHT ||
+           join_type == duckdb::JoinType::OUTER;
   }
 
   /// Whether the pairs of a partition wait for its build side to be complete. A join that records

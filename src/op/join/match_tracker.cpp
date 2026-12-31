@@ -82,7 +82,8 @@ bool match_tracker::close_issued(join_side side, std::uint64_t batch_id, std::si
   std::lock_guard<std::mutex> lg(_mutex);
   key const batch{side, batch_id};
   auto& rec = record_of(batch, partition);
-  if (!rec.pairs) { rec.pairs = rec.issued; }
+  if (rec.pairs && *rec.pairs != rec.issued) { fail(batch_id, "changed its number of pairs"); }
+  rec.pairs = rec.issued;
   return queue_if_ready(batch, rec);
 }
 

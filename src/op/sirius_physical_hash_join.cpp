@@ -1558,6 +1558,10 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::get_next_task_input_da
 
   if (kept_build_streaming()) {
     if (auto emit = next_kept_build_emit_task()) { return emit; }
+    // A kept build has input until its last step is issued (all_ports_empty), so the task creator
+    // asks again while its build or probe tasks are in flight. Nothing to issue is the expected
+    // answer then.
+    if (_matches.unclaimed() != 0) { return nullptr; }
   }
 
   // A streamed RIGHT join has input until its emit tasks have run (all_ports_empty), so the task
