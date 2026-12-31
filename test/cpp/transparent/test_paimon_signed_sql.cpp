@@ -647,6 +647,10 @@ TEST_CASE("Bound Paimon joins keep their original rows or fail before execution"
   {
     sirius::test::disabled_optimizers_guard no_hooks{con, "extension"};
     fallback_rows(scan(1), {{"1"}, {"1"}});
+    fallback_rows(
+      "SELECT (NOT (id=1))::BIGINT AS flag" + source + ") WHERE id>0 AND id<10 ORDER BY id",
+      {{"0"}, {"1"}, {"1"}},
+      "flag");
     auto const risky = "SELECT amount" + same + " WHERE id=10";
     fixture.run_ok("SET gpu_execution=false");
     fixture.run_ok("PREPARE ins AS INSERT INTO sink " + risky);
@@ -2311,6 +2315,51 @@ TEST_CASE("Paimon native SQL requires the selected keyed reader before admission
   check("history", 4, nullptr, {{"3552389", "93107"}});
 #endif
 #ifdef SIRIUS_PAIMON_MOR
+  // Even when no complete split fits, a bad SDK ordinal is a plan error.
+  // Mutate only the private SDK-owned MergeReadInfo before publication.
+  {
+    fixture.run_ok("SET enable_duckdb_fallback=true");
+    bool corrupted = false;
+    sirius::planner::testing::scoped_paimon_prepare_hooks corrupt(
+      *con.context,
+      {},
+      [](size_t, uint64_t& handles, uint64_t&) { handles = 1; },
+      {},
+      UINT64_MAX,
+      {},
+      [&](auto const&, auto const& plan) {
+        for (size_t i = plan.raw_splits.size(); i > 0; --i) {
+          auto const* descriptor = plan.descriptor(i - 1);
+          auto const* info       = descriptor ? descriptor->GetMergeReadInfo() : nullptr;
+          if (!info || info->sections.empty()) continue;
+          auto const& runs = info->sections.back().sorted_runs;
+          if (runs.size() < 2 || runs.front().file_indices.empty() ||
+              runs.back().file_indices.empty())
+            continue;
+          auto& indices = const_cast<paimon::MergeReadInfo&>(*info)
+                            .sections.back()
+                            .sorted_runs.back()
+                            .file_indices;
+          indices.front() = runs.front().file_indices.front();
+          corrupted       = true;
+          return;
+        }
+      });
+    auto const before = ctx->get_transparent_execution_stats();
+    auto result       = con.Query(keyed_sql(fs::path(root) / "mor", 2));
+    REQUIRE(corrupted);
+    REQUIRE(result);
+    REQUIRE(result->HasError());
+    CHECK(result->GetError().find("Repeated Paimon merge input") != std::string::npos);
+    CHECK(result->RowCount() == 0);
+    auto const after = ctx->get_transparent_execution_stats();
+    CHECK(after.executions == before.executions);
+    CHECK(after.fallbacks == before.fallbacks);
+    CHECK(after.fallback_replans == before.fallback_replans);
+    CHECK(after.runtime_fallbacks == before.runtime_fallbacks);
+    CHECK(ctx->admission_counts().active_queries == 0);
+    CHECK(ctx->get_scan_manager().num_active_queries() == 0);
+  }
   for (bool by_handles : {true, false}) {
     decline("mor", 1, by_handles, {{"1", "107"}, {"2", "207"}, {"3", "307"}});
     check("mor", 1, nullptr, {{"1", "107"}, {"2", "207"}, {"3", "307"}});

@@ -185,14 +185,13 @@ struct paimon_syntax {
             unknown = true;
         }
       }
-      // SELECT aliases can move an AND under a NOT during binding.
-      // Once the scan is opaque their original locations prove nothing.
       has_not |= expr->GetExpressionType() == ExpressionType::OPERATOR_NOT;
-      // DuckDB expands BETWEEN into an AND of two comparisons at bind time.
-      // Include every negated or aliased BETWEEN before binding.
-      has_and |= expr->GetExpressionType() == ExpressionType::CONJUNCTION_AND ||
-                 (!positive_filter && expr->GetExpressionClass() == ExpressionClass::BETWEEN);
       positive_filter &= expr->GetExpressionType() != ExpressionType::OPERATOR_NOT;
+      // BETWEEN binds as a conjunction. Neither form in a positive WHERE
+      // can be moved under a separate SELECT NOT by alias expansion.
+      has_and |=
+        !positive_filter && (expr->GetExpressionType() == ExpressionType::CONJUNCTION_AND ||
+                             expr->GetExpressionClass() == ExpressionClass::BETWEEN);
       ParsedExpressionIterator::EnumerateChildren(
         *expr, [&](unique_ptr<ParsedExpression>& child) { self(self, child, positive_filter); });
     };

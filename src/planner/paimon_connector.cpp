@@ -669,25 +669,21 @@ std::optional<sm::preparation_request> prepare(op::sirius_physical_table_scan& s
       auto& limits = data.group_limits;
       if (hooks && hooks->limits)
         hooks->limits(data.slot, limits.handle_share, limits.compressed_bytes);
-      auto const merge = data.route == paimon_split_decision::merge;
+      auto const merge   = data.route == paimon_split_decision::merge;
+      bool short_handles = false;
       if (merge && !plan->partition_pruned_empty) {
-        // admit_paimon_query (source_handles) guarantees max_live_groups >= 1.
         if (!data.max_live_groups) throw std::logic_error("Missing Paimon live group share");
-        // A merge split wider than the file-handle share or whole-split capacity
-        // can never run natively. Decline before execution so the original bound
-        // DuckDB plan can run when fallback is enabled.
-        try {
-          limits.files = merge_width(*plan, limits.handle_share);
-        } catch (paimon_capacity_error const& error) {
-          throw paimon_read_plan_declined(error.what());
+        limits.files  = merge_width(*plan);
+        short_handles = limits.files > limits.handle_share / 2;
+        if (!short_handles) {
+          auto const share =
+            paimon_resources::file_budget{data.max_live_groups, limits.handle_share}.for_merge(
+              limits.files);
+          data.max_live_groups = share.live_groups;
+          limits.handle_share  = share.handles;
+          limits.preparation_depth =
+            std::min({limits.preparation_depth, share.live_groups, plan->raw_splits.size()});
         }
-        auto const share =
-          paimon_resources::file_budget{data.max_live_groups, limits.handle_share}.for_merge(
-            limits.files);
-        data.max_live_groups = share.live_groups;
-        limits.handle_share  = share.handles;
-        limits.preparation_depth =
-          std::min({limits.preparation_depth, share.live_groups, plan->raw_splits.size()});
       }
       size_t files = 0;
       for (auto const& split : plan->splits)
@@ -761,6 +757,10 @@ std::optional<sm::preparation_request> prepare(op::sirius_physical_table_scan& s
             // RAW and DV may retain packed inputs. The budget checks every
             // charge against the peak reserved for this slot.
             if (merge && !resident) throw std::logic_error("Missing Paimon merge layout charge");
+            // Let the decoder validate every SDK layout under its resident grant
+            // before a handle shortage can allow replay. No group is registered yet.
+            if (short_handles)
+              throw paimon_read_plan_declined("Paimon MERGE exceeds file handle share");
             register_sql_plan(
               *data.budget,
               data.slot,

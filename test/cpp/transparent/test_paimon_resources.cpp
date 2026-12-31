@@ -419,22 +419,23 @@ TEST_CASE("Paimon MERGE admits whole splits by file demand and validates their r
     REQUIRE(fd.independent.handles >= 2);
     return fd.merge.handles;
   };
-  CHECK_THROWS_AS(merge_width(plan, handles(enough - 1)), sirius::op::scan::paimon_capacity_error);
+  CHECK(merge_width(plan) > handles(enough - 1) / 2);
+  CHECK(merge_width(plan) == handles(enough) / 2);
   plan.raw_splits.push_back(nullptr);
-  CHECK_THROWS_AS(merge_width(plan, handles(enough - 1)), std::invalid_argument);
+  CHECK_THROWS_AS(merge_width(plan), std::invalid_argument);
   plan.raw_splits.pop_back();
   auto reject_changed = [&](auto mutate) {
     auto changed = std::make_shared<append_split>(*split);
     mutate(*changed);
     plan.raw_splits.back() = std::move(changed);
-    CHECK_THROWS_AS(merge_width(plan, handles(enough - 1)), std::invalid_argument);
+    CHECK_THROWS_AS(merge_width(plan), std::invalid_argument);
     plan.raw_splits.back() = split;
   };
   reject_changed([](auto& s) { ++s.snapshot_id; });
   reject_changed([](auto& s) { ++s.schema_id; });
   reject_changed([](auto& s) { ++s.split_index; });
   reject_changed([](auto& s) { s.admission = append_split::eligibility::raw_dv; });
-  limits.files = merge_width(plan, handles(enough));
+  limits.files = merge_width(plan);
   REQUIRE(limits.files == count);
   for (auto queries : {1U, 2U}) {
     for (auto scans : {1U, 2U}) {
@@ -725,9 +726,10 @@ TEST_CASE("Paimon dynamic SDK shares protect input progress across preparation w
 TEST_CASE("Paimon dynamic planning slot follows the last HOST reservation owner",
           "[transparent][policy][paimon_sql_policy]")
 {
-  namespace sm    = sirius::scan_manager;
   using admission = sirius::exec::query_admission;
   admission queue;
+#ifdef SIRIUS_PAIMON_NATIVE_SCAN
+  namespace sm = sirius::scan_manager;
   sm::test::test_reservation_provider provider;
   auto const host = sm::memory_space_id{cucascade::memory::Tier::HOST, 0};
   std::vector<sm::scan_envelope> scans{{{}, {provider.grant_bytes}, true}, {{}, {0}, true}};
@@ -755,6 +757,7 @@ TEST_CASE("Paimon dynamic planning slot follows the last HOST reservation owner"
   CHECK(provider.outstanding() == 0);
   CHECK(queue.snapshot().active_queries == 0);
   CHECK(queue.snapshot().completed_queries == 1);
+#endif
   {
     admission grant_queue;
     auto held         = queue.acquire(admission::access::query, [] {});

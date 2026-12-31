@@ -25,10 +25,9 @@ inline constexpr op::scan::paimon_parquet::group_limits merge_limits{
 
 // A split cannot be divided. The decoder checks the actual nonempty runs
 // against that split's files and charges the complete layout and workspace.
-inline size_t merge_width(op::scan::paimon_append_plan const& plan, uint64_t handles)
+inline size_t merge_width(op::scan::paimon_append_plan const& plan)
 {
   size_t widest = 0;
-  // Inspect the entire inventory before turning a width refusal into replay.
   for (size_t i = 0; i < plan.raw_splits.size(); ++i) {
     auto const& split = plan.raw_splits[i];
     if (!split || split->files.empty()) throw std::invalid_argument("Missing Paimon MERGE files");
@@ -39,8 +38,6 @@ inline size_t merge_width(op::scan::paimon_append_plan const& plan, uint64_t han
     widest = std::max(widest, split->files.size());
   }
   if (!widest) throw std::invalid_argument("Missing Paimon MERGE split");
-  if (widest > handles / 2)
-    throw op::scan::paimon_capacity_error("Paimon MERGE exceeds file handle share");
   return widest;
 }
 #endif
