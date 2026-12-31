@@ -353,7 +353,13 @@ std::vector<paimon_plan_field> bind_fields(paimon_read_metadata const& m,
   }
   for (auto const& name : profile.partition_keys) {
     auto it = std::find_if(all.begin(), all.end(), [&](auto const& f) { return f.name == name; });
-    require(it != all.end() && it->type == "BIGINT" && name.find_first_of("/=") == name.npos,
+    // Bucket validation below uses literal key=value paths. Exclude keys that
+    // Paimon's PartitionPathUtils would escape before comparing physical paths.
+    auto const escaped = std::any_of(name.begin(), name.end(), [](unsigned char c) {
+      return c < ' ' || c == 0x7f ||
+             std::string_view{R"("#%'*/:=?\{}[]^)"}.find(c) != std::string_view::npos;
+    });
+    require(it != all.end() && it->type == "BIGINT" && !escaped,
             "Unsupported Paimon partition key");
     profile.partitions.push_back(it->id);
   }
@@ -1613,6 +1619,7 @@ std::shared_ptr<paimon_append_plan const> plan_paimon_append(paimon_read_metadat
   if (owner->has_index) pool->limit_sdk(limit, retained.bytes);
   if (!owner->has_index && env.shrink_pool) {
     env.shrink_pool(limit - filter_room);
+    check_paimon_stop(stop);
   } else {
     owner->dv_capacity = owner->has_index ? unused : (shrunk ? 0 : filter_room);
   }

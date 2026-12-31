@@ -833,6 +833,19 @@ TEST_CASE("Paimon checks empty bindings and rejects unsupported inputs before ad
   multi.partition_equals = {{2, 0}, {3, 20}};
   CHECK(classify_paimon_read(multi, {2}) == paimon_split_decision::raw);
   CHECK(classify_paimon_read(multi, {1, 0}) == paimon_split_decision::raw);
+  for (auto key : {R"("p#x")", R"("q%2F")", R"("q\u001f")", R"("q\u007f")"}) {
+    CAPTURE(key);
+    auto escaped = multi;
+    for (int i = 0; i < 2; ++i) {
+      auto pos = escaped.schema_json.find(R"("q")");
+      REQUIRE(pos != std::string::npos);
+      escaped.schema_json.replace(pos, 3, key);
+    }
+    refuses(
+      paimon_refusal::unsupported,
+      [&] { classify_paimon_read(escaped, {1, 0}); },
+      "Unsupported Paimon partition key");
+  }
   multi.partition_equals.emplace(1, 5);
   refuses(paimon_refusal::unsupported, [&] { classify_paimon_read(multi, {2}); });
   CHECK(classify() == paimon_split_decision::raw_dv);

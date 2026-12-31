@@ -231,6 +231,24 @@ TEST_CASE("Paimon retires the filesystem before modules on every planning exit",
     planner reopened;
     REQUIRE(reopened.run()->snapshot_id == 2);
   }
+  SECTION("stop during final pool shrink prevents plan publication")
+  {
+    bool const fail = GENERATE(false, true);
+    CAPTURE(fail);
+    p.env.shrink_pool = [&](uint64_t) {
+      obs.stop.request_stop();
+      if (fail) throw std::runtime_error("pool shrink failed");
+    };
+    if (fail) {
+      REQUIRE_THROWS_WITH(run(), Catch::Matchers::ContainsSubstring("pool shrink failed"));
+    } else {
+      REQUIRE_THROWS_AS(run(), sirius::query_interrupted);
+    }
+    CHECK(obs.stop.stop_requested());
+    CHECK(p.retained.expired());
+    planner reopened;
+    REQUIRE(reopened.run()->snapshot_id == 2);
+  }
   SECTION("SDK cancellation without a statement stop remains a read failure")
   {
     obs.point = stop_at::sdk_cancelled;
@@ -1295,7 +1313,6 @@ TEST_CASE("Paimon SDK predicate pushdown validates filters and binds per-file de
     for (auto const& file : files)
       CHECK_FALSE(file.pushdown_filter);
     CHECK_FALSE(plan->partition_pruned_empty);
-    return;
   }
   SECTION("valid and invalid leaf predicates")
   {
