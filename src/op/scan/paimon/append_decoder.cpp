@@ -288,7 +288,10 @@ std::unordered_map<int32_t, size_t> build_physical_chunk_map(pq::FileMetaData co
     for (auto const& m : f.mapping)
       if (auto const* writer = std::get_if<field>(&m.from)) register_col(m.target.id, writer->name);
   } else {
-    for (auto const& col : split.fields)
+    // Unmapped splits place partition keys last. Their values come from
+    // the descriptor, even if the writer stored columns with those names.
+    auto const data_fields = split.fields.size() - split.partition.size();
+    for (auto const& col : std::span{split.fields}.first(data_fields))
       register_col(col.id, col.name);
   }
   return out;

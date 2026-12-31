@@ -188,9 +188,10 @@ inline void validate(append_split const& split,
         throw std::invalid_argument("Inconsistent Paimon mapped field");
     }
     if (f.schema_id < 0 || f.schema_id > split.schema_id ||
-        (f.schema_id != split.schema_id && !split.mapped_append()) || f.row_count <= 0 ||
-        f.file_size <= 12 || !f.path.starts_with('/') || f.path.find('\0') != std::string::npos ||
-        !paths.insert(f.path).second)
+        (f.schema_id != split.schema_id &&
+         (!split.mapped_append() || split.binding != append_split::mapping::field_ids)) ||
+        f.row_count <= 0 || f.file_size <= 12 || !f.path.starts_with('/') ||
+        f.path.find('\0') != std::string::npos || !paths.insert(f.path).second)
       throw std::invalid_argument("Unsupported Paimon append file");
   }
 }

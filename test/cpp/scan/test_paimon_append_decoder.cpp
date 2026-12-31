@@ -1142,21 +1142,42 @@ TEST_CASE("Partition columns may be stored or omitted but never decoded as data"
   split.projection_count = 2;
   split.fields.push_back({5, "unused", 0, 0, true});
   auto check_data_only = [&] {
-    auto group          = f.open(0);
+    auto group = f.open(0);
+    REQUIRE(group->selected_rows == 4);
     auto const& columns = group->sources.at(0).metadata->row_groups.at(0).columns;
     REQUIRE(group->projected_chunks == uint64_t(columns.at(0).meta_data.total_uncompressed_size +
                                                 columns.at(2).meta_data.total_uncompressed_size));
   };
-  SECTION("stored")
+  using op   = filter_node::op;
+  auto& hint = split.files.front().pushdown_filter;
+  SECTION("stored values are not the partition constant")
   {
+    // The file stores 0..3 in unused, but the descriptor supplies 10.
     split.partition = {{5, 10}};
+    hint            = filter_node{op::equal, 5, {{filter_literal::kind::bigint, 10}}, {}};
+    check_data_only();
+  }
+  SECTION("a stored non-null column cannot rule out a NULL partition in OR")
+  {
+    split.partition = {{5, std::nullopt}};
+    filter_node null_partition{op::is_null, 5, {}, {}};
+    filter_node absent_key{op::equal, 41, {{filter_literal::kind::bigint, 10}}, {}};
+    hint = filter_node{op::or_op, -1, {}, {null_partition, absent_key}};
     check_data_only();
   }
   SECTION("omitted")
   {
     split.fields.push_back({6, "p", 0, 0, true});
     split.partition = {{6, std::nullopt}};
+    hint            = filter_node{op::is_null, 6, {}, {}};
     check_data_only();
+  }
+  SECTION("unprojected data columns still prune")
+  {
+    split.fields.push_back({6, "p", 0, 0, true});
+    split.partition = {{6, std::nullopt}};
+    hint            = filter_node{op::equal, 5, {{filter_literal::kind::bigint, 10}}, {}};
+    REQUIRE(f.open(0)->selected_rows == 0);
   }
   SECTION("stored with wrong ID")
   {

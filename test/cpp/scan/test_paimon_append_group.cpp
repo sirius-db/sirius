@@ -77,7 +77,7 @@ TEST_CASE("Paimon admission separates historical schemas with equal projections"
   REQUIRE(next_group(std::span{s.files}.subspan(1), 1, limits).files == 2);
 }
 
-TEST_CASE("Paimon admission rejects swapped writer names only within the same schema",
+TEST_CASE("Paimon admission requires field IDs for historical writer mappings",
           "[scan][paimon_append][paimon_append_host][paimon_input_validation]")
 {
   auto s    = example();
@@ -94,6 +94,8 @@ TEST_CASE("Paimon admission rejects swapped writer names only within the same sc
   CHECK_THROWS_AS(validate(s), std::invalid_argument);
   --last.schema_id;
   CHECK_NOTHROW(validate(s));
+  s.binding = append_split::mapping::same_schema_names;
+  CHECK_THROWS_AS(validate(s), std::invalid_argument);
 }
 
 TEST_CASE("Paimon admission validates every branch before row group pruning",
