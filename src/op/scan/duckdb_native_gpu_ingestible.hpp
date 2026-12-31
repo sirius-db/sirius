@@ -120,15 +120,24 @@ class native_mask_capacity {
   {
   }
 
-  void add(std::size_t rows, bool has_mask);
+  /// Supply the original range ID only if that range drains in order without interleaving.
+  void add(std::size_t rows, bool has_mask, std::optional<std::size_t> range = std::nullopt);
   [[nodiscard]] std::size_t words() const;
 
  private:
+  [[nodiscard]] std::size_t masked_words() const;
+
   duckdb_native_ingestible_table_info const& _info;
   std::size_t _batch_bytes;
   std::optional<std::size_t> _batch_words;
   std::size_t _all_words    = 0;
-  std::size_t _masked_words = 0;
+  std::size_t _closed_words = 0;
+
+  std::optional<std::size_t> _range;
+  std::size_t _first_charge = 0;
+  std::size_t _first_end    = 0;
+  std::size_t _per_group    = 0;
+  std::size_t _edges        = 0;
 };
 
 }  // namespace detail
@@ -229,11 +238,15 @@ class duckdb_native_gpu_ingestible : public op::scan::gpu_ingestible {
 
   void ensure_metadata_prepared() override;
 
+  /// Contiguous ranges may arrive out of order, but each drains before the next starts.
+  enum class range_delivery { unrestricted, contiguous };
+
   /// Capture on the query thread, once per disk scan, outside the reusable metadata walk.
   void bind_disk_visibility(batch_coalescer& target,
                             std::uint64_t query,
                             std::size_t op,
-                            std::function<void()> const& check_running) const;
+                            std::function<void()> const& check_running,
+                            range_delivery delivery = range_delivery::unrestricted) const;
 
   void check_disk_binding(batch_coalescer const& target,
                           std::uint64_t query,

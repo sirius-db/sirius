@@ -124,7 +124,8 @@ struct disk_scan_visibility {
   std::uint64_t checkpoint;
   duckdb::SingleFileBlockManager const* manager;
   std::vector<group> groups;
-  std::size_t pending = 0;
+  std::size_t pending          = 0;
+  std::size_t masked_remaining = 0;  // Includes groups received but not yet emitted.
   native_mask_arena output{};
 
   group& inspect(duckdb_native_scan_info const& input, std::size_t pos)
@@ -156,7 +157,10 @@ struct disk_scan_visibility {
     split.visibility.emplace(duckdb_native_scan_info::disk_visibility{
       query, op, contract, checkpoint, result.rows, std::move(result.mask)});
     for (auto const& rg : split.row_groups) {
-      groups[rg.row_group_index].mask.reset();
+      auto& mask = groups[rg.row_group_index].mask;
+      // Published slices retain their own references. Clean batches need no arena.
+      if (mask->has_mask() && --masked_remaining == 0) output = {};
+      mask.reset();
     }
   }
 };
@@ -345,7 +349,9 @@ class duckdb_native_batch_coalescer : public batch_coalescer {
 
 }  // namespace
 
-void detail::native_mask_capacity::add(std::size_t rows, bool has_mask)
+void detail::native_mask_capacity::add(std::size_t rows,
+                                       bool has_mask,
+                                       std::optional<std::size_t> range)
 {
   // Individually rounded group lengths bound every partition and ordering.
   auto const group_words = detail::mask_word_count(rows);
@@ -357,12 +363,32 @@ void detail::native_mask_capacity::add(std::size_t rows, bool has_mask)
   // Each masked batch contains a distinct masked group. Charge it for a full
   // batch including visible neighbors, or for the group itself if oversized.
   if (!_batch_words) _batch_words = native_batch_mask_words(_info, _batch_bytes);
-  _masked_words = memory::saturating_add(_masked_words, std::max(group_words, *_batch_words));
+  auto const charge = std::max(group_words, *_batch_words);
+  if (!range || range != _range) {
+    _closed_words = masked_words();
+    _range        = range;
+    _first_charge = charge;
+    _first_end    = _all_words;
+    _per_group    = charge;
+    _edges        = charge;
+    return;
+  }
+
+  // Pay full batches for the first and last masked groups. Any masked batch
+  // missing both must lie entirely between them, including its clean neighbors.
+  auto const interior = _all_words - group_words - _first_end;
+  _edges     = memory::saturating_add(memory::saturating_add(_first_charge, interior), charge);
+  _per_group = memory::saturating_add(_per_group, charge);
+}
+
+std::size_t detail::native_mask_capacity::masked_words() const
+{
+  return memory::saturating_add(_closed_words, std::min(_per_group, _edges));
 }
 
 std::size_t detail::native_mask_capacity::words() const
 {
-  return std::min(_all_words, _masked_words);
+  return std::min(_all_words, masked_words());
 }
 
 //===----------------------------------------------------------------------===//
@@ -556,7 +582,8 @@ void duckdb_native_gpu_ingestible::bind_disk_visibility(
   batch_coalescer& target,
   std::uint64_t query,
   std::size_t op,
-  std::function<void()> const& check_running) const
+  std::function<void()> const& check_running,
+  range_delivery delivery) const
 {
   auto& coalescer = dynamic_cast<duckdb_native_batch_coalescer&>(target);
   auto& context   = *_info->context;
@@ -578,10 +605,12 @@ void duckdb_native_gpu_ingestible::bind_disk_visibility(
     if (!active || sirius::value_of(*active) != query ||
         !runtime->get_scan_manager().holds_checkpoint_key(*active, database))
       throw std::logic_error("native visibility requires this query's checkpoint key");
-    if (_block_manager->GetCheckpointIteration() != _checkpoint_iteration)
+    if (_block_manager->GetCheckpointIteration() != _checkpoint_iteration) {
+      runtime->record_checkpoint_revalidation_failure();
       throw transparent::classified_execution_error(
         transparent::late_failure_cause::checkpoint_revalidation,
         "native checkpoint changed during visibility capture");
+    }
   };
   check_window();
   auto const view = duckdb::DuckTransaction::Get(context, database).GetSnapshotView();
@@ -618,7 +647,12 @@ void duckdb_native_gpu_ingestible::bind_disk_visibility(
     if (!g.rows) continue;
     g.mask = capture_native_group_mask(context, refs[i], snapshot, i, g.start, g.rows);
     ++state.pending;
-    capacity.add(g.rows, g.mask->has_mask());
+    std::optional<std::size_t> range;
+    if (g.mask->has_mask()) {
+      ++state.masked_remaining;
+      if (delivery == range_delivery::contiguous) range = i / _chunk_row_groups;
+    }
+    capacity.add(g.rows, g.mask->has_mask(), range);
   }
   state.output = allocate_native_words(context, capacity.words());
 

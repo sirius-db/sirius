@@ -98,6 +98,7 @@
 #include <optional>
 #include <stdexcept>
 #include <thread>
+#include <typeinfo>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -1906,8 +1907,14 @@ void sirius_scan_manager::prepare_for_query(
     if (native) {
       pause_native_with_key_for_testing();
       if (!slot || !slot->coalescer) throw std::logic_error("native scan slot missing");
+      // The coordinator drains one active_result per source before taking another.
+      // Only the built-in provider guarantees one complete physical range per result.
+      using source   = op::scan::duckdb_native_gpu_ingestible;
+      using delivery = source::range_delivery;
+      auto const order =
+        typeid(*native) == typeid(source) ? delivery::contiguous : delivery::unrestricted;
       native->bind_disk_visibility(
-        *slot->coalescer, sirius::value_of(query_id), slot->op_id, check_running);
+        *slot->coalescer, sirius::value_of(query_id), slot->op_id, check_running, order);
     }
     auto provider = std::make_unique<split_provider>(
       op->get_ingestible(),
@@ -4550,8 +4557,8 @@ std::optional<sirius_scan_manager::cached_assignment> sirius_scan_manager::try_m
         op->get_operator_id());
       continue;
     }
-    // After identity, serviceability, and native-type checks, an MVCC pin must serve from cache.
-    // The disk path is MVCC-blind under checkpoint suppression, so later failures are errors.
+    // Once an MVCC pin passes the identity, serviceability and type checks, propagate
+    // cache errors. Falling back to disk here would bypass insert-delta handling.
     bool const mvcc_strict = entry.mvcc != nullptr;
     try {
       // Serve cached columns in the ingestible's materialized (disk-decode) order rather

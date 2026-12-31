@@ -701,7 +701,7 @@ Before decode, the scan walks DuckDB's storage metadata to learn, per row group,
 
 Runs once during execution preparation under a shared checkpoint lease. This work stays on the query thread because `ClientContext`/`LocalStorage` are not thread-safe:
 
-- Reads `PartitionStatistics` for every row group (the source of each row group's absolute first-row index and row count, used both for rowid synthesis and decoded-byte budgeting).
+- Uses each row group's physical start and length for rowid synthesis and decoded-byte budgeting. The metadata cache captures both from the live row groups. When bypassing the cache, the walk checks the start in `PartitionStatistics` against the row group and reads the physical length from the group itself. Partition counts can exclude deleted rows that still occupy storage.
 - Gates the projected types: an exhaustive type switch refuses 128-bit and nested types up front — except fixed-size `ARRAY` with a supported fixed-width element, which is admitted and decodes as cuDF `LIST` — so an unsupported projection becomes a clean CPU fallback before any per-segment IO.
 - Marks row groups that pushed-down filter statistics prove empty (see **Row Group Pruning**).
 

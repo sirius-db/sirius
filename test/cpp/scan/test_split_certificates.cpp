@@ -25,6 +25,7 @@
 #include "op/scan/table_scan/bound_read_view.hpp"
 #include "op/scan/table_scan/scan_contract.hpp"
 #include "planner/connector_registry.hpp"
+#include "scan_manager/preparation_fixture.hpp"
 #include "sirius_context.hpp"
 #include "test_utils.hpp"
 #include "transparent/read_view_registry.hpp"
@@ -44,6 +45,7 @@
 #include <utils/gpu_execution_fixture.hpp>
 #include <utils/local_ioctx.hpp>
 #include <utils/parquet_fixture_utils.hpp>
+#include <utils/scoped_sirius_setting.hpp>
 
 #include <chrono>
 #include <cstdint>
@@ -53,6 +55,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <type_traits>
 #include <utility>
@@ -121,7 +124,8 @@ std::unique_ptr<duckdb_native_ingestible_table_info> native_info(native_database
   auto& schema = catalog.GetSchema(transaction, "main");
   auto entry   = schema.GetEntry(transaction, duckdb::CatalogType::TABLE_ENTRY, "items");
   REQUIRE(entry);
-  auto& storage = entry->Cast<duckdb::DuckTableEntry>().GetStorage();
+  auto& table   = entry->Cast<duckdb::DuckTableEntry>();
+  auto& storage = table.GetStorage();
   fixture.lease(storage.GetAttached());
 
   auto info          = std::make_unique<duckdb_native_ingestible_table_info>();
@@ -140,6 +144,7 @@ std::unique_ptr<duckdb_native_ingestible_table_info> native_info(native_database
   info->returned_types.push_back(type);
   info->output_types.push_back(type);
   info->projected_output_count = 1;
+  info->table_identity         = {table.oid, storage.GetRowGroupCollection()};
   if (all_pruned) {
     info->table_filters = duckdb::make_uniq<duckdb::TableFilterSet>();
     info->table_filters->PushFilter(
@@ -916,7 +921,7 @@ TEST_CASE("Native decode rejects metadata from an earlier checkpoint",
   exec_ok(con, "CREATE TABLE items AS SELECT range::INTEGER AS id FROM range(100)");
   exec_ok(con, "CHECKPOINT");
   auto info       = native_info(fixture, 62);
-  auto* database  = &info->storage->GetAttached();
+  auto* storage   = info->storage;
   auto ingestible = make_ingestible(std::move(info));
   auto ioctx      = sirius::test::make_test_local_ioctx();
   auto provider   = ingestible->next_split_provider(
@@ -933,20 +938,280 @@ TEST_CASE("Native decode rejects metadata from an earlier checkpoint",
   exec_ok(con, "INSERT INTO items VALUES (100)");
   exec_ok(con, "CHECKPOINT");
   exec_ok(con, "BEGIN");
-  fixture.lease(*database);
-  auto context = sirius::test::get_registered_sirius_context(con);
+  auto current = native_info(fixture, 62);
+  REQUIRE(current->storage == storage);
+  auto context       = sirius::test::get_registered_sirius_context(con);
+  auto coalescer     = ingestible->create_batch_coalescer();
+  auto const query   = sirius::value_of(fixture.window->query_id());
+  auto const initial = context->get_transparent_execution_stats();
+  try {
+    ingestible->bind_disk_visibility(*coalescer, query, 7, [] {});
+    FAIL("expected stale visibility binding to fail");
+  } catch (sirius::transparent::classified_execution_error const& error) {
+    CHECK(error.cause == sirius::transparent::late_failure_cause::checkpoint_revalidation);
+    CHECK(std::string(error.what()) == "native checkpoint changed during visibility capture");
+  }
+  auto const before = context->get_transparent_execution_stats();
+  CHECK(before.checkpoint_revalidation_failures == initial.checkpoint_revalidation_failures + 1);
+  CHECK(before.certificate_mismatches == initial.certificate_mismatches);
   auto* space =
     sirius::scan_test_utils::get_space(context->get_memory_manager(), cucascade::memory::Tier::GPU);
   REQUIRE(space);
   rmm::cuda_stream stream;
   scan_operator_input input(std::move(split));
   input.gpu_memory_space = space;
-  auto const before      = context->get_transparent_execution_stats();
   REQUIRE_THROWS_WITH(ingestible->materialize_table(input, stream),
                       "duckdb-native checkpoint iteration changed before metadata materialization");
   auto const after = context->get_transparent_execution_stats();
   CHECK(after.checkpoint_revalidation_failures == before.checkpoint_revalidation_failures + 1);
   CHECK(after.certificate_mismatches == before.certificate_mismatches);
+  std::move(*fixture.window).finish();
+  fixture.window.reset();
+  exec_ok(con, "ROLLBACK");
+}
+
+TEST_CASE("Native delete masks follow range order and release unused storage",
+          "[scan][integration][native_mvcc_delete][native_mask_ranges]")
+{
+  constexpr std::size_t group_rows    = 122880;
+  constexpr std::size_t rows          = 16 * group_rows - 1;
+  constexpr scan_contract_id contract = 61;
+  constexpr std::size_t op            = 7;
+  native_database fixture;
+  auto& con = *fixture.connection;
+  std::vector<bool> visible(rows);
+  {
+    sirius::test::scoped_sirius_setting cpu(con, "gpu_execution", false);
+    sirius::test::scoped_sirius_setting threads(con, "threads", std::uint64_t{1});
+    exec_ok(con, "CREATE TABLE items AS SELECT range::INTEGER AS id FROM range(" +
+                   std::to_string(rows) + ")");
+    exec_ok(con, "CHECKPOINT");
+    exec_ok(con, "DELETE FROM items WHERE id IN (0, 32, 983071, 1966078)");
+    auto result = con.Query("SELECT id FROM items");
+    REQUIRE(result);
+    REQUIRE_FALSE(result->HasError());
+    REQUIRE(result->RowCount() == rows - 4);
+    while (auto chunk = result->Fetch()) {
+      for (std::size_t i = 0; i < chunk->size(); ++i) {
+        auto const id = chunk->GetValue(0, i).GetValue<std::int32_t>();
+        if (id < 0 || static_cast<std::size_t>(id) >= rows || visible[id]) FAIL("Bad id " << id);
+        visible[id] = true;
+      }
+    }
+    REQUIRE_FALSE(result->HasError());
+    for (auto id : {0, 32, 983071, 1966078}) REQUIRE_FALSE(visible[id]);
+  }
+
+  auto ioctx   = sirius::test::make_test_local_ioctx();
+  auto resolve = [ioctx](std::string_view) { return ioctx; };
+  for (std::string_view order : {"reverse", "reverse partial", "forward"}) {
+    CAPTURE(order);
+    bool const reverse = order != "forward";
+    bool const partial = order == "reverse partial";
+    {
+      auto info                    = native_info(fixture, contract);
+      info->catalog_name           = fixture.attach_alias;
+      info->approximate_batch_size = 10 * group_rows * sizeof(std::int32_t);
+      auto const query             = sirius::value_of(fixture.window->query_id());
+      duckdb_native_gpu_ingestible scan(std::move(info));
+      scan.ensure_metadata_prepared();
+      auto coalescer = scan.create_batch_coalescer();
+      scan.bind_disk_visibility(*coalescer, query, op, [] {});
+      scan.check_disk_binding(*coalescer, query, op);
+      auto first  = scan.next_split_provider(resolve);
+      auto second = scan.next_split_provider(resolve);
+      REQUIRE(first);
+      REQUIRE(second);
+      REQUIRE_FALSE(scan.next_split_provider(resolve));
+      if (reverse) std::swap(first, second);
+
+      // Merging the reversed ranges puts group 0 at bit 31 of a word.
+      std::size_t groups = 0;
+      auto check_batch   = [&](std::unique_ptr<scan_info> batch, bool head) {
+        auto const* split = dynamic_cast<duckdb_native_scan_info const*>(batch.get());
+        REQUIRE(split);
+        REQUIRE(split->visibility.has_value());
+        auto const& stamp = *split->visibility;
+        REQUIRE(stamp.matches(query, op, contract));
+        REQUIRE(stamp.checkpoint == scan.checkpoint_iteration());
+        auto const count = partial ? 8u : (head ? 10u : 6u);
+        REQUIRE(split->row_groups.size() == count);
+        REQUIRE(split->certificates().size() == count);
+        REQUIRE(split->dependencies().size() == count);
+        auto const& mask = stamp.mask;
+        REQUIRE(mask.has_mask() == (head || partial || !reverse));
+        if (mask.has_mask()) REQUIRE(mask.row_count == stamp.physical_rows);
+        auto bits       = mask.view();
+        std::size_t pos = 0;
+        for (std::size_t i = 0; i < count; ++i, ++groups) {
+          auto const index = (groups + (reverse ? 8 : 0)) % 16;
+          auto const& rg   = split->row_groups[i];
+          REQUIRE(rg.row_group_index == index);
+          REQUIRE(rg.row_group_start == index * group_rows);
+          REQUIRE(rg.row_count == group_rows - (index == 15));
+          REQUIRE(rg.decoded_bytes_budget == rg.row_count * sizeof(std::int32_t));
+          REQUIRE(split->certificates()[i].split_id == index);
+          REQUIRE(split->dependencies()[i].checkpoint_iteration == stamp.checkpoint);
+          REQUIRE(pos + rg.row_count <= stamp.physical_rows);
+          for (std::size_t j = 0; j < rg.row_count; ++j, ++pos) {
+            bool const keep = !mask.has_mask() || ((bits[pos / 32] >> (pos % 32)) & 1u);
+            if (keep != visible[rg.row_group_start + j]) FAIL("Wrong keep bit at " << pos);
+          }
+        }
+        REQUIRE(pos == stamp.physical_rows);
+        if (mask.has_mask() && pos % 32) REQUIRE((bits.back() >> (pos % 32)) == 0);
+        return mask;
+      };
+
+      sirius::scan_manager::mvcc_chunk_mask consumer;
+      auto drain = [&](std::unique_ptr<scan_info> input) {
+        REQUIRE(input);
+        std::size_t cursor = 0;
+        for (;;) {
+          auto const before = cursor;
+          auto step         = coalescer->advance(*input, cursor, 1);
+          if (step.batch) {
+            REQUIRE_FALSE(partial);
+            REQUIRE_FALSE(step.finished);
+            REQUIRE(cursor == before);
+            REQUIRE(cursor == 2);
+            consumer = check_batch(std::move(step.batch), true);
+            if (reverse) {
+              // The remaining six groups are clean. Release before advancing or flushing.
+              std::weak_ptr<std::uint32_t[]> owner = consumer.words;
+              REQUIRE_FALSE(owner.expired());
+              REQUIRE(consumer.view().front() == 0x7fffffffu);
+              consumer = {};
+              REQUIRE(owner.expired());
+            }
+          } else {
+            REQUIRE(cursor == before + 1);
+          }
+          if (step.finished) break;
+        }
+        REQUIRE(cursor == 8);
+      };
+      drain(first({}));
+      if (partial) consumer = check_batch(coalescer->partial_emit(), true);
+      drain(second({}));
+      auto tail = coalescer->flush();
+      REQUIRE(tail.size() == 1);
+      consumer = {};  // The second slice must remain readable without the first.
+      check_batch(std::move(tail.front()), false);
+      REQUIRE(groups == 16);
+      REQUIRE(coalescer->flush().empty());
+    }
+    std::move(*fixture.window).finish();
+    fixture.window.reset();
+    exec_ok(con, "ROLLBACK");
+  }
+}
+
+TEST_CASE("Native preparation drains each range across partial batches",
+          "[scan][integration][native_mvcc_delete][coordinator]")
+{
+  namespace prep = sirius::test::preparation;
+  namespace sm   = sirius::scan_manager;
+  using namespace std::chrono_literals;
+  constexpr std::size_t group_rows = 122880;
+  native_database fixture;
+  auto& con = *fixture.connection;
+  {
+    sirius::test::scoped_sirius_setting cpu(con, "gpu_execution", false);
+    sirius::test::scoped_sirius_setting threads(con, "threads", std::uint64_t{1});
+    exec_ok(con, "CREATE TABLE items AS SELECT range::INTEGER AS id FROM range(" +
+                   std::to_string(16 * group_rows) + ")");
+    exec_ok(con, "CHECKPOINT");
+    exec_ok(con, "DELETE FROM items WHERE id IN (0, " + std::to_string(group_rows) + ", " +
+                   std::to_string(2 * group_rows) + ")");
+  }
+  {
+    auto info                    = native_info(fixture, 63);
+    info->catalog_name           = fixture.attach_alias;
+    info->approximate_batch_size = 4 * group_rows * sizeof(std::int32_t);
+    auto const query             = sirius::value_of(fixture.window->query_id());
+    duckdb_native_gpu_ingestible scan(std::move(info));
+    scan.ensure_metadata_prepared();
+    auto coalescer = scan.create_batch_coalescer();
+    scan.bind_disk_visibility(
+      *coalescer, query, 7, [] {}, duckdb_native_gpu_ingestible::range_delivery::contiguous);
+    auto ioctx   = sirius::test::make_test_local_ioctx();
+    auto resolve = [ioctx](std::string_view) { return ioctx; };
+    std::vector<std::unique_ptr<scan_info>> inputs, batches;
+    while (auto provider = scan.next_split_provider(resolve)) {
+      inputs.push_back(provider({}));
+    }
+    REQUIRE(inputs.size() == 2);
+
+    // One group per turn. Both ranges must be ready before either can advance.
+    sm::preparation_options options{2, 8, 1, 1};
+    options.partial_batch = sm::partial_batch_options{20, 1ms, 1h};
+    prep::fixture f(2, 8, sm::k_interrupt_check_interval, options);
+    auto start = f.make_hold();
+    auto out   = std::make_shared<prep::sink>();
+    sm::preparation_coordinator::source source;
+    source.coalescer = std::move(coalescer);
+    source.try_claim = prep::finite_jobs(inputs.size(), [&](int id) {
+      start->wait();
+      return std::move(inputs[id]);
+    });
+    source.construct = [&](auto batch) {
+      // Keep the native metadata for inspection and queue only the fixture's tag.
+      batches.push_back(std::move(batch));
+      auto tag = std::make_unique<prep::tagged>(static_cast<int>(batches.size()));
+      return prep::make_publication(std::move(tag));
+    };
+    source.close = [out] { out->close(); };
+    f.register_source(std::move(source), out);
+    f.coordinator.before_control_step_for_testing([&, ready = false]() mutable {
+      if (!ready && f.coordinator.snapshot().jobs_peak == 2) {
+        ready = true;
+        start->release();
+        f.dispatcher.wait_for_all();
+      }
+    });
+    // The first group fills 25%. Leaving that batch queued suppresses further size emissions.
+    f.coordinator.clock_for_testing([] { return batch_coalescer::clock::now() + 1min; });
+    auto guard = f.shutdown_guard();
+    f.start();
+    REQUIRE(out->await_closed());
+    f.finish();
+    REQUIRE_FALSE(f.completion.has_error());
+    auto const stats = f.coordinator.snapshot();
+    REQUIRE(stats.results_peak == 2);
+    REQUIRE(stats.size_emissions == 1);
+    REQUIRE(stats.partial_emissions == 1);
+    std::vector<std::size_t> const sizes{1, 4, 4, 4, 3};
+    REQUIRE(batches.size() == sizes.size());
+    REQUIRE(out->count() == sizes.size());
+
+    // Either range may arrive first. A partial publication must never rotate the active cursor.
+    std::size_t first = 0, groups = 0;
+    for (std::size_t b = 0; b < batches.size(); ++b) {
+      auto const* split = dynamic_cast<duckdb_native_scan_info const*>(batches[b].get());
+      REQUIRE(split);
+      REQUIRE(split->visibility.has_value());
+      REQUIRE(split->row_groups.size() == sizes[b]);
+      if (b == 0) {
+        first = split->row_groups.front().row_group_index;
+        REQUIRE((first == 0 || first == 8));
+      }
+      auto const bits = split->visibility->mask.view();
+      REQUIRE(split->visibility->physical_rows == split->row_groups.size() * group_rows);
+      if (!bits.empty()) REQUIRE(bits.size() == split->visibility->physical_rows / 32);
+      for (std::size_t i = 0; i < split->row_groups.size(); ++i, ++groups) {
+        auto const index = split->row_groups[i].row_group_index;
+        REQUIRE(index == (first + groups) % 16);
+        constexpr auto words = group_rows / 32;
+        for (std::size_t w = 0; w < words; ++w) {
+          auto const word     = bits.empty() ? 0xffffffffu : bits[i * words + w];
+          auto const expected = index < 3 && w == 0 ? 0xfffffffeu : 0xffffffffu;
+          if (word != expected) FAIL("Wrong mask at group " << index << ", word " << w);
+        }
+      }
+    }
+    REQUIRE(groups == 16);
+  }
   std::move(*fixture.window).finish();
   fixture.window.reset();
   exec_ok(con, "ROLLBACK");

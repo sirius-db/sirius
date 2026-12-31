@@ -298,6 +298,38 @@ TEST_CASE("native mask capacity covers only one batch for a single deleted row",
   REQUIRE(visible == 255);
 }
 
+TEST_CASE("native mask capacity only shares a budget within one contiguous range",
+          "[duckdb_mvcc_visibility][scan][native_mask_capacity]")
+{
+  duckdb_native_ingestible_table_info info;
+  info.projected_cols.push_back({duckdb::StorageIndex(0), false});
+  info.projected_types.push_back(sirius::logical_type::make(sirius::type_id::BIGINT));
+
+  // Four words per batch. Groups 1 and 6 are pruned, group 3 is visible.
+  // The three masked groups in range 0 can straddle two batch boundaries.
+  using capacity = sirius::op::scan::detail::native_mask_capacity;
+  capacity ordered{info, 1024};
+  capacity arbitrary{info, 1024};
+  for (std::size_t i = 0; i < 32; ++i) {
+    if (i == 1 || i == 6) continue;
+    bool const masked = i == 2 || i == 4 || i == 5 || i == 8;
+    ordered.add(32, masked, i / 8);
+    arbitrary.add(32, masked);
+  }
+  // Range 0 pays for two full batches and both interior groups. Group 8
+  // belongs to the next physical range even after pruning.
+  REQUIRE(ordered.words() == 4 + 2 + 4 + 4);
+  REQUIRE(arbitrary.words() == 4 * 4);
+
+  // The last range may be short. A group larger than the cap stands alone.
+  capacity oversized{info, 1024};
+  oversized.add(32 * 20, false, 0);
+  oversized.add(32 * 7, true, 1);
+  oversized.add(33, true, 1);
+  oversized.add(32, true, 1);
+  REQUIRE(oversized.words() == 7 + 2 + 4);
+}
+
 TEST_CASE("mvcc visibility: clean table is all-visible with zero version state",
           "[duckdb_mvcc_visibility][scan]")
 {

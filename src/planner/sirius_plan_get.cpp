@@ -662,12 +662,12 @@ void reject_untranslatable_table_filter(duckdb::TableFilter const& filter,
   }
 }
 
-// True when the MVCC-blind disk-native read of @p table would not reproduce this
-// transaction's view of it: rows the last checkpoint did not write (transaction-local
-// appends, transient segments), rows it deleted that the image still carries, or
-// in-memory update chains. Every physical column is walked, so a projection-free scan is
-// covered too. Walks every row group, so call it only where a scan is about to be
-// refused anyway (see #1160).
+// Check whether the raw checkpoint image of @p table may differ from this
+// transaction's view. The image can omit appends, retain deleted rows, or
+// lack updated values. This check precedes any execution-time DELETE filtering.
+// Check all physical columns even for a projection-free scan. The walk can
+// visit every row group, so reserve it for the case where a same-name pin
+// belongs to an older table (#1160).
 [[nodiscard]] bool diverges_from_checkpointed_image(duckdb::ClientContext& context,
                                                     duckdb::DuckTableEntry& table)
 {
@@ -952,9 +952,9 @@ sirius_physical_plan_generator::create_plan(duckdb::LogicalGet& op)
       pinned_owner = scan_manager.find_pinned_entry_for_duckdb_table(
         catalog, schema, table.name.GetIdentifierName(), identity, &column_ids, &op.returned_types);
       pinned = pinned_owner.get();
-      // A same-name pin for an older table cannot serve this scan, and the disk-native
-      // read behind it is MVCC-blind, so it may still hold the dropped table's image or
-      // this table's deleted rows.
+      // A same-name pin for an older table cannot serve the current table.
+      // If the current table has diverged from its checkpoint, decline the scan
+      // even when the only difference is a DELETE.
       if (pinned == nullptr) {
         auto const superseded = scan_manager.pinned_entry_name_for_superseded_duckdb_table(
           catalog, schema, table.name.GetIdentifierName(), identity);
@@ -1082,12 +1082,12 @@ sirius_physical_plan_generator::create_plan(duckdb::LogicalGet& op)
       if (pinned != nullptr && pinned->mvcc != nullptr &&
           sirius::scan_manager::pinned_native_types_match_columns(
             *pinned, column_ids, op.returned_types)) {
-        // Cache-or-CPU guards: while this table is MVCC-pinned, a GPU plan
-        // either serves exactly from the pinned cache (DELETE keep-masks) or is
-        // refused HERE, where the throw still becomes a clean CPU fallback. The
-        // disk-native path is MVCC-blind, and the pin's checkpoint suppression
-        // makes its snapshot increasingly stale — so scans the pin cannot serve
-        // never fall through to it.
+        // A matching MVCC pin must serve the scan from its cached base and
+        // any insert delta. The pin suppresses automatic checkpoints, so the disk
+        // image can fall behind. Unpinned scans apply DELETE masks at execution,
+        // but those masks cannot supply appended rows or updated values.
+        // Reject unsupported scans here so the planner can fall back to CPU
+        // without bypassing the pin.
 
         // (a) snapshot-too-old: this transaction opened before the pin, so
         // the cache's base image is from its future.
@@ -1117,10 +1117,10 @@ sirius_physical_plan_generator::create_plan(duckdb::LogicalGet& op)
           pin_serves = !pinned->cache_info.column_projection_for(column_ids).empty();
         }
         if (!pin_serves) {
-          // (d) column-mismatch: the scan would fall through to the MVCC-blind
-          // disk-native read, so it always declines. The disabled clean-table
-          // relaxation below lets a table that provably matches its
-          // last-checkpointed image fall through instead (#1160).
+          // (d) column-mismatch: reject the scan if the pin cannot supply
+          // every requested column. Falling through to disk would bypass
+          // insert-delta handling. The exception for tables that still match
+          // their checkpoint image remains disabled below (#1160).
           throw duckdb::NotImplementedException(
             "duckdb-native scan: table '%s' is MVCC-pinned and the pin cannot serve the "
             "requested columns",
@@ -1168,20 +1168,11 @@ sirius_physical_plan_generator::create_plan(duckdb::LogicalGet& op)
 #endif
       }
 #if 0
-      // Disabled — plan-time MVCC guards for duckdb-native scans of unpinned
-      // tables: the exactness walk touches every row group of the table, per
-      // query; #1160 tracks running it from the scan manager at execution
-      // time instead. With this block off, the disk-native read of an
-      // unpinned table is MVCC-blind (#1143): uncheckpointed deletes and
-      // update chains are served silently, and committed-but-uncheckpointed
-      // inserts fail loudly at execution.
+      // The plan-time exactness walk is disabled because it visits every row
+      // group on each query (#1160). Unpinned scans bind DELETE visibility to
+      // the execution snapshot under the shared checkpoint lease (#1143).
+      // These masks do not supply appended rows or updated column values.
       if (pinned == nullptr || pinned->mvcc == nullptr) {
-        // No MVCC-pinned cache for this table: the plan is the disk-native
-        // read, which applies no visibility filtering — refuse any state it
-        // would misread HERE, where the throw still becomes a clean CPU
-        // fallback. Residual race: a row committing between this check and
-        // the scan's metadata capture is read unmasked; the prepare-time
-        // keep-masks planned in #1143 close it.
         std::vector<duckdb::storage_t> projected;
         for (auto const& col_idx : column_ids) {
           if (col_idx.HasPrimaryIndex() && !col_idx.IsRowIdColumn() &&
