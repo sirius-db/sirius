@@ -521,6 +521,46 @@ TEST_CASE(
   }
 }
 
+// One probe batch can reach the join in two tasks: both arms of a UNION ALL over one materialized
+// CTE forward the same batch. Each task is a pair of the build, named by the id the executor
+// gives the task, so the build's last step waits for both and is then issued. Named by the
+// batch's id, the second task looked like a retry of the first and the last step never came.
+TEST_CASE("hash_join streamed RIGHT: a probe batch delivered twice is two probe tasks",
+          "[hash_join][streamed_right]")
+{
+  auto const spec =
+    GENERATE(std::optional<count_spec>{count_spec{0, 1, 0}}, std::optional<count_spec>{});
+  auto h      = make_harness(spec);
+  auto& space = *gpu_space();
+  size_as_build_probe(*h, 1);
+  h->hash_join->push_data_batch_partitioned("build", make_batch({k_build}, space), 0);
+  auto const probe = probe_batch(k_probe[0], space);
+  h->hash_join->push_data_batch_partitioned("default", probe, 0);
+  h->hash_join->push_data_batch_partitioned("default", probe, 0);
+  h->build_src_pipeline->finished = true;
+  h->probe_src_pipeline->finished = true;
+
+  collected out;
+  std::uint64_t task_id = 0;
+  for (auto tasks = create_tasks(*h); !tasks.empty(); tasks = create_tasks(*h)) {
+    for (auto& task : tasks) {
+      task->set_delivery({.original_task_id = ++task_id, .retry_count = 0});
+      out.add(*run_task(*h, *task, nullptr, std::nullopt).first, spec.has_value());
+    }
+  }
+  // The build with the first delivery, the second delivery, the last step.
+  CHECK(task_id == 3);
+  require_finished(*h);
+  auto const delivered = flatten({k_probe[0], k_probe[0]});
+  if (spec) {
+    std::ranges::sort(out.counts);
+    CHECK(out.counts == expected_counts(k_build, delivered, *spec));
+  } else {
+    std::ranges::sort(out.rows);
+    CHECK(out.rows == expected_rows(k_build, delivered));
+  }
+}
+
 TEST_CASE("hash_join streamed RIGHT: the emit task waits for every probe task of its partition",
           "[hash_join][streamed_right]")
 {
