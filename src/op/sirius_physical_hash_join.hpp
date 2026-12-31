@@ -776,11 +776,6 @@ class sirius_physical_hash_join : public sirius_physical_partition_consumer_oper
   {
     return kept_build_streaming() || streams_right_join();
   }
-  /// A zero-row table with the probe side's columns, from which a build's last step gathers the
-  /// NULL probe columns of the unmatched build rows. The first caller sets it: a probe task from
-  /// its batch (@p seen), which keeps the children of nested columns; a last step that runs before
-  /// any probe batch arrived (nullptr) from the probe child's types, which carry no children.
-  cudf::table_view probe_schema(cudf::table_view const* seen);
   /// Adds the pairs of one probe batch to per-build-row match counts.
   void count_probe_matches(rmm::device_uvector<std::int64_t>& counts,
                            cudf::table_view const& probe_view,
@@ -943,8 +938,6 @@ class sirius_physical_hash_join : public sirius_physical_partition_consumer_oper
 
   bool _right_may_stream = false;
   std::optional<build_count_spec> _build_counts;
-  std::once_flag _probe_schema_once;
-  std::unique_ptr<cudf::table> _probe_schema;
 
   /// Which rows matched, per batch of a preserved side (see records_matches). Has its own lock
   /// and takes no other, so execute() may call it while holding batch locks, which rules out

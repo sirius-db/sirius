@@ -561,6 +561,28 @@ TEST_CASE("hash_join streamed RIGHT: a probe batch delivered twice is two probe 
   }
 }
 
+// A partition that received no build batch keeps no rows and is torn down once the build side
+// has finished. With every partition torn down and the probe side still delivering, the join
+// waits for the probe side, whose batches it drops, and is complete once that has finished.
+TEST_CASE("hash_join streamed RIGHT: a join with no build batch waits for its probe side",
+          "[hash_join][streamed_right]")
+{
+  auto h      = make_harness(std::nullopt);
+  auto& space = *gpu_space();
+  size_as_build_probe(*h, 1);
+  h->build_src_pipeline->finished = true;
+
+  auto const waiting = h->hash_join->get_next_task_hint();
+  REQUIRE(waiting.has_value());
+  CHECK(waiting->hint == TaskCreationHint::WAITING_FOR_INPUT_DATA);
+  CHECK(waiting->producer == &h->probe_op);
+
+  h->hash_join->push_data_batch_partitioned("default", probe_batch(k_probe[0], space), 0);
+  CHECK(create_tasks(*h).empty());
+  h->probe_src_pipeline->finished = true;
+  require_finished(*h);
+}
+
 TEST_CASE("hash_join streamed RIGHT: the emit task waits for every probe task of its partition",
           "[hash_join][streamed_right]")
 {

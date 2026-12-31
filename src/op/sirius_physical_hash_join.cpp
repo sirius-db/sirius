@@ -1368,6 +1368,12 @@ std::optional<task_creation_hint> sirius_physical_hash_join::get_next_task_hint(
       }
       case build_probe_action::none:
       default:
+        // No partition received a build batch, so each was torn down above while the probe side
+        // may still deliver: wait for it, as with an empty MARK build. Its batches are dropped.
+        if (records_slot_builds() && probe_port->src_pipeline && !probe_finished) {
+          auto* producer = &probe_port->src_pipeline->get_operators()[0].get();
+          return task_creation_hint{TaskCreationHint::WAITING_FOR_INPUT_DATA, producer};
+        }
         // All partitions are torn down: the operator is complete.
         return std::nullopt;
     }
@@ -3261,27 +3267,22 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::execute_last_step(
     // bounds. The table comes from a batch of that side, so a LIST column keeps its element type,
     // also in the batch of a side with no unmatched row. The map has a row per unmatched row
     // whatever columns the join outputs, so the rows are counted even when it outputs none of
-    // this side. A streamed RIGHT join keeps the probe side's schema itself, since its last step
-    // can run before any probe batch arrived.
+    // this side. Before any batch of that side arrived, as in the last step of a build no probe
+    // batch reached, the table has the types of that side's child.
     std::shared_ptr<const cudf::table> other_schema;
-    cudf::table_view other_view;
     std::unique_ptr<cudf::column> other_map;
     std::optional<cudf::column_view> other;
     if (pads_unmatched_rows()) {
-      if (streams_right_join()) {
-        other_view = probe_schema(nullptr);
-      } else {
-        other_schema = side_schema(is_build ? join::join_side::probe : join::join_side::build);
-        if (other_schema) { other_view = other_schema->view(); }
-      }
-      other_map = cudf::make_column_from_scalar(
+      other_schema = side_schema(is_build ? join::join_side::probe : join::join_side::build);
+      other_map    = cudf::make_column_from_scalar(
         cudf::numeric_scalar<cudf::size_type>(0, true, stream), own.size(), stream);
       other = other_map->view();
     }
     // Each side as the table to gather from and the map into it; the probe side is the left one.
     using gathered = std::pair<cudf::table_view, cudf::column_view const*>;
     gathered left{full, &own};
-    gathered right{other_view, other ? &*other : nullptr};
+    gathered right{other_schema ? other_schema->view() : cudf::table_view{},
+                   other ? &*other : nullptr};
     if (is_build) { std::swap(left, right); }
     output = gather_join_output_from_maps(join_type,
                                           left.first,
@@ -3813,7 +3814,7 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::execute(const operator
             if (bits->words) {
               join::mark_row_bits(*bits->words, *right_indices, stream);
               // The last step gathers its NULL probe columns from this schema.
-              (void)probe_schema(&left_full);
+              remember_side_schema(join::join_side::probe, left_full);
             }
             streamed_right_bits     = bits;
             streamed_right_build_id = slot.kept_build_batch->get_batch_id();
@@ -4276,28 +4277,6 @@ std::unique_ptr<cudf::table> sirius_physical_hash_join::build_count_table(
   auto columns         = keys->release();
   columns.push_back(std::move(results[0].results[0]));
   return std::make_unique<cudf::table>(std::move(columns));
-}
-
-cudf::table_view sirius_physical_hash_join::probe_schema(cudf::table_view const* seen)
-{
-  std::call_once(_probe_schema_once, [&] {
-    if (seen == nullptr) {
-      auto const& probe_child = *children[0];
-      _probe_schema           = probe_child.has_physical_overrides()
-                                  ? sirius::make_empty_table(probe_child.get_physical_types())
-                                  : sirius::make_empty_table(probe_child.get_types());
-      return;
-    }
-    std::vector<std::unique_ptr<cudf::column>> columns;
-    for (auto const& column : *seen) {
-      // A dictionary carrier becomes STRING, as in make_empty_table.
-      columns.push_back(column.type().id() == cudf::type_id::DICTIONARY32
-                          ? cudf::make_empty_column(cudf::type_id::STRING)
-                          : cudf::empty_like(column));
-    }
-    _probe_schema = std::make_unique<cudf::table>(std::move(columns));
-  });
-  return _probe_schema->view();
 }
 
 void sirius_physical_hash_join::push_data_batch_partitioned(

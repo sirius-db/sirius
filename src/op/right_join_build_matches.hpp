@@ -24,7 +24,6 @@
 #include <cuda/stream_ref>
 
 #include <cstdint>
-#include <memory>
 
 namespace sirius::op {
 
