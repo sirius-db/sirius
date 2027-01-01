@@ -123,7 +123,8 @@ struct build_probe_decision {
 [[nodiscard]] build_probe_decision select_build_probe_action(
   std::vector<build_probe_slot_view> const& slots, bool probe_finished);
 
-/// Kept-build (RIGHT_SEMI / RIGHT_ANTI streaming) counterpart of select_build_probe_action. Builds
+/// Counterpart of select_build_probe_action for a join that records its slots' builds (a kept
+/// build of RIGHT_SEMI / RIGHT_ANTI, or a streamed RIGHT join; see records_slot_builds). Builds
 /// and probes like BUILD_PROBE, but a slot's output is decided only after its whole probe stream,
 /// by the task the join's match_tracker makes ready (see close_drained_kept_builds). So a slot
 /// stays in flight until that task has destroyed it, also once the probe pipeline has finished.
@@ -758,40 +759,23 @@ class sirius_physical_hash_join : public sirius_physical_partition_consumer_oper
     cucascade::memory::memory_space* kept_space = nullptr;
     // Kept-build joins: the prepared kept keys, over build_table and built_table_cast_columns.
     cudf::table_view kept_keys;
-    // Kept-build joins: the folded build batch, which `_matches` records under its id and the
-    // slot's last-step task carries as its input.
+    // Kept-build and streamed RIGHT joins: the folded build batch, which `_matches` records
+    // under its id, with the match bits or counts of its rows, and the slot's last-step task
+    // carries as its input.
     std::shared_ptr<cucascade::data_batch> kept_build_batch;
-    // A streamed RIGHT join: probe tasks issued for this slot whose execute() has not
-    // completed. The emit task waits for zero so it reads every probe batch's flags.
-    std::atomic<int> probes_in_flight{0};
-    // A streamed RIGHT join emits the build rows no probe batch matched once every probe task of
-    // the partition has finished. Probe tasks set `build_matched`; the final task re-reads
-    // `build_batch`.
-    std::unique_ptr<rmm::device_uvector<std::uint8_t>> build_matched;
-    /// In place of `build_matched` when the join counts its build rows' matches.
-    std::unique_ptr<rmm::device_uvector<std::int64_t>> build_match_counts;
-    std::shared_ptr<cucascade::data_batch> build_batch;
-    std::atomic<bool> unmatched_issued{false};
   };
   /// A RIGHT join running BUILD_PROBE: probe batches stream through each partition's resident
-  /// build, and a final task per partition emits the unmatched build rows.
+  /// build, and the build's last step emits the unmatched build rows.
   [[nodiscard]] bool streams_right_join() const
   {
     return join_type == duckdb::JoinType::RIGHT && _join_mode == HASH_JOIN_MODE::BUILD_PROBE;
   }
-  /// The partition whose unmatched build rows can be emitted now. Requires `op_state_mutex`.
-  [[nodiscard]] std::optional<std::size_t> next_unmatched_partition(bool probe_finished);
-  /// Whether a streamed RIGHT join still has unmatched rows to emit. Requires `op_state_mutex`.
-  [[nodiscard]] bool unmatched_rows_pending() const;
-  std::unique_ptr<operator_data> emit_unmatched_build_rows(
-    per_partition_build_state& slot,
-    std::vector<::cucascade::read_only_data_batch> const& input_batches,
-    ::cuda::stream_ref stream);
-  /// A zero-row table with the probe side's columns, from which the emit task gathers the NULL
-  /// probe columns of the unmatched build rows. The first caller sets it: a probe task from its
-  /// batch (@p seen), which keeps the children of nested columns; an emit task that runs before any
-  /// probe batch arrived (nullptr) from the probe child's types, which carry no children.
-  cudf::table_view probe_schema(cudf::table_view const* seen);
+  /// Whether each slot's build is a recorded batch of `_matches`, whose pairs are the slot's
+  /// probe tasks and whose last step emits the build rows that are due and frees the slot.
+  [[nodiscard]] bool records_slot_builds() const
+  {
+    return kept_build_streaming() || streams_right_join();
+  }
   /// Adds the pairs of one probe batch to per-build-row match counts.
   void count_probe_matches(rmm::device_uvector<std::int64_t>& counts,
                            cudf::table_view const& probe_view,
@@ -802,8 +786,6 @@ class sirius_physical_hash_join : public sirius_physical_partition_consumer_oper
   std::unique_ptr<cudf::table> build_count_table(rmm::device_uvector<std::int64_t> counts,
                                                  cudf::table_view const& build_view,
                                                  ::cuda::stream_ref stream) const;
-  /// Free a streamed RIGHT partition once its unmatched rows are emitted.
-  static void release_streamed_slot(per_partition_build_state& slot, ::cuda::stream_ref stream);
   // Sized to num_partitions when BUILD_PROBE is entered (see get_partition_strategy). Elements are
   // non-movable (atomic member), so the vector is default-constructed at the target size and only
   // ever whole-move-assigned — never resized or push_back'd — so element moves are never required.
@@ -931,13 +913,14 @@ class sirius_physical_hash_join : public sirius_physical_partition_consumer_oper
     std::uint64_t probe_task_id,
     ::cuda::stream_ref stream);
 
-  /// Kept-build: once the probe pipeline has finished, tells `_matches` of every slot with no
-  /// probe batch left that its probe tasks have all been issued. A build no probe batch reached
-  /// is recorded here, with no probe task. Must be called with op_state_mutex held.
+  /// Joins that record their slots' builds (see records_slot_builds): once the probe pipeline
+  /// has finished, tells `_matches` of every slot with no probe batch left that its probe tasks
+  /// have all been issued. A build no probe batch reached is recorded here, with no probe task.
+  /// Must be called with op_state_mutex held.
   void close_drained_kept_builds();
 
-  /// Kept-build: the last-step task of a slot whose probe tasks have all completed, or nullptr.
-  /// Must be called with op_state_mutex held.
+  /// The last-step task of a slot whose probe tasks have all completed, or nullptr. Must be
+  /// called with op_state_mutex held.
   std::unique_ptr<operator_data> next_kept_build_emit_task();
 
   /// The probe ranges of one probe batch that are still to be issued as tasks.
@@ -955,8 +938,6 @@ class sirius_physical_hash_join : public sirius_physical_partition_consumer_oper
 
   bool _right_may_stream = false;
   std::optional<build_count_spec> _build_counts;
-  std::once_flag _probe_schema_once;
-  std::unique_ptr<cudf::table> _probe_schema;
 
   /// Which rows matched, per batch of a preserved side (see records_matches). Has its own lock
   /// and takes no other, so execute() may call it while holding batch locks, which rules out
