@@ -106,7 +106,8 @@ std::unique_ptr<node> rebuild(node const& src, Xform const& xform)
                                                 rebuild_children(alt.arguments(), xform),
                                                 alt.return_type(),
                                                 alt.distinct(),
-                                                alt.order()});
+                                                alt.order(),
+                                                alt.filtered()});
       } else {
         static_assert(sizeof(T) == 0,
                       "Unhandled sirius::ast alternative in rebuild(node) — add an arm "

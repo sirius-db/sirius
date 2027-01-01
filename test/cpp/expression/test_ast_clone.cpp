@@ -116,6 +116,25 @@ TEST_CASE("ast_clone - cloning an aggregate keeps its ORDER BY", "[ast_clone][di
   CHECK(agg.arguments()[1]->get<reference>().column_index == 4);
 }
 
+TEST_CASE("ast_clone - cloning an aggregate keeps its FILTER mask", "[ast_clone][row_selector]")
+{
+  auto const type = sirius::logical_type::make(sirius::type_id::INTEGER);
+  std::vector<std::unique_ptr<node>> args;
+  args.push_back(std::make_unique<node>(reference{/*column_index=*/0, type}));
+  args.push_back(std::make_unique<node>(
+    reference{/*column_index=*/3, sirius::logical_type::make(sirius::type_id::BOOLEAN)}));
+  auto const src = std::make_unique<node>(
+    aggregate{sirius::aggregate_id::first, std::move(args), type, false, {}, true});
+
+  auto const cloned = clone(*src);
+
+  REQUIRE(cloned->holds<aggregate>());
+  auto const& agg = cloned->get<aggregate>();
+  CHECK(agg.filtered());
+  REQUIRE(agg.arguments().size() == 2);
+  CHECK(agg.arguments()[1]->get<reference>().column_index == 3);
+}
+
 // ============================================================================
 // Test 3: function_call (struct_pack shape) with two reference children
 // ============================================================================

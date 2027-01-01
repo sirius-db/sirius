@@ -112,6 +112,7 @@ sirius_physical_grouped_aggregate::sirius_physical_grouped_aggregate(
   }
   cudf_aggregate_is_wide_integer_sum =
     wide_integer_sum_mask(aggregate_slots, cudf_aggregates.size());
+  carried_layout = make_carried_block_layout(aggregate_slots);
 }
 
 duckdb::vector<sirius::logical_type>
@@ -156,7 +157,7 @@ std::set<std::size_t> sirius_physical_grouped_aggregate::value_read_inputs() con
       }
     }
   }
-  for (auto const idx : make_carried_block_layout(aggregate_slots).inputs) {
+  for (auto const idx : carried_layout.source_columns) {
     read(idx);
   }
   return inputs;
@@ -199,7 +200,7 @@ std::unique_ptr<operator_data> sirius_physical_grouped_aggregate::execute(
   auto& input               = dynamic_cast<const pipelineable_operator_data&>(input_data);
   const auto& input_batches = input.get_read_only_batches();
   std::vector<std::shared_ptr<::cucascade::data_batch>> results;
-  auto const carried = make_carried_block_layout(aggregate_slots);
+  auto const& carried = carried_layout;
   for (auto const& input_batch : input_batches) {
     auto* space = input_batch.get_memory_space();
     if (!space) { continue; }
@@ -229,8 +230,8 @@ std::unique_ptr<operator_data> sirius_physical_grouped_aggregate::execute(
       cudf_aggregates,
       cudf_aggregate_idx,
       cudf_aggregate_struct_col_indices,
-      carried.inputs,
-      carried.order,
+      carried.source_columns,
+      carried.selectors,
       stream,
       *space,
       batch_telemetry(),
