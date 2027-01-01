@@ -100,7 +100,7 @@ struct task_creator_config {
   /// (demand-driven only); lookahead remains available to engine-controlled policy.
   request_type strategy{request_type::active};
 
-  /// Internal within-branch scheduling priority, consumed by compute_pipeline_priorities.
+  /// Internal within-branch scheduling priority, consumed by compute_pipeline_ranks.
   /// The current engine policy keeps plan order (head/scan first); sink remains available to a
   /// future engine-controlled policy.
   priority_order priority{priority_order::source};

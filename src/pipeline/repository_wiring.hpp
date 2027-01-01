@@ -74,7 +74,7 @@ void materialize_repository_wiring(const std::vector<repository_wiring>& wirings
 //! needed latest come first. A repository's batches are next used when its consumer pipeline
 //! runs. Once a consumer has created a task (queued or running), its inputs rank -1 (in use). A
 //! consumer without a task ranks at the latest scheduler priority among its unfinished
-//! producers (see `task_creator::compute_pipeline_priorities`; lower runs first), or -1 if there
+//! producers (see `task_creator::compute_pipeline_ranks`; lower runs first), or -1 if there
 //! are none. FULL and PARTIAL ports count, since the planner feeds a join through PARTIAL CONCAT
 //! ports. PIPELINE ports, which are consumed as data arrives, and a UNION's PARTIAL arms, which
 //! it drains in turn, do not. A join whose inputs have not been produced yet thus spills before

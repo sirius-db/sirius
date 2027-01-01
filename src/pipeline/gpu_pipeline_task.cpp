@@ -1197,7 +1197,7 @@ exec::index_keys index_keys_for(const sirius::parallel::itask& task)
                             pref.has_value() ? pref.value() : exec::no_preferred_device};
   }
 
-  return exec::index_keys{std::numeric_limits<exec::queue_priority>::max(),
+  return exec::index_keys{exec::queue_priority::last(),
                           op::SiriusPhysicalOperatorType::INVALID,
                           0,
                           exec::no_preferred_device};

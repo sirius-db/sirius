@@ -99,7 +99,7 @@ struct task_creation_request {
   //! failed query's pending requests can be dropped without touching any other query's.
   sirius::query_id_t query_id = sirius::make_query_id(0);
   //! Scheduling priority of `node`'s pipeline; orders the creation queue the same way the
-  //! execution queue is ordered (query first, then within-query pipeline rank).
+  //! execution queue is ordered (window order, then local pipeline rank).
   exec::queue_priority priority = 0;
   //! `node`'s operator type, captured at schedule() time.
   //!
@@ -278,11 +278,10 @@ class task_creator {
    * Exposed for unit testing.
    *
    * @param query The query whose pipelines are prioritized.
-   * @return Map from pipeline to its scheduling priority (pipelines absent from the map keep the
-   *         default priority of 0).
+   * @return Map from pipeline to its dense rank within this window.
    */
-  [[nodiscard]] std::unordered_map<const pipeline::sirius_pipeline*, exec::queue_priority>
-  compute_pipeline_priorities(const sirius::planner::query& query) const;
+  [[nodiscard]] std::unordered_map<const pipeline::sirius_pipeline*, std::size_t>
+  compute_pipeline_ranks(const sirius::planner::query& query) const;
 
  protected:
   /**
@@ -400,10 +399,8 @@ class task_creator {
   // looking which task should be created, not necessarily the operator for whose pipeline the task
   // will be created.
   //
-  // A multi_index_priority_queue rather than a plain FIFO so that (a) creation is ordered the
-  // same way execution is — earlier query first, then pipeline rank — and (b) a single query's
-  // pending requests can be dropped via drain(query_index{...}) without disturbing any other
-  // query's.
+  // Creation and execution use the same priority. The separate query index lets cancellation
+  // drain one window's pending requests without disturbing other windows at the same rank.
   exec::multi_index_priority_queue<task_creation_request> _task_creation_queue;
 
   //! One entry per in-flight query. Guarded by _global_state_mutex.

@@ -143,8 +143,7 @@ std::function<void(std::vector<cucascade::shared_data_repository*>&)> make_spill
                           dest_op.type == op::SiriusPhysicalOperatorType::UNION);
     if (!streams) {
       consumers[it->second].gates.push_back(
-        {wiring.source_pipeline,
-         static_cast<std::int64_t>(wiring.source_pipeline->get_priority())});
+        {wiring.source_pipeline, wiring.source_pipeline->get_priority().window_pipeline});
     }
     auto const op_id = dest_op.get_operator_id();
     // The policy as materialize_repository_wiring stored it, so the operator is asked only once.

@@ -23,6 +23,7 @@
 #include "exec/cancel_token.hpp"
 #include "exec/query_admission.hpp"
 #include "exec/query_lifecycle_registry.hpp"
+#include "exec/queue_priority.hpp"
 #include "log/sink.hpp"
 #include "memory/resource_ref_utils.hpp"
 #include "memory/sirius_memory_reservation_manager.hpp"
@@ -965,21 +966,26 @@ class SiriusContext : public ClientContextState {
   [[nodiscard]] std::shared_ptr<const sirius::telemetry::telemetry_context> get_telemetry_context()
     const;
 
+  /// One snapshot for the engine's entire execution. An unknown or retired
+  /// window has no completion handler and cannot start new work.
+  struct window_execution {
+    std::shared_ptr<sirius::pipeline::completion_handler> completion;
+    sirius::exec::window_order order;
+  };
+  [[nodiscard]] window_execution lookup_window(sirius::query_id_t id) const;
+
   /// \brief Start a query with its pipelines.
   /// \param pipelines The ordered pipelines for the query.
   /// \param telemetry_info Info useful for emitting identifiable telemetry.
-  /// \param handler The query's completion signal, owned by its sirius_engine. Stamped onto
-  ///        every pipeline's task global state so tasks can report without any shared
-  ///        "current query" handler.
+  /// \param window The registered completion signal and fixed scheduling order for this ID.
   /// \return The constructed query. Ownership belongs to the caller (sirius_engine): the query
   ///         is an index over that engine's plan, so outliving the plan would leave its cached
   ///         operator pointers dangling for no benefit.
   [[nodiscard]] duckdb::shared_ptr<sirius::planner::query> create_query(
     std::vector<std::shared_ptr<sirius::pipeline::sirius_pipeline>> pipelines,
     sirius::query_id_t query_id,
-    std::shared_ptr<sirius::pipeline::completion_handler> handler,
-    sirius::telemetry::query_telemetry_info telemetry_info,
-    std::function<bool()> interrupted = {});
+    const window_execution& window,
+    sirius::telemetry::query_telemetry_info telemetry_info);
 
   /// \brief Get the current query.
   /// \brief Get the current Sirius configuration (const).
@@ -1267,7 +1273,8 @@ class SiriusContext : public ClientContextState {
   };
   mutable std::mutex window_completions_mutex_;
   std::unordered_map<uint64_t, active_execution_window> active_windows_;
-  std::map<uint64_t, std::shared_ptr<sirius::pipeline::completion_handler>> window_completions_;
+  // Includes connectionless windows. The key always identifies an individual window.
+  std::map<uint64_t, window_execution> registered_windows_;
   std::array<std::atomic<uint64_t>, sirius::transparent::late_failure_cause_count> late_failures_{};
   std::array<std::atomic<uint64_t>, sirius::transparent::late_failure_cause_count> late_replays_{};
   std::array<std::atomic<uint64_t>, 6> late_failure_no_replay_{};

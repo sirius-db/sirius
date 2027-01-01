@@ -684,7 +684,7 @@ TEST_CASE(
   CHECK(sample.get_next_task_input_data() == nullptr);
 }
 
-TEST_CASE("compute_pipeline_priorities ranks source-first and downstream-first", "[task_creator]")
+TEST_CASE("compute_pipeline_ranks ranks source-first and downstream-first", "[task_creator]")
 {
   test_fixture fixture;
   // build --FULL--> join <--PIPELINE-- probe;  join, other --PIPELINE--> merge --> result.
@@ -729,24 +729,30 @@ TEST_CASE("compute_pipeline_priorities ranks source-first and downstream-first",
 
   auto tctx           = sirius::test::make_test_telemetry_context();
   auto const query_id = make_query_id(1);
-  sirius::planner::query query(
-    pipelines, tctx->context(), query_id, {quent::now_v7(), tctx->worker_id().raw(), query_id});
+  auto const order    = GENERATE(sirius::exec::window_order{}, sirius::exec::window_order{42, 7});
+  sirius::planner::query query(pipelines,
+                               tctx->context(),
+                               query_id,
+                               {quent::now_v7(), tctx->worker_id().raw(), query_id},
+                               order);
+  CHECK(query.priority().order == order);
+  CHECK(query.priority().window_pipeline == sirius::query_priority_bits(query_id));
 
   // Ranks within the query, in the order build, probe, join, other, merge, result.
   auto const ranks = [&](bool downstream_first) {
     task_creator creator(fixture.lifecycle,
                          task_creator_config{.downstream_first = downstream_first},
                          *fixture.memory_manager);
-    auto const priorities = creator.compute_pipeline_priorities(query);
-    std::vector<queue_priority> out;
+    auto const priorities = creator.compute_pipeline_ranks(query);
+    std::vector<std::size_t> out;
     for (auto const& pipeline : pipelines) {
-      out.push_back(priorities.at(pipeline.get()) & 0xFFFF'FFFF);
+      out.push_back(priorities.at(pipeline.get()));
     }
     return out;
   };
   // Source-first: a shared endpoint (merge) runs as soon as its first branch wants it.
-  CHECK(ranks(false) == std::vector<queue_priority>{0, 1, 2, 5, 3, 4});
+  CHECK(ranks(false) == std::vector<std::size_t>{0, 1, 2, 5, 3, 4});
   // Downstream-first: merge ranks ahead of both branches that feed it, and the probe-side scan
   // ranks ahead of the build-side scan.
-  CHECK(ranks(true) == std::vector<queue_priority>{5, 4, 3, 2, 1, 0});
+  CHECK(ranks(true) == std::vector<std::size_t>{5, 4, 3, 2, 1, 0});
 }

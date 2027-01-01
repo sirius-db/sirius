@@ -262,7 +262,8 @@ void sirius_engine::execute()
 
   // This query's completion signal. Owned here, shared down to every task via its pipeline's
   // global state, so no cross-query subsystem holds a "current query" handler.
-  completion_handler_ = runtime_.window_completion(query_id_);
+  auto const window   = runtime_.lookup_window(query_id_);
+  completion_handler_ = window.completion;
   if (!completion_handler_) {
     throw std::logic_error("execution requires a live window completion handler");
   }
@@ -278,13 +279,12 @@ void sirius_engine::execute()
         throw duckdb::InterruptException();
       query_ = runtime_.create_query(std::move(new_scheduled),
                                      query_id_,
-                                     completion_handler_,
+                                     window,
                                      telemetry::query_telemetry_info{
                                        .telemetry_query_id = telemetry_uuid,
                                        .worker_id          = telemetry_context_->worker_id().raw(),
                                        .query_id           = query_id_,
-                                     },
-                                     completion_handler_->interrupted);
+                                     });
       // create_query stamped the scheduler priorities the spill order reads; the scheduler starts
       // after this.
       if (auto repo_manager = runtime_.get_data_repository_manager(query_id_)) {

@@ -23,8 +23,9 @@ namespace sirius::planner {
 query::query(std::vector<std::shared_ptr<pipeline::sirius_pipeline>> pipelines,
              const quent::Context& context,
              sirius::query_id_t query_id,
-             telemetry::query_telemetry_info telemetry_info)
-  : _query_id(query_id), _plan_id(quent::now_v7()), _pipelines(std::move(pipelines))
+             telemetry::query_telemetry_info telemetry_info,
+             exec::window_order order)
+  : _query_id(query_id), _order(order), _plan_id(quent::now_v7()), _pipelines(std::move(pipelines))
 {
   build_indices();
   telemetry::emit_plan_telemetry(context, _pipelines, _plan_id, telemetry_info);
@@ -34,7 +35,7 @@ void query::build_indices()
 {
   for (const auto& pipeline : _pipelines) {
     // Stamp the query id so the task queues can derive their per-query index key from a
-    // pipeline without recovering it from the (31-bit-masked) scheduling priority.
+    // pipeline independently of scheduling priority.
     pipeline->set_query_id(_query_id);
     for (auto& op : pipeline->get_operators()) {
       op.get().set_pipeline(pipeline);

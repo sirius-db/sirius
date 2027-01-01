@@ -448,6 +448,45 @@ TEST_CASE("unlocked admission callbacks clean up queued failures", "[query_admis
   monitor.wait_until_idle();
 }
 
+TEST_CASE("Shared windows inherit the original ticket even before the first window opens",
+          "[query_admission][shared_admission][window_priority]")
+{
+  query_admission monitor;
+  monitor.configure(3);
+  constexpr query_admission::attempt_key id{91, 2, 1};
+  auto before = monitor.acquire(access_kind::query, [] {});
+  auto owner  = monitor.acquire_shared({id}, [] {});
+  auto after  = monitor.acquire(access_kind::query, [] {});
+  auto handle = owner.bind(id);
+  auto plan   = monitor.continue_shared(handle, access_kind::planning, [] {});
+  auto child  = monitor.continue_shared(handle, access_kind::query, [] {});
+  CHECK(before.admission_order() == before.ticket());
+  CHECK(after.admission_order() == after.ticket());
+  CHECK(before.ticket() < child.admission_order());
+  CHECK(child.admission_order() < after.ticket());
+  CHECK(after.ticket() < plan.ticket());
+  CHECK(plan.ticket() < child.ticket());
+
+  auto const order    = child.admission_order();
+  auto const first_id = child.ticket();
+  child.reset();
+  plan.reset();
+  auto next = monitor.continue_shared(handle, access_kind::query, [] {});
+  CHECK(first_id < next.ticket());
+  CHECK(next.admission_order() == order);
+  auto const last_id = next.ticket();
+  owner.finish();
+  CHECK(next.admission_order() == order);
+  next.reset();
+
+  auto retry = monitor.acquire_shared({id}, [] {});
+  REQUIRE_THROWS_AS(monitor.continue_shared(handle, access_kind::query, [] {}), std::logic_error);
+  auto fresh = monitor.continue_shared(retry.bind(id), access_kind::query, [] {});
+  CHECK(last_id < fresh.admission_order());
+  CHECK(fresh.admission_order() < fresh.ticket());
+  retry.finish();
+}
+
 TEST_CASE("A shared query owns one slot across gaps and independently retired windows",
           "[query_admission][shared_admission]")
 {
@@ -715,7 +754,10 @@ TEST_CASE("Concurrent shared admissions, cancellation and maintenance return eac
         if (++inside > 2 || exclusive.load()) ++errors;
         auto plan = m.continue_shared(handle, access_kind::planning, nothing);
         auto peer = m.continue_shared(handle, access_kind::query, nothing);
-        if (window.ticket() == peer.ticket()) ++errors;
+        if (window.ticket() == peer.ticket() ||
+            window.admission_order() != peer.admission_order() ||
+            window.admission_order() >= window.ticket())
+          ++errors;
         auto c = m.snapshot();
         if (c.maintenance_active || c.active_queries > 2 || !c.active_queries) ++errors;
         if (j % 2)

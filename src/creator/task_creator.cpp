@@ -148,8 +148,8 @@ void task_creator::prepare_for_query(const sirius::planner::query& query,
 
   state->completion_handler = handler;
 
-  auto pipeline_priorities = compute_pipeline_priorities(query);
-  auto const host_spaces   = _mem_res_mgr.get_memory_spaces_for_tier(cucascade::memory::Tier::HOST);
+  auto pipeline_ranks    = compute_pipeline_ranks(query);
+  auto const host_spaces = _mem_res_mgr.get_memory_spaces_for_tier(cucascade::memory::Tier::HOST);
   auto const* host_staging_space = host_spaces.empty() ? nullptr : host_spaces.front();
 
   // Filled once, here, and never mutated afterwards: task-creation workers read it without a
@@ -166,11 +166,12 @@ void task_creator::prepare_for_query(const sirius::planner::query& query,
     auto gs            = std::make_shared<pipeline::gpu_pipeline_task_global_state>(
       pipeline, state->telemetry_context, host_staging_space);
     gs->set_completion_handler(handler);
-    if (auto it = pipeline_priorities.find(pipeline.get()); it != pipeline_priorities.end()) {
-      gs->set_priority(it->second);
-      // Mirror it onto the pipeline so schedule() can key a request without locking.
-      pipeline->set_priority(it->second);
-    }
+    // Every scheduled pipeline needs its own queue level. A missing rank must
+    // never alias the pipeline at rank zero.
+    auto const priority = query.priority(pipeline_ranks.at(pipeline.get()));
+    gs->set_priority(priority);
+    // Mirror it onto the pipeline so schedule() can key a request without locking.
+    pipeline->set_priority(priority);
     state->global_states.emplace(operator_id, std::move(gs));
   }
 
@@ -196,8 +197,8 @@ void task_creator::prepare_for_query(const sirius::planner::query& query,
   }
 }
 
-std::unordered_map<const pipeline::sirius_pipeline*, exec::queue_priority>
-task_creator::compute_pipeline_priorities(const sirius::planner::query& query) const
+std::unordered_map<const pipeline::sirius_pipeline*, std::size_t>
+task_creator::compute_pipeline_ranks(const sirius::planner::query& query) const
 {
   // Partition the pipeline DAG into branches (linear chains between branch points) and give each
   // pipeline a scheduling priority. LOWER priority values are dispatched first by the pipeline-
@@ -213,7 +214,7 @@ task_creator::compute_pipeline_priorities(const sirius::planner::query& query) c
   //   - task_creator_config::downstream_first reverses the final ranking: pipelines closer to the
   //     query's result run first, so data already produced is consumed (and its memory freed)
   //     before more is scanned. A shared endpoint then takes the MAX instead of the MIN.
-  std::unordered_map<const pipeline::sirius_pipeline*, exec::queue_priority> priorities;
+  std::unordered_map<const pipeline::sirius_pipeline*, std::size_t> priorities;
 
   auto options  = planner::build_index_options{.branch_order = planner::barrier_order{}};
   auto index    = planner::query_index::build_index(query, options);
@@ -228,24 +229,22 @@ task_creator::compute_pipeline_priorities(const sirius::planner::query& query) c
   for (const auto& chain : branches) {
     max_branch_len = std::max(max_branch_len, chain.size());
   }
-  const exec::queue_priority stride = static_cast<exec::queue_priority>(max_branch_len) + 1;
+  const std::size_t stride = max_branch_len + 1;
 
   // Downstream-first reverses the final ranking, so a shared endpoint must then rank after every
   // branch that feeds it (the max), or it would land behind its own probe-side scan.
   const bool downstream_first    = _config.downstream_first;
   const std::size_t num_branches = branches.size();
   for (std::size_t b = 0; b < num_branches; ++b) {
-    const auto& chain               = branches[b];
-    const auto len                  = chain.size();
-    const exec::queue_priority base = static_cast<exec::queue_priority>(b) * stride;
+    const auto& chain      = branches[b];
+    const auto len         = chain.size();
+    const std::size_t base = b * stride;
     for (std::size_t pos = 0; pos < len; ++pos) {
       // source: head (pos 0) gets the smallest offset so it runs first; sink reverses
       // within-branch.
-      const exec::queue_priority within   = sink_first
-                                              ? static_cast<exec::queue_priority>(len - 1 - pos)
-                                              : static_cast<exec::queue_priority>(pos);
-      const exec::queue_priority priority = base + within;
-      auto [it, inserted]                 = priorities.try_emplace(chain[pos], priority);
+      const auto within   = sink_first ? len - 1 - pos : pos;
+      const auto priority = base + within;
+      auto [it, inserted] = priorities.try_emplace(chain[pos], priority);
       if (!inserted) {
         it->second =
           downstream_first ? std::max(it->second, priority) : std::min(it->second, priority);
@@ -258,22 +257,16 @@ task_creator::compute_pipeline_priorities(const sirius::planner::query& query) c
   // disjoint value range and a shared endpoint's min comes from a single branch's range, so every
   // pipeline's raw priority is distinct and the rank is a clean bijection preserving execution
   // order.
-  std::vector<exec::queue_priority> sorted;
+  std::vector<std::size_t> sorted;
   sorted.reserve(priorities.size());
   for (const auto& [pipeline, priority] : priorities) {
     sorted.push_back(priority);
   }
   std::sort(sorted.begin(), sorted.end());
-  // Inject the query id into the high 32 bits so tasks are ordered by query first, then by the
-  // within-query pipeline rank in the low 32 bits. The priority queue picks the LOWEST value first,
-  // so an earlier query (smaller id) always runs before a later one, and within a query the dense
-  // 0..N-1 rank preserves pipeline execution order. See query_priority_bits() for the
-  // range-checking contract that keeps the packed value non-negative.
-  const exec::queue_priority query_bits = sirius::query_priority_bits(query.query_id());
   for (auto& [pipeline, priority] : priorities) {
     auto rank = std::lower_bound(sorted.begin(), sorted.end(), priority) - sorted.begin();
     if (downstream_first) { rank = static_cast<decltype(rank)>(sorted.size()) - 1 - rank; }
-    priority = query_bits | static_cast<exec::queue_priority>(rank);
+    priority = static_cast<std::size_t>(rank);
   }
   return priorities;
 }

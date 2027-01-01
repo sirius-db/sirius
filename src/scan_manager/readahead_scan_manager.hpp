@@ -17,6 +17,7 @@
 #pragma once
 
 #include "event/query_event_subscriber.hpp"
+#include "exec/queue_priority.hpp"
 #include "op/scan/gpu_ingestible_types.hpp"
 #include "planner/query_index.hpp"
 #include "scan_manager/config.hpp"
@@ -400,6 +401,7 @@ class readahead_scan_manager : public std::enable_shared_from_this<readahead_sca
   /// tickets until armed, so existing this early costs nothing.
   gatekeeper _gatekeeper;
   query_id_t _query_id{make_query_id(0)};
+  exec::queue_priority _window_priority;
   std::shared_ptr<shared_scan_budget> _shared_budget;
   std::optional<std::size_t> _budget_override;
   std::mutex _tickets_mutex;

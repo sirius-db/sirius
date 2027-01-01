@@ -447,6 +447,66 @@ TEST_CASE_METHOD(fragment_fixture,
 }
 
 TEST_CASE_METHOD(fragment_fixture,
+                 "Shared windows keep ordinary SQL pipeline ranks with equal scheduling inputs",
+                 "[integration][shared_fragment][window_priority]")
+{
+  auto runtime = sirius::test::get_registered_sirius_context(*con);
+  auto run     = [&](query_window& window, std::optional<window_order>& order) {
+    std::vector<std::uint32_t> ranks;
+    sirius::test::with_initialized_engine(
+      *con,
+      "SELECT n_regionkey, count(*) FROM nation GROUP BY n_regionkey",
+      [&](sirius::sirius_engine& engine) {
+        // execute() moves the schedule into its query and stamps the live pipelines.
+        auto const scheduled = engine.new_scheduled;
+        REQUIRE(scheduled.size() > 1);
+        engine.execute();
+        auto result = engine.get_result();
+        REQUIRE(result);
+        REQUIRE_FALSE(result->HasError());
+        CHECK(result->RowCount() == 5);
+        for (auto const& pipe : scheduled) {
+          auto const priority = pipe->get_priority();
+          auto const rank     = static_cast<std::uint32_t>(priority.window_pipeline);
+          CHECK(pipe->get_query_id() == window.query_id());
+          if (!order) order = priority.order;
+          CHECK(priority.order == *order);
+          CHECK(priority.order.execution_rank == 0);
+          CHECK(priority.window_pipeline ==
+                (sirius::query_priority_bits(window.query_id()) | rank));
+          ranks.push_back(rank);
+        }
+      },
+      window.query_id());
+    REQUIRE_FALSE(std::move(window).finish().failure());
+    return ranks;
+  };
+
+  query_window ordinary(*runtime, *con->context, "ordinary");
+  std::optional<window_order> ordinary_order{{sirius::value_of(ordinary.query_id()), 0}};
+  auto const baseline = run(ordinary, ordinary_order);
+  std::optional<window_order> shared_order;
+  constexpr query_admission::attempt_key key{71, 72, 73};
+  auto owner = runtime->acquire_shared_admission({key});
+  for (int i = 0; i < 2; ++i) {
+    query_window member(*runtime,
+                        *con->context,
+                        "member",
+                        query_admission::access::query,
+                        std::nullopt,
+                        owner.bind(key));
+    CHECK(runtime->admission_counts().active_queries == 1);
+    auto const id    = member.query_id();
+    auto const ranks = run(member, shared_order);
+    REQUIRE(shared_order);
+    CHECK(ordinary_order->admission_order < shared_order->admission_order);
+    CHECK(shared_order->admission_order < sirius::value_of(id));
+    CHECK(ranks == baseline);
+  }
+  owner.finish();
+}
+
+TEST_CASE_METHOD(fragment_fixture,
                  "FRAG-CONTROL: execute installs the query's spill order",
                  "[integration][streaming_fragment_control]")
 {
@@ -2617,12 +2677,13 @@ TEST_CASE_METHOD(fragment_fixture,
 }
 
 namespace {
-std::unique_ptr<duckdb::DuckDB> open_single_slot_db()
+std::unique_ptr<duckdb::DuckDB> open_fragment_db(unsigned slots = 1)
 {
   sirius::test::scratch_dir scratch{"shared_fragments"};
-  auto const config = scratch.path() / "one_slot.yaml";
+  auto const config = scratch.path() / "fragment_slots.yaml";
   std::ofstream(config) << R"(sirius:
-  max_concurrent_queries: 1
+  max_concurrent_queries: )"
+                        << slots << R"(
   topology: {num_gpus: 1}
   space:
     gpu: [{device_id: 0, memory_capacity: 2Gi}]
@@ -2632,10 +2693,125 @@ std::unique_ptr<duckdb::DuckDB> open_single_slot_db()
 }
 }  // namespace
 
+TEST_CASE("A late shared window inherits its admission before an independent SQL window",
+          "[isolated_context][shared_fragment][window_priority]")
+{
+  auto db = open_fragment_db(2);
+  duckdb::Connection a(*db), b(*db);
+  auto runtime = sirius::test::get_registered_sirius_context(a);
+  auto run     = [&](duckdb::Connection& con, query_window& window) {
+    queue_priority key;
+    sirius::test::with_initialized_engine(
+      con,
+      kLeafQuery,
+      [&](sirius::sirius_engine& engine) {
+        auto const scheduled = engine.new_scheduled;
+        REQUIRE_FALSE(scheduled.empty());
+        engine.execute();
+        auto result = engine.get_result();
+        REQUIRE(result);
+        REQUIRE_FALSE(result->HasError());
+        CHECK(result->RowCount() == kLeafRows);
+        key = scheduled.front()->get_priority();
+        CHECK(key.order.execution_rank == 0);
+        CHECK(scheduled.front()->get_query_id() == window.query_id());
+      },
+      window.query_id());
+    return key;
+  };
+
+  constexpr query_admission::attempt_key id{42, 43, 44};
+  auto owner  = runtime->acquire_shared_admission({id});
+  auto handle = owner.bind(id);
+  query_window early(*runtime, *a.context, "A1", query_access::query, std::nullopt, handle);
+  auto const a1 = run(a, early);
+  REQUIRE_FALSE(std::move(early).finish().failure());
+
+  // A owns its slot across the gap. B opens before A2 and keeps its own permit throughout.
+  query_window ordinary(*runtime, *b.context, "B");
+  auto const other = run(b, ordinary);
+  query_window late(*runtime, *a.context, "A2", query_access::query, std::nullopt, handle);
+  REQUIRE(sirius::value_of(ordinary.query_id()) < sirius::value_of(late.query_id()));
+  REQUIRE(runtime->admission_counts().active_queries == 2);
+  owner.finish();
+  auto const a2 = run(a, late);
+  CHECK(a1.order == a2.order);
+  CHECK(a1 < a2);
+  CHECK(a2 < other);
+  CHECK(other.order.admission_order == sirius::value_of(ordinary.query_id()));
+  REQUIRE_FALSE(std::move(late).finish().failure());
+  CHECK(runtime->admission_counts().active_queries == 1);
+  REQUIRE_FALSE(std::move(ordinary).finish().failure());
+  CHECK(runtime->admission_counts().active_queries == 0);
+}
+
+TEST_CASE("Repository spill reverses window scheduling order across shared admissions",
+          "[isolated_context][shared_fragment][window_priority][spill_window_order]")
+{
+  using Tier = cucascade::memory::Tier;
+  enum class scenario { crossed, subscribed, siblings };
+  auto const mode       = GENERATE(scenario::crossed, scenario::subscribed, scenario::siblings);
+  auto const siblings   = mode == scenario::siblings;
+  auto const subscribed = mode == scenario::subscribed;
+
+  auto db = open_fragment_db(siblings ? 1 : 2);
+  duckdb::Connection a(*db), b(*db);
+  auto runtime = sirius::test::get_registered_sirius_context(a);
+  constexpr query_admission::attempt_key key{42, 43, 44};
+  auto owner = runtime->acquire_shared_admission({key});
+  std::optional<duckdb::SiriusContext::SharedAdmission> first_binding;
+  if (siblings) first_binding.emplace(owner.bind(key));
+
+  // A owns the earlier permit, but opens its window after B. With one permit both are A's.
+  query_window first(
+    *runtime, *b.context, "first", query_access::query, std::nullopt, first_binding);
+  query_window late(
+    *runtime, *a.context, "late", query_access::query, std::nullopt, owner.bind(key));
+  REQUIRE(first.query_id() < late.query_id());
+  REQUIRE(runtime->admission_counts().active_queries == (siblings ? 1 : 2));
+  owner.finish();
+
+  auto* gpu = runtime->get_memory_manager().get_memory_space(Tier::GPU, 0);
+  REQUIRE(gpu);
+  auto put = [&](query_window& window) {
+    auto batch = sirius::test::operator_utils::make_numeric_batch<std::int32_t>(
+      *gpu, std::vector<std::int32_t>(1024, 42), cudf::type_id::INT32);
+    auto repo = std::make_unique<cucascade::shared_data_repository>();
+    repo->add_data_batch(batch);
+    runtime->get_data_repository_manager(window.query_id())
+      ->add_new_repository(0, "out", std::move(repo));
+    return batch;
+  };
+  auto first_batch = put(first);
+  auto late_batch  = put(late);
+  auto const bytes = first_batch->to_read_only().get_data()->get_size_in_bytes();
+  REQUIRE(bytes > 0);
+  REQUIRE(late_batch->to_read_only().get_data()->get_size_in_bytes() == bytes);
+
+  // One batch is sufficient. Skip subscribed inputs even on the preferred victim.
+  if (subscribed) first_batch->subscribe();
+  auto& executor   = runtime->get_downgrade_executor(gpu->get_id());
+  auto const freed = executor.request_free_memory_and_wait(bytes);
+  if (subscribed) first_batch->unsubscribe();
+  CHECK(freed == bytes);
+  bool const spill_first = mode == scenario::crossed;
+  CHECK(first_batch->to_read_only().get_current_tier() == (spill_first ? Tier::HOST : Tier::GPU));
+  CHECK(late_batch->to_read_only().get_current_tier() == (spill_first ? Tier::GPU : Tier::HOST));
+
+  auto consume = [&](query_window& window, const auto& batch) {
+    auto& repo = runtime->get_data_repository_manager(window.query_id())->get_repository(0, "out");
+    CHECK(repo->pop_data_batch_by_id(batch->get_batch_id()) == batch);
+    CHECK_FALSE(std::move(window).finish().failure());
+  };
+  consume(late, late_batch);
+  consume(first, first_batch);
+  CHECK(runtime->admission_counts().active_queries == 0);
+}
+
 TEST_CASE("Shared planning rejects nested admission before it can wait on its own slot",
           "[isolated_context][streaming_fragment][shared_fragment][shared_planning]")
 {
-  auto db = open_single_slot_db();
+  auto db = open_fragment_db();
   duckdb::Connection con(*db);
   auto runtime = sirius::test::get_registered_sirius_context(con);
   auto& ctx    = *con.context;
@@ -2722,7 +2898,7 @@ TEST_CASE("Shared planning rejects nested admission before it can wait on its ow
 TEST_CASE("Rejected builds on a different thread preserve the outer connection's stream",
           "[isolated_context][streaming_fragment][shared_fragment][shared_planning]")
 {
-  auto db = open_single_slot_db();
+  auto db = open_fragment_db();
   duckdb::Connection con(*db);
   auto runtime = sirius::test::get_registered_sirius_context(con);
   auto& ctx    = *con.context;
@@ -2767,7 +2943,7 @@ TEST_CASE("Rejected builds on a different thread preserve the outer connection's
 TEST_CASE("Local fragment builds observe cancellation during physical planning",
           "[isolated_context][streaming_fragment][shared_fragment][shared_planning]")
 {
-  auto db = open_single_slot_db();
+  auto db = open_fragment_db();
   duckdb::Connection con(*db);
   auto runtime  = sirius::test::get_registered_sirius_context(con);
   auto& ctx     = *con.context;
@@ -2817,7 +2993,7 @@ TEST_CASE("Shared cancellation during lowering leaves distributed query numberin
           "[isolated_context][streaming_fragment][shared_fragment][shared_planning]")
 {
   using namespace sirius::test::exchange_utils;
-  auto db = open_single_slot_db();
+  auto db = open_fragment_db();
   duckdb::Connection con(*db);
   auto& ctx    = *con.context;
   auto runtime = sirius::test::get_registered_sirius_context(con);
@@ -2862,7 +3038,7 @@ TEST_CASE("Shared cancellation during lowering leaves distributed query numberin
 TEST_CASE("Shared planning rechecks health and interruption before physical lowering",
           "[isolated_context][streaming_fragment][shared_fragment][shared_planning]")
 {
-  auto db = open_single_slot_db();
+  auto db = open_fragment_db();
   duckdb::Connection con(*db);
   auto runtime                         = sirius::test::get_registered_sirius_context(con);
   auto& ctx                            = *con.context;
@@ -2922,7 +3098,7 @@ TEST_CASE("Shared planning rechecks health and interruption before physical lowe
 TEST_CASE("Shared fragments build and execute behind pending maintenance at one slot",
           "[isolated_context][streaming_fragment][shared_fragment]")
 {
-  auto db = open_single_slot_db();
+  auto db = open_fragment_db();
   duckdb::Connection a(*db), b(*db), admin(*db);
   auto runtime   = sirius::test::get_registered_sirius_context(a);
   auto& registry = runtime->get_query_lifecycle_registry();

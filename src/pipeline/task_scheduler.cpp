@@ -348,20 +348,15 @@ void task_scheduler::management_eventloop()
       auto* attributed     = dynamic_cast<gpu_pipeline_task*>(task.get());
       auto failure_handler = attributed ? attributed->get_completion_handler() : nullptr;
       try {
-        if (auto* gpu_task = dynamic_cast<pipeline::gpu_pipeline_task*>(task.get())) {
-          {
-            // Priority packs query_id in its high 32 bits (see task_creator); the
-            // queue's key extractor unpacks it the same way.
-            auto const query_id = make_query_id(static_cast<std::uint32_t>(
-              static_cast<std::uint64_t>(gpu_task->get_priority()) >> 32));
-            auto const* pipe    = gpu_task->get_pipeline();
-            auto const [operator_id, operator_type] =
-              pipe != nullptr ? pipe->get_source_operator()
-                              : std::pair{op::sirius_physical_operator::invalid_operator_id,
-                                          op::SiriusPhysicalOperatorType::INVALID};
-            _query_event_publisher->publish_task_deployed(
-              query_id, operator_id, operator_type, device_id);
-          }
+        if (attributed) {
+          auto const* pipe    = attributed->get_pipeline();
+          auto const query_id = pipe ? pipe->get_query_id() : make_query_id(0);
+          auto const [operator_id, operator_type] =
+            pipe != nullptr ? pipe->get_source_operator()
+                            : std::pair{op::sirius_physical_operator::invalid_operator_id,
+                                        op::SiriusPhysicalOperatorType::INVALID};
+          _query_event_publisher->publish_task_deployed(
+            query_id, operator_id, operator_type, device_id);
         }
 
         if (auto* pipeline_task = dynamic_cast<sirius_pipeline_itask*>(task.get())) {

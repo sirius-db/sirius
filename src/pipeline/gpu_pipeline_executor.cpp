@@ -239,18 +239,15 @@ void gpu_pipeline_executor::process_task(
     auto reservation = _memory_space->make_reservation_or_null(bytes_needs);
     exec::query_lifecycle_registry::memory_wait_guard memory_wait_activity;
     if (!reservation || reservation->size() < bytes_needs) {
-      memory_wait_activity =
-        _query_lifecycle.begin_memory_wait(pipe ? pipe->get_query_id() : make_query_id(0));
+      memory_wait_activity = _query_lifecycle.begin_memory_wait(query_id);
     }
     if (!reservation) {
       if (_query_event_publisher) {
-        auto const* pipe               = gpu_task->get_pipeline();
         auto const stalled_operator_id = pipe != nullptr
                                            ? pipe->get_source_operator().first
                                            : op::sirius_physical_operator::invalid_operator_id;
         _query_event_publisher->publish_wait_for_memory_for_task(
-          make_query_id(
-            static_cast<std::uint32_t>(static_cast<std::uint64_t>(gpu_task->get_priority()) >> 32)),
+          query_id,
           stalled_operator_id,
           _memory_space != nullptr ? _memory_space->get_device_id() : -1,
           bytes_needs);
@@ -302,13 +299,11 @@ void gpu_pipeline_executor::process_task(
       // Reported before the (blocking) downgrade rather than after: the value of
       // knowing is that the GPU is about to stall, and a listener told only once
       // it has finished learns nothing it can act on.
-      auto const* downgrade_pipe     = gpu_task->get_pipeline();
-      auto const stalled_operator_id = downgrade_pipe != nullptr
-                                         ? downgrade_pipe->get_source_operator().first
+      auto const stalled_operator_id = pipe != nullptr
+                                         ? pipe->get_source_operator().first
                                          : op::sirius_physical_operator::invalid_operator_id;
       _query_event_publisher->publish_memory_downgrade_for_task(
-        make_query_id(
-          static_cast<std::uint32_t>(static_cast<std::uint64_t>(gpu_task->get_priority()) >> 32)),
+        query_id,
         stalled_operator_id,
         _memory_space != nullptr ? _memory_space->get_device_id() : -1,
         shortfall);

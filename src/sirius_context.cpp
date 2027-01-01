@@ -906,7 +906,7 @@ struct SiriusContext::WindowRegistration {
   {
     if (auto* session = runtime.distributed()) session->forget_window(sirius::value_of(id));
     std::lock_guard lock(runtime.window_completions_mutex_);
-    runtime.window_completions_.erase(sirius::value_of(id));
+    runtime.registered_windows_.erase(sirius::value_of(id));
     // The connection binding detaches before the permit releases the slot.
   }
 
@@ -1045,9 +1045,11 @@ SiriusContext::ActiveQuery SiriusContext::AdmittedQuery::open(std::string_view l
         throw;
       }
     }
+    sirius::exec::window_order const order{.admission_order = window.permit.admission_order()};
     {
       std::lock_guard lock(runtime_.window_completions_mutex_);
-      runtime_.window_completions_.emplace(sirius::value_of(window.id), window.completion);
+      runtime_.registered_windows_.emplace(sirius::value_of(window.id),
+                                           window_execution{window.completion, order});
     }
     sirius::log::log_noexcept([&] {
       runtime_.log_pool_stats(begin_tag);
@@ -1060,7 +1062,7 @@ SiriusContext::ActiveQuery SiriusContext::AdmittedQuery::open(std::string_view l
       runtime_.throw_runtime_unavailable();
     }
     opening.gate_open = true;
-    runtime_.data_repository_registry_.create_for_query(window.id);
+    runtime_.data_repository_registry_.create_for_query(window.id, order);
     if (runtime_.window_repository_hook_for_testing)
       runtime_.window_repository_hook_for_testing(window.id);
     runtime_.task_creator_->register_query(window.id, runtime_.telemetry_context_);
@@ -2016,17 +2018,16 @@ std::shared_ptr<const sirius::telemetry::telemetry_context> SiriusContext::get_t
 duckdb::shared_ptr<sirius::planner::query> SiriusContext::create_query(
   std::vector<std::shared_ptr<sirius::pipeline::sirius_pipeline>> pipelines,
   sirius::query_id_t query_id,
-  std::shared_ptr<sirius::pipeline::completion_handler> handler,
-  sirius::telemetry::query_telemetry_info telemetry_info,
-  std::function<bool()> interrupted)
+  const window_execution& window,
+  sirius::telemetry::query_telemetry_info telemetry_info)
 {
   throw_if_not_initialized();
   auto query = duckdb::make_shared_ptr<sirius::planner::query>(
-    std::move(pipelines), telemetry_context_->context(), query_id, telemetry_info);
+    std::move(pipelines), telemetry_context_->context(), query_id, telemetry_info, window.order);
   // Pushed down to the subsystems that need it; neither retains the query itself (they extract
   // pipelines and raw operator pointers, both owned by the caller's plan). Returned rather than
   // stored so ownership sits with the sirius_engine, whose plan the query indexes.
-  task_creator_->prepare_for_query(*query, handler);
+  task_creator_->prepare_for_query(*query, window.completion);
   // Reads this query's admitted subset back off task_creator, so this must run after
   // initialize_internal has set it — otherwise scan_manager gets an empty (unnarrowed) set.
   scan_manager_->prepare_for_query(
@@ -2035,8 +2036,8 @@ duckdb::shared_ptr<sirius::planner::query> SiriusContext::create_query(
       ? true
       : query->get_pipelines().front()->get_operator_params().enable_pinned_zone_map_pruning,
     task_creator_->get_active_gpu_ids(query_id),
-    handler,
-    [this, interrupted = std::move(interrupted)] {
+    window.completion,
+    [this, interrupted = window.completion->interrupted] {
       if (get_runtime_health() == runtime_health::UNAVAILABLE) throw_runtime_unavailable();
       return interrupted && interrupted();
     });
@@ -2208,12 +2209,17 @@ SiriusContext::transparent_execution_stats SiriusContext::get_transparent_execut
   return snapshot;
 }
 
+SiriusContext::window_execution SiriusContext::lookup_window(sirius::query_id_t id) const
+{
+  std::lock_guard lock(window_completions_mutex_);
+  auto found = registered_windows_.find(sirius::value_of(id));
+  return found == registered_windows_.end() ? window_execution{} : found->second;
+}
+
 std::shared_ptr<sirius::pipeline::completion_handler> SiriusContext::window_completion(
   sirius::query_id_t id) const
 {
-  std::lock_guard lock(window_completions_mutex_);
-  auto found = window_completions_.find(sirius::value_of(id));
-  return found == window_completions_.end() ? nullptr : found->second;
+  return lookup_window(id).completion;
 }
 
 void SiriusContext::record_late_failure(sirius::transparent::late_failure_cause cause) noexcept

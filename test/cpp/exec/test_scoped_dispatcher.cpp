@@ -142,8 +142,9 @@ TEST_CASE("dispatcher drains long pending chains across handoffs", "[scoped_disp
 TEST_CASE("dispatcher handoffs honor query priority and FIFO ties", "[scoped_dispatcher]")
 {
   sirius::exec::static_thread_pool pool(1);
-  auto const first_priority = sirius::query_priority_bits(sirius::make_query_id(2));
-  auto second_priority      = first_priority;
+  sirius::exec::queue_priority first_priority =
+    sirius::query_priority_bits(sirius::make_query_id(2));
+  auto second_priority = first_priority;
   std::vector<int> expected;
   SECTION("older query overtakes a newer query's pending chain")
   {
@@ -156,6 +157,13 @@ TEST_CASE("dispatcher handoffs honor query priority and FIFO ties", "[scoped_dis
     expected        = {1, 2, 3, 4, 5};
   }
   SECTION("equal priorities yield to already queued work") { expected = {1, 4, 2, 5, 3}; }
+
+  SECTION("a later window can outrank the first dispatcher within one admission")
+  {
+    first_priority  = sirius::exec::queue_priority::for_window(sirius::make_query_id(2), {1, 2});
+    second_priority = sirius::exec::queue_priority::for_window(sirius::make_query_id(3), {1, 1});
+    expected        = {1, 4, 5, 2, 3};
+  }
 
   sirius::exec::scoped_dispatcher first(pool, 1, first_priority);
   sirius::exec::scoped_dispatcher second(pool, 1, second_priority);

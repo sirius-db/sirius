@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include "exec/queue_priority.hpp"
 #include "query_id.hpp"
 
 #include <cucascade/data/data_repository_manager.hpp>
@@ -45,7 +46,7 @@ namespace sirius::data {
  * survives until the last borrower releases it instead of dangling. The manager alone does
  * not protect its repositories: spill callers must also hold the victim's lifecycle work lease.
  *
- * Thread-safe. `get_all()` returns a snapshot built under the lock so callers can iterate
+ * Thread-safe. Snapshots are built under the lock so callers can iterate
  * without holding it — memory-pressure sweeps are long and blocking, and holding this mutex
  * across one would serialize query begin/end behind spilling.
  */
@@ -81,10 +82,16 @@ class data_repository_manager_registry {
    */
   manager_ptr create_for_query(sirius::query_id_t query_id)
   {
+    return create_for_query(query_id, {.admission_order = value_of(query_id)});
+  }
+
+  /// Publish the window's scheduling order together with its manager, before any wiring.
+  manager_ptr create_for_query(sirius::query_id_t query_id, exec::window_order order)
+  {
     auto manager = std::make_shared<manager_type>();
     {
       std::lock_guard<std::mutex> lock(_mutex);
-      auto [it, inserted] = _queries.emplace(query_id, entry{std::move(manager), nullptr});
+      auto [it, inserted] = _queries.emplace(query_id, entry{std::move(manager), nullptr, order});
       if (!inserted) {
         throw std::runtime_error(
           "data_repository_manager_registry: a manager is already registered for query " +
@@ -102,15 +109,7 @@ class data_repository_manager_registry {
     return it == _queries.end() ? nullptr : it->second.manager;
   }
 
-  /**
-   * @brief Snapshot of every live manager, in ascending query-id order.
-   *
-   * Used by the downgrade executors, which must see across all in-flight queries because
-   * memory pressure is a global condition. Ordering is deterministic so spill-candidate
-   * selection stays reproducible across runs. Note that the executors walk this snapshot in
-   * REVERSE (newest query first) to keep the oldest query's data resident; ascending is just
-   * the canonical order to return, not the sweep order.
-   */
+  /// Snapshot of every live manager in ascending window ID order, independent of spill policy.
   [[nodiscard]] std::vector<manager_ptr> get_all() const
   {
     std::lock_guard<std::mutex> lock(_mutex);
@@ -139,15 +138,21 @@ class data_repository_manager_registry {
     return it == _queries.end() ? nullptr : it->second.spill_order;
   }
 
-  /// Identity snapshot only. A spill sweep acquires one victim's lifecycle lease before
+  struct spill_candidate {
+    query_id_t id;
+    manager_ptr manager;
+    exec::window_order order;
+  };
+
+  /// A spill sweep acquires one victim's lifecycle lease before
   /// dereferencing its manager, so a snapshot cannot prolong every query's retirement.
-  [[nodiscard]] std::vector<std::pair<query_id_t, manager_ptr>> candidates() const
+  [[nodiscard]] std::vector<spill_candidate> candidates() const
   {
     std::lock_guard lock(_mutex);
-    std::vector<std::pair<query_id_t, manager_ptr>> result;
+    std::vector<spill_candidate> result;
     result.reserve(_queries.size());
     for (const auto& [id, query] : _queries) {
-      result.emplace_back(id, query.manager);
+      result.push_back({id, query.manager, query.order});
     }
     return result;
   }
@@ -203,6 +208,7 @@ class data_repository_manager_registry {
   struct entry {
     manager_ptr manager;
     spill_order_ptr spill_order;
+    exec::window_order order;
   };
 
   mutable std::mutex _mutex;
