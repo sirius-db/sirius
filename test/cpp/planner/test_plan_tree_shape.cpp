@@ -2572,8 +2572,8 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
   }
 }
 
-// Each distinct set operation deduplicates its own rows, so the DISTINCT the binder puts over it
-// must add no HASH_GROUP_BY. Any DISTINCT that can still remove rows keeps its own.
+// Each distinct set operation emits distinct rows, so the DISTINCT the binder puts over it must add
+// no HASH_GROUP_BY. Any DISTINCT that can still remove rows keeps its own.
 TEST_CASE_METHOD(plan_tree_shape_fixture,
                  "plan tree shape - DISTINCT over a deduplicating set operation plans no aggregate",
                  "[plan_tree_shape][isolated_context]")
@@ -2584,22 +2584,29 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
     return collect(plan.get(), SiriusPhysicalOperatorType::HASH_GROUP_BY).size();
   };
 
-  SECTION("distinct EXCEPT and INTERSECT deduplicate once")
+  SECTION("distinct EXCEPT and INTERSECT deduplicate each input once")
   {
     for (std::string const keyword : {"EXCEPT", "INTERSECT"}) {
       std::string const setop =
         "SELECT id, val FROM big_left " + keyword + " SELECT rid, other FROM small_right";
-      CHECK(group_by_count(setop) == 1);
-      CHECK(group_by_count(setop + " ORDER BY 1") == 1);
+      CHECK(group_by_count(setop) == 2);
+      CHECK(group_by_count(setop + " ORDER BY 1") == 2);
       // The reordering projection sits above the DISTINCT, not between it and the set operation.
-      CHECK(group_by_count("SELECT val, id FROM (" + setop + ")") == 1);
+      CHECK(group_by_count("SELECT val, id FROM (" + setop + ")") == 2);
     }
   }
 
-  SECTION("nested set operations deduplicate once each")
+  SECTION("a set operation deduplicates no input whose rows are already distinct")
   {
+    // One HASH_GROUP_BY per base input, none over the inner set operation.
     CHECK(group_by_count("(SELECT id FROM big_left EXCEPT SELECT rid FROM small_right) "
-                         "INTERSECT SELECT id FROM big_left") == 2);
+                         "INTERSECT SELECT id FROM big_left") == 3);
+    // The inputs' own HASH_GROUP_BY each.
+    CHECK(group_by_count("SELECT DISTINCT id, val FROM big_left INTERSECT "
+                         "SELECT rid, max(other) FROM small_right GROUP BY rid") == 2);
+    // ROLLUP can emit one row for two grouping sets, so its output is deduplicated.
+    CHECK(group_by_count("SELECT id FROM big_left GROUP BY id EXCEPT "
+                         "SELECT rid FROM small_right GROUP BY ROLLUP (rid)") == 3);
   }
 
   SECTION("UNION keeps its single DISTINCT")
@@ -2611,7 +2618,7 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
   SECTION("a DISTINCT on fewer columns than the set operation still deduplicates")
   {
     CHECK(group_by_count("SELECT DISTINCT id FROM (SELECT id, val FROM big_left EXCEPT "
-                         "SELECT rid, other FROM small_right)") == 2);
+                         "SELECT rid, other FROM small_right)") == 3);
   }
 
   SECTION("a DISTINCT over an ALL form still deduplicates")

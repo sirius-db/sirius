@@ -18,6 +18,7 @@
 #include "duckdb/common/exception.hpp"
 #include "duckdb/planner/bound_result_modifier.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
+#include "duckdb/planner/operator/logical_aggregate.hpp"
 #include "duckdb/planner/operator/logical_distinct.hpp"
 #include "duckdb/planner/operator/logical_set_operation.hpp"
 #include "expression/aggregate_id.hpp"
@@ -67,6 +68,16 @@ bool is_identity_projection(duckdb::LogicalOperator const& op)
   return true;
 }
 
+//! The first operator at or below @p op that is not an identity projection.
+duckdb::LogicalOperator const& below_identity_projections(duckdb::LogicalOperator const& op)
+{
+  auto const* input = &op;
+  while (is_identity_projection(*input)) {
+    input = input->children[0].get();
+  }
+  return *input;
+}
+
 //! Whether every output column of @p op is one of its distinct targets, as a plain reference.
 bool targets_every_column(duckdb::LogicalDistinct const& op)
 {
@@ -93,16 +104,27 @@ std::optional<std::size_t> child_column(duckdb::Expression const& expression, st
 
 bool sirius_physical_plan_generator::input_rows_are_distinct(duckdb::LogicalOperator const& op)
 {
-  auto const* input = &op;
-  while (is_identity_projection(*input)) {
-    input = input->children[0].get();
-  }
-  switch (input->type) {
+  auto const& input = below_identity_projections(op);
+  switch (input.type) {
     case duckdb::LogicalOperatorType::LOGICAL_UNION:
     case duckdb::LogicalOperatorType::LOGICAL_EXCEPT:
     case duckdb::LogicalOperatorType::LOGICAL_INTERSECT:
-      return set_operation_deduplicates(input->Cast<duckdb::LogicalSetOperation>());
+      return set_operation_deduplicates(input.Cast<duckdb::LogicalSetOperation>());
     default: return false;
+  }
+}
+
+bool sirius_physical_plan_generator::set_operation_input_is_distinct(
+  duckdb::LogicalOperator const& op)
+{
+  auto const& input = below_identity_projections(op);
+  switch (input.type) {
+    case duckdb::LogicalOperatorType::LOGICAL_DISTINCT:
+      return targets_every_column(input.Cast<duckdb::LogicalDistinct>());
+    // Its output holds every group key. Two grouping sets can emit the same row.
+    case duckdb::LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY:
+      return input.Cast<duckdb::LogicalAggregate>().grouping_sets.size() <= 1;
+    default: return input_rows_are_distinct(input);
   }
 }
 

@@ -430,18 +430,27 @@ sirius_physical_plan_generator::plan_except_intersect(duckdb::LogicalSetOperatio
     throw sirius::not_implemented_exception("{} keys not supported by the GPU hash join", name);
   }
 
+  // A repeated row changes no answer, and every copy of a key lands in one join partition: inputs
+  // with few distinct rows would fill a partition past cuDF's row limit.
+  auto const plan_distinct_input = [&](std::size_t i) {
+    auto& child = *op.children[i];
+    // Checked first: planning the child takes the expressions out of its projections.
+    bool const distinct = set_operation_input_is_distinct(child);
+    auto input          = create_plan(child);
+    // The join and its wrappers read each input's declared `types`.
+    require_planned_schema(input->get_types(), op.types, name + " input " + std::to_string(i));
+    return distinct ? std::move(input)
+                    : plan_full_row_dedup(std::move(input), child.estimated_cardinality);
+  };
   // Input 0 is the probe and output side, input 1 the build side.
-  auto left  = create_plan(*op.children[0]);
-  auto right = create_plan(*op.children[1]);
-  // The join and its wrappers read each input's declared `types`.
-  require_planned_schema(left->get_types(), op.types, name + " input 0");
-  require_planned_schema(right->get_types(), op.types, name + " input 1");
+  auto left  = plan_distinct_input(0);
+  auto right = plan_distinct_input(1);
 
-  // Default options retain all columns and publish no dynamic filters for NULL-equal keys.
-  auto join = make_hash_join(
-    op, std::move(left), std::move(right), std::move(conditions), set_op.join_type, op_params);
+  // Default options retain all columns and publish no dynamic filters for NULL-equal keys. The join
+  // emits each row of its distinct probe input at most once, so its output is distinct too.
   D_ASSERT(set_operation_deduplicates(op));
-  return plan_full_row_dedup(std::move(join), op.estimated_cardinality);
+  return make_hash_join(
+    op, std::move(left), std::move(right), std::move(conditions), set_op.join_type, op_params);
 }
 
 }  // namespace sirius::planner
