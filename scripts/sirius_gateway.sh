@@ -213,6 +213,8 @@ init="$logs/gateway.init.sql"
     echo "SET GLOBAL sirius_gateway_exchange_send_frames = $SIRIUS_GATEWAY_EXCHANGE_SEND_FRAMES;"
   [ -z "${SIRIUS_GATEWAY_EXCHANGE_RECV_FRAMES_PER_PEER:-}" ] ||
     echo "SET GLOBAL sirius_gateway_exchange_recv_frames_per_peer = $SIRIUS_GATEWAY_EXCHANGE_RECV_FRAMES_PER_PEER;"
+  [ -z "${SIRIUS_GATEWAY_EXCHANGE_MAX_QUEUED_BYTES:-}" ] ||
+    echo "SET GLOBAL sirius_gateway_exchange_max_queued_bytes = $SIRIUS_GATEWAY_EXCHANGE_MAX_QUEUED_BYTES;"
   echo "SET GLOBAL sirius_gateway_allow_join = $([ "$allow_join" = 1 ] && echo true || echo false);"
   [ -z "${SIRIUS_GATEWAY_JOIN_WAIT:-}" ] || echo "SET GLOBAL sirius_gateway_join_wait = $SIRIUS_GATEWAY_JOIN_WAIT;"
   [ -z "${SIRIUS_GATEWAY_STATEMENT_TIMEOUT:-}" ] ||

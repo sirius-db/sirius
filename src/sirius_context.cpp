@@ -1786,6 +1786,8 @@ std::shared_ptr<sirius::exchange::exchange_service> SiriusContext::get_exchange_
       opts.send_frames          = params.exchange_send_frames;
       opts.tcp_lanes            = params.exchange_tcp_lanes;
       opts.recv_frames_per_peer = params.exchange_recv_frames_per_peer;
+
+      opts.transport_options.max_queued_bytes = params.exchange_max_queued_bytes;
       // A batch with no room asks the GPU's downgrade executor for it, as a task would.
       // terminate() shuts the exchange down before the executors go.
       opts.transport_options.request_room = [&downgrade = get_downgrade_executor(gpu->get_id()),

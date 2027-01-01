@@ -61,21 +61,27 @@ SET GLOBAL sirius_gateway_exchange_frame_bytes = 1073742080;
 ----
 positive multiple of 256
 
+statement error
+SET GLOBAL sirius_gateway_exchange_max_queued_bytes = 0;
+----
+must be positive
+
 statement ok
 SET GLOBAL sirius_gateway_exchange_tcp_lanes = 64;
 
 statement ok
 RESET GLOBAL sirius_gateway_exchange_tcp_lanes;
 
-query IIIIII
+query IIIIIII
 SELECT current_setting('sirius_gateway_exchange_host_staging'),
        current_setting('sirius_gateway_exchange_tcp_lanes'),
        current_setting('sirius_gateway_exchange_mnnvl'),
        current_setting('sirius_gateway_exchange_frame_bytes'),
        current_setting('sirius_gateway_exchange_send_frames'),
-       current_setting('sirius_gateway_exchange_recv_frames_per_peer');
+       current_setting('sirius_gateway_exchange_recv_frames_per_peer'),
+       current_setting('sirius_gateway_exchange_max_queued_bytes');
 ----
-auto	0	auto	8388608	16	8
+auto	0	auto	8388608	16	8	1073741824
 
 # What a Sirius worker's session is given: the exchange settings as they are set here, before the
 # peers and the worker, which connects; then sirius_gateway_worker_init. Several hosts force nothing.
@@ -101,6 +107,9 @@ statement ok
 SET GLOBAL sirius_gateway_exchange_recv_frames_per_peer = 4;
 
 statement ok
+SET GLOBAL sirius_gateway_exchange_max_queued_bytes = 4294967296;
+
+statement ok
 SET GLOBAL sirius_gateway_worker_init = 'SET threads = 2';
 
 query IT
@@ -113,13 +122,17 @@ FROM sirius_gateway_test_worker_setup('10.0.0.1:27000,10.0.0.2:27001', 1);
 5	SET sirius_exchange_frame_bytes = 1048576
 6	SET sirius_exchange_send_frames = 32
 7	SET sirius_exchange_recv_frames_per_peer = 4
-8	SET sirius_exchange_peers = '10.0.0.1:27000,10.0.0.2:27001'
-9	SET sirius_exchange_worker = 1
-10	SET threads = 2
-11	SET gpu_execution = true
+8	SET sirius_exchange_max_queued_bytes = 4294967296
+9	SET sirius_exchange_peers = '10.0.0.1:27000,10.0.0.2:27001'
+10	SET sirius_exchange_worker = 1
+11	SET threads = 2
+12	SET gpu_execution = true
 
 statement ok
 RESET GLOBAL sirius_gateway_worker_init;
+
+statement ok
+RESET GLOBAL sirius_gateway_exchange_max_queued_bytes;
 
 statement ok
 RESET GLOBAL sirius_gateway_exchange_recv_frames_per_peer;
@@ -334,6 +347,11 @@ set on every worker by the gateway
 
 statement error con2
 SET sirius_exchange_send_frames = 32;
+----
+set on every worker by the gateway
+
+statement error con2
+SET sirius_exchange_max_queued_bytes = 4294967296;
 ----
 set on every worker by the gateway
 

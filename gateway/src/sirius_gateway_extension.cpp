@@ -82,6 +82,14 @@ void check_frame_bytes(ClientContext&, SetScope, Value& parameter)
   }
 }
 
+void check_queued_bytes(ClientContext&, SetScope, Value& parameter)
+{
+  refuse_null(parameter);
+  if (UBigIntValue::Get(parameter) == 0) {
+    throw InvalidInputException("sirius_gateway_exchange_max_queued_bytes must be positive");
+  }
+}
+
 void check_frames(ClientContext&, SetScope, Value& parameter)
 {
   refuse_null(parameter);
@@ -676,6 +684,11 @@ void LoadInternal(ExtensionLoader& loader)
          LogicalType::UBIGINT,
          Value::UBIGINT(8),
          check_frames);
+  option("sirius_gateway_exchange_max_queued_bytes",
+         "sirius_exchange_max_queued_bytes for every worker",
+         LogicalType::UBIGINT,
+         Value::UBIGINT(1ull << 30),
+         check_queued_bytes);
   option("sirius_gateway_log_dir",
          "Directory for worker init files and logs; empty uses a temporary one",
          LogicalType::VARCHAR,

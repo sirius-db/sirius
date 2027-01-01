@@ -84,6 +84,7 @@ sirius:
       # frame_bytes: 16777216
       # send_frames: 32
       # recv_frames_per_peer: 16  # over TCP lanes, one frame in flight per lane
+      # max_queued_bytes: 4294967296  # the send queue; the batches in it hold GPU memory
     # ucx:                      # default: tcp on the interface that holds the worker's address
     #   rails: true             # every transport on the GPU rail NICs
 ```
@@ -113,6 +114,7 @@ number or list, stops the scripts before they apply any of it. `gateway.min_work
 | `exchange.frame_bytes` | `SIRIUS_GATEWAY_EXCHANGE_FRAME_BYTES` | 8388608 | `sirius_gateway_exchange_frame_bytes`: the exchange's frame size |
 | `exchange.send_frames` | `SIRIUS_GATEWAY_EXCHANGE_SEND_FRAMES` | 16 | `sirius_gateway_exchange_send_frames`: send frames shared by a worker's peers |
 | `exchange.recv_frames_per_peer` | `SIRIUS_GATEWAY_EXCHANGE_RECV_FRAMES_PER_PEER` | 8 | `sirius_gateway_exchange_recv_frames_per_peer`: receive frames each peer may fill; over TCP lanes, one frame in flight per lane |
+| `exchange.max_queued_bytes` | `SIRIUS_GATEWAY_EXCHANGE_MAX_QUEUED_BYTES` | 1073741824 | `sirius_gateway_exchange_max_queued_bytes`: bytes queued to a worker's peers before its exchange sinks wait |
 | `ucx.tls` | `UCX_TLS` | `cuda_copy,cuda_ipc,tcp,self`; `all` with `ucx.rails: true` | UCX transports; the default is `scripts/launcher_env.sh`'s |
 | `ucx.net_devices` | `UCX_NET_DEVICES` | the interface of the worker's address; the rail NICs with `ucx.rails: true` | UCX devices, for example `mlx5_0:1`. Never list bond0 with rail NICs: UCX then hangs reaching a peer's bond0 address from a rail NIC |
 | `ucx.rails` | `SIRIUS_UCX_RAILS` | `false` | `true` puts UCX on the host's GPU rail NICs: `ucx.tls` then defaults to `all` and `ucx.net_devices` to the active RDMA ports in no bond at the highest link speed (on GB200 nodes `mlx5_0:1,mlx5_1:1,mlx5_4:1,mlx5_5:1`). Notifications over RC on them let the exchange over NVLink reach full speed. A launcher that starts workers fails on a host without such NICs; a gateway that starts none only takes `exchange.host_staging: never` from it |

@@ -239,6 +239,12 @@ would bound it). With that sizing one GPU pair moved 670 to 687 GB/s, and 606 wi
 frames per peer; with `tcp` on bond0 for the notifications, 623 to 652 and 471 to 488. With the
 default sizes it moved 312.
 
+`sirius_exchange_max_queued_bytes` (1 GiB) limits the batches that wait for those frames: an
+exchange sink's send waits while more is queued. A larger queue keeps more writes in flight, and its
+batches hold GPU memory meanwhile. On two AWS `g7e.12xlarge` hosts over TCP lanes, 4 GiB with 32
+send frames and 16 receive frames per peer made exchange-heavy queries 14 to 17% faster than the
+defaults; the three settings were not measured apart.
+
 `scripts/distributed_test_nixl_pairs.sh <node1>,<node2>` runs the hidden `[nixl_pairs]` test on
 two nodes of a Slurm partition, one worker per GPU paired with the same GPU on the other node: one
 and four pairs, one and both directions, 1 GB and 128 MB batches, then smaller batches, then a
@@ -712,8 +718,9 @@ which every worker reads from the same shared storage, so 4 GPUs are no faster t
   they spill like any port's batches. It binds that repository when the query sets its pipeline,
   before any task is asked of it, and moves there what arrived earlier. Until then those
   arrivals, and batches held for a stream not yet attached, stay outside any repository and
-  cannot spill. Exchange sinks' sends block once a worker's queued sends exceed 1 GiB
-  (`transport::options::max_queued_bytes`; #2376); an all-gather's tables are queued over it.
+  cannot spill. Exchange sinks' sends block once a worker's queued sends exceed
+  `sirius_exchange_max_queued_bytes` (1 GiB by default; #2376); an all-gather's tables are queued
+  over it.
 - **Spill order of an ordered gather:** the source's port is a PIPELINE barrier, which the spill
   order (`pipeline::make_spill_order`) ranks as an input in use. So the downgrade executor
   reaches an ordered gather's waiting batches after the repositories whose consumers still wait

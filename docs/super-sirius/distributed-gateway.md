@@ -531,6 +531,7 @@ when they are used, so a change applies from the next statement.
 | `sirius_gateway_exchange_frame_bytes` | 8388608 | `sirius_exchange_frame_bytes` for every worker |
 | `sirius_gateway_exchange_send_frames` | 16 | `sirius_exchange_send_frames` for every worker |
 | `sirius_gateway_exchange_recv_frames_per_peer` | 8 | `sirius_exchange_recv_frames_per_peer` for every worker; over TCP lanes, one frame in flight per lane |
+| `sirius_gateway_exchange_max_queued_bytes` | 1073741824 | `sirius_exchange_max_queued_bytes` for every worker |
 | `sirius_gateway_log_dir` | temporary | Worker init files and logs. One gateway per directory: the default is per process, so a program that opens two gateway databases must set it for each. The gateway creates it with mode 700; a directory that is already there must belong to the gateway's user |
 | `sirius_gateway_allow_join` | false | Lets clients call `sirius_gateway_add_worker` and `sirius_gateway_drop_worker`, for nodes to register their workers |
 | `sirius_gateway_min_workers` | 1 | Registered workers the first statement waits for before it starts them |

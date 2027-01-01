@@ -310,6 +310,9 @@ struct operator_params {
   /// Distributed execution: receive frames (credits) each peer may fill; over TCP lanes, one per
   /// lane in flight.
   uint32_t exchange_recv_frames_per_peer = 8;
+  /// Distributed execution: an exchange sink's send waits while more bytes than this are queued to
+  /// peers (sirius::exchange::transport::options::max_queued_bytes).
+  uint64_t exchange_max_queued_bytes = 1ull << 30;
   /// Distributed execution: TCP lanes per worker to workers on other hosts; 0 shares 16 among the
   /// workers on this host.
   uint32_t exchange_tcp_lanes = 0;
