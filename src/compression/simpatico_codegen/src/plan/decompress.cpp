@@ -1132,6 +1132,10 @@ std::unique_ptr<cudf::column> try_dict_gather_fast_path(PlanTree const& tree,
   if (sel) {
     rows = sel->survivor_count;
   } else {
+    // The fused gather copies a row's key a byte at a time. Past 8B, keys whose pool stays in L1
+    // (as try_decode_constant_width measures it) decode faster as codes and then that gather's 16B
+    // chunks, and so do all keys past 16B.
+    if (width > 16 || (width > 8 && keys * width <= (std::int64_t{1} << 20))) return nullptr;
     auto const* const codes = node_rep(codes_nid, tree);
     if (!codes || tree.nodes[codes_nid].op != "bitpack" || !tree.nodes[codes_nid].children.empty())
       return nullptr;
