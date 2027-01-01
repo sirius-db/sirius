@@ -49,6 +49,7 @@
 #include "planner/decimal_sum_input_bounds.hpp"
 #include "planner/sirius_physical_plan_generator.hpp"
 #include "planner/sirius_plan_projection_utils.hpp"
+#include "planner/ungrouped_distinct_split.hpp"
 #include "sirius/exception.hpp"
 #include "sirius_context.hpp"
 
@@ -1058,6 +1059,19 @@ sirius_physical_plan_generator::create_plan(duckdb::LogicalAggregate& op)
         "grouped FIRST is not supported over several grouping sets or beside a grouping function "
         "(falling back to CPU); an ordered last() counts as first(): " +
         aggregate.ToString());
+    }
+  }
+
+  // An ungrouped COUNT(DISTINCT)'s partial result is a LIST, which no exchange between workers
+  // carries.
+  if (context.registered_state &&
+      context.registered_state->Get<duckdb::SiriusContext>("sirius_state") &&
+      duckdb::query_operator_options(context)->distributed()) {
+    if (auto split = split_ungrouped_distinct(context, op)) {
+      return push_projection(create_plan(static_cast<duckdb::LogicalOperator&>(*split->aggregate)),
+                             sirius::from_duckdb_vec(op.types),
+                             std::move(split->outputs),
+                             op.estimated_cardinality);
     }
   }
 

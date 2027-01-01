@@ -33,9 +33,19 @@ statement ok
 COPY (SELECT i::INTEGER AS x, 99::BIGINT AS file_row_number FROM range(3) t(i))
 TO '{TEST_DIR}/distributed_aggregate_rows.parquet' (FORMAT PARQUET, FIELD_IDS {x: 10, file_row_number: 11});
 
+# Values that a COUNT(DISTINCT) could count wrongly: NULLs, NaN, both zeros, strings.
+statement ok
+COPY (SELECT CASE WHEN i % 5 = 0 THEN NULL ELSE i % 700 END AS n, CASE WHEN i % 11 = 0 THEN NULL ELSE 'value ' || (i % 900) END AS s, CASE i % 6 WHEN 0 THEN 'NaN'::DOUBLE WHEN 1 THEN 0.0::DOUBLE WHEN 2 THEN -(0.0::DOUBLE) ELSE (i % 50) / 4 END AS f, (i % 777 / 100)::DECIMAL(7, 2) AS p, DATE '2000-01-01' + (i % 400)::INTEGER AS t, i::INTEGER AS i, (i % 9)::DOUBLE / 8 AS x, i % 2 = 0 AS b FROM range(0, 3000) r(i)) TO '{TEST_DIR}/distributed_aggregate_shapes_0.parquet';
+
+statement ok
+COPY (SELECT CASE WHEN i % 5 = 0 THEN NULL ELSE i % 700 END AS n, CASE WHEN i % 11 = 0 THEN NULL ELSE 'value ' || (i % 900) END AS s, CASE i % 6 WHEN 0 THEN 'NaN'::DOUBLE WHEN 1 THEN 0.0::DOUBLE WHEN 2 THEN -(0.0::DOUBLE) ELSE (i % 50) / 4 END AS f, (i % 777 / 100)::DECIMAL(7, 2) AS p, DATE '2000-01-01' + (i % 400)::INTEGER AS t, i::INTEGER AS i, (i % 9)::DOUBLE / 8 AS x, i % 2 = 0 AS b FROM range(3000, 6000) r(i)) TO '{TEST_DIR}/distributed_aggregate_shapes_1.parquet';
+
 # The runner's own DuckDB reads the same files: its answers are the expected ones.
 statement ok
 CREATE VIEW fact AS FROM read_parquet('{TEST_DIR}/distributed_aggregate_fact_*.parquet');
+
+statement ok
+CREATE VIEW shapes AS FROM read_parquet('{TEST_DIR}/distributed_aggregate_shapes_*.parquet');
 
 statement ok
 SET GLOBAL sirius_gateway_duckdb_binary = '{BUILD_DIRECTORY}/duckdb';
@@ -54,6 +64,9 @@ SELECT count(*) FROM sirius_gateway_start(2, gpus := '0,0', quack_base_port := 1
 
 statement ok
 FROM sirius_gateway_run('CREATE VIEW fact AS FROM read_parquet(''{TEST_DIR}/distributed_aggregate_fact_*.parquet'')');
+
+statement ok
+FROM sirius_gateway_run('CREATE VIEW shapes AS FROM read_parquet(''{TEST_DIR}/distributed_aggregate_shapes_*.parquet'')');
 
 # The workers hash-partition the groups among themselves and each one aggregates its share.
 query IIIII rowsort groups
@@ -92,6 +105,204 @@ FROM sirius_gateway_run('SELECT d, count(*), sum(v) FROM fact WHERE k % 3 = 0 GR
 
 query III rowsort filtered
 SELECT d, count(*), sum(v) FROM fact WHERE k % 3 = 0 GROUP BY d;
+----
+
+# Two ungrouped aggregates joined are one row: each is on worker 0 alone.
+query II nosort two_scalars
+FROM sirius_gateway_run('SELECT * FROM (SELECT count(*) AS a FROM fact) x, (SELECT sum(v) AS b FROM fact WHERE g = 3) y');
+----
+
+query II nosort two_scalars
+SELECT * FROM (SELECT count(*) AS a FROM fact) x, (SELECT sum(v) AS b FROM fact WHERE g = 3) y;
+----
+
+# So are two over an empty input, whose row only worker 0 makes.
+query II nosort empty_scalars
+FROM sirius_gateway_run('SELECT * FROM (SELECT count(*) AS a FROM fact WHERE k < 0) x, (SELECT max(v) AS b FROM fact WHERE k < 0) y');
+----
+
+query II nosort empty_scalars
+SELECT * FROM (SELECT count(*) AS a FROM fact WHERE k < 0) x, (SELECT max(v) AS b FROM fact WHERE k < 0) y;
+----
+
+# An aggregate of an aggregate counts one row.
+query I nosort scalar_of_scalar
+FROM sirius_gateway_run('SELECT count(*) FROM (SELECT max(k) AS m FROM fact) x');
+----
+
+query I nosort scalar_of_scalar
+SELECT count(*) FROM (SELECT max(k) AS m FROM fact) x;
+----
+
+# A group of an aggregate's row holds one row: the hash exchange starts from worker 0 alone.
+query II rowsort group_of_scalar
+FROM sirius_gateway_run('SELECT m % 7 AS r, count(*) FROM (SELECT max(k) AS m FROM fact) x GROUP BY r');
+----
+
+query II rowsort group_of_scalar
+SELECT m % 7 AS r, count(*) FROM (SELECT max(k) AS m FROM fact) x GROUP BY r;
+----
+
+# The distinct sets of an ungrouped COUNT(DISTINCT) are not sent: its input rows are gathered.
+query IIII nosort distinct
+FROM sirius_gateway_run('SELECT count(DISTINCT d), count(DISTINCT g), count(*), sum(v) FROM fact WHERE k > 10');
+----
+
+query IIII nosort distinct
+SELECT count(DISTINCT d), count(DISTINCT g), count(*), sum(v) FROM fact WHERE k > 10;
+----
+
+# Only one worker has rows.
+query I nosort distinct_one_file
+FROM sirius_gateway_run('SELECT count(DISTINCT d) FROM fact WHERE k < 500');
+----
+
+query I nosort distinct_one_file
+SELECT count(DISTINCT d) FROM fact WHERE k < 500;
+----
+
+# With one distinct column the rows are grouped by it, and the groups' counts and sums are added up.
+query IIIIIIII nosort distinct_one
+FROM sirius_gateway_run('SELECT count(DISTINCT d), count(*), sum(v), avg(v), min(k), max(k), count(*) FILTER (WHERE g = 1), sum(v) FILTER (WHERE k < 0) FROM fact');
+----
+
+query IIIIIIII nosort distinct_one
+SELECT count(DISTINCT d), count(*), sum(v), avg(v), min(k), max(k), count(*) FILTER (WHERE g = 1), sum(v) FILTER (WHERE k < 0) FROM fact;
+----
+
+# No row reaches any worker: the counts are 0 and the rest is NULL.
+query IIIIII nosort distinct_empty
+FROM sirius_gateway_run('SELECT count(DISTINCT d), count(*), count(v), sum(v), avg(v), max(k) FROM fact WHERE k < 0');
+----
+
+query IIIIII nosort distinct_empty
+SELECT count(DISTINCT d), count(*), count(v), sum(v), avg(v), max(k) FROM fact WHERE k < 0;
+----
+
+# Only one worker has rows.
+query IIII nosort distinct_one_file_mixed
+FROM sirius_gateway_run('SELECT count(DISTINCT d), count(*), sum(v), avg(v) FROM fact WHERE k < 500');
+----
+
+query IIII nosort distinct_one_file_mixed
+SELECT count(DISTINCT d), count(*), sum(v), avg(v) FROM fact WHERE k < 500;
+----
+
+# NULLs are not counted, but the rows that hold them are.
+query IIIIIIIII nosort distinct_n
+FROM sirius_gateway_run('SELECT count(DISTINCT n), count(n), count(*), sum(i), round(avg(p), 6), avg(i), min(s), max(t), max(b) FROM shapes');
+----
+
+query IIIIIIIII nosort distinct_n
+SELECT count(DISTINCT n), count(n), count(*), sum(i), round(avg(p), 6), avg(i), min(s), max(t), max(b) FROM shapes;
+----
+
+# A string.
+query IIIIIIIII nosort distinct_s
+FROM sirius_gateway_run('SELECT count(DISTINCT s), count(s), count(*), sum(i), round(avg(p), 6), avg(i), min(s), max(t), max(b) FROM shapes');
+----
+
+query IIIIIIIII nosort distinct_s
+SELECT count(DISTINCT s), count(s), count(*), sum(i), round(avg(p), 6), avg(i), min(s), max(t), max(b) FROM shapes;
+----
+
+# NaN is one value, and so are the two zeros.
+query IIIIIIIII nosort distinct_f
+FROM sirius_gateway_run('SELECT count(DISTINCT f), count(f), count(*), sum(i), round(avg(p), 6), avg(i), min(s), max(t), max(b) FROM shapes');
+----
+
+query IIIIIIIII nosort distinct_f
+SELECT count(DISTINCT f), count(f), count(*), sum(i), round(avg(p), 6), avg(i), min(s), max(t), max(b) FROM shapes;
+----
+
+# A decimal.
+query IIIIIIIII nosort distinct_p
+FROM sirius_gateway_run('SELECT count(DISTINCT p), count(p), count(*), sum(i), round(avg(p), 6), avg(i), min(s), max(t), max(b) FROM shapes');
+----
+
+query IIIIIIIII nosort distinct_p
+SELECT count(DISTINCT p), count(p), count(*), sum(i), round(avg(p), 6), avg(i), min(s), max(t), max(b) FROM shapes;
+----
+
+# A date.
+query IIIIIIIII nosort distinct_t
+FROM sirius_gateway_run('SELECT count(DISTINCT t), count(t), count(*), sum(i), round(avg(p), 6), avg(i), min(s), max(t), max(b) FROM shapes');
+----
+
+query IIIIIIIII nosort distinct_t
+SELECT count(DISTINCT t), count(t), count(*), sum(i), round(avg(p), 6), avg(i), min(s), max(t), max(b) FROM shapes;
+----
+
+# Every value is NULL.
+query IIII nosort distinct_null
+FROM sirius_gateway_run('SELECT count(DISTINCT n), count(n), count(*), avg(n) FROM shapes WHERE n IS NULL');
+----
+
+query IIII nosort distinct_null
+SELECT count(DISTINCT n), count(n), count(*), avg(n) FROM shapes WHERE n IS NULL;
+----
+
+# Two of them joined, as in TPC-DS Q28.
+query IIII nosort distinct_join
+FROM sirius_gateway_run('SELECT * FROM (SELECT count(DISTINCT d) AS a, avg(d) AS m FROM fact WHERE g = 1) x, (SELECT count(DISTINCT v) AS b, sum(k) AS n FROM fact WHERE g = 2) y');
+----
+
+query IIII nosort distinct_join
+SELECT * FROM (SELECT count(DISTINCT d) AS a, avg(d) AS m FROM fact WHERE g = 1) x, (SELECT count(DISTINCT v) AS b, sum(k) AS n FROM fact WHERE g = 2) y;
+----
+
+# Several distinct columns: the input rows are gathered, with their NULLs and strings.
+query IIIIII nosort distinct_several
+FROM sirius_gateway_run('SELECT count(DISTINCT n), count(DISTINCT s), count(DISTINCT f), count(*), sum(i), round(avg(p), 6) FROM shapes');
+----
+
+query IIIIII nosort distinct_several
+SELECT count(DISTINCT n), count(DISTINCT s), count(DISTINCT f), count(*), sum(i), round(avg(p), 6) FROM shapes;
+----
+
+# The same without a row.
+query IIIIII nosort distinct_several_empty
+FROM sirius_gateway_run('SELECT count(DISTINCT n), count(DISTINCT s), count(DISTINCT f), count(*), sum(i), round(avg(p), 6) FROM shapes WHERE i < 0');
+----
+
+query IIIIII nosort distinct_several_empty
+SELECT count(DISTINCT n), count(DISTINCT s), count(DISTINCT f), count(*), sum(i), round(avg(p), 6) FROM shapes WHERE i < 0;
+----
+
+# A floating-point sum is not split by value either.
+query IIII nosort distinct_float
+FROM sirius_gateway_run('SELECT count(DISTINCT n), count(*), sum(x), max(f) FROM shapes WHERE f = f AND f < 100');
+----
+
+query IIII nosort distinct_float
+SELECT count(DISTINCT n), count(*), sum(x), max(f) FROM shapes WHERE f = f AND f < 100;
+----
+
+# So are those of a COUNT(DISTINCT) with a FILTER.
+query III nosort distinct_filtered
+FROM sirius_gateway_run('SELECT count(DISTINCT n) FILTER (WHERE b), count(*), stddev_samp(i) IS NULL FROM shapes');
+----
+
+query III nosort distinct_filtered
+SELECT count(DISTINCT n) FILTER (WHERE b), count(*), stddev_samp(i) IS NULL FROM shapes;
+----
+
+# A grouped STDDEV_SAMP's rows meet by group key, so no worker sends a partial variance.
+query III rowsort stddev
+FROM sirius_gateway_run('SELECT g, count(*), round(stddev_samp(v), 3) FROM fact GROUP BY g');
+----
+
+query III rowsort stddev
+SELECT g, count(*), round(stddev_samp(v), 3) FROM fact GROUP BY g;
+----
+
+# One row per group: NULL, on whichever worker the group is.
+query II rowsort stddev_one_row
+FROM sirius_gateway_run('SELECT k, stddev_samp(v) FROM fact WHERE k < 5 GROUP BY k');
+----
+
+query II rowsort stddev_one_row
+SELECT k, stddev_samp(v) FROM fact WHERE k < 5 GROUP BY k;
 ----
 
 # The schema hides the stored 99 and the scan generates row numbers 0, 1 and 2 in its place.
