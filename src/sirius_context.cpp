@@ -1778,7 +1778,7 @@ std::shared_ptr<sirius::exchange::exchange_service> SiriusContext::get_exchange_
           gpus);
       }
       auto* gpu  = memory.get_memory_space(cucascade::memory::Tier::GPU, 0);
-      auto* host = memory.get_memory_space(cucascade::memory::Tier::HOST, 0);
+      auto* host = sirius::exchange::worker_host_space(memory);
       sirius::exchange::nixl_exchange_options opts;
       opts.staging              = params.exchange_host_staging;
       opts.mnnvl                = params.exchange_mnnvl;
