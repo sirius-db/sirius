@@ -35,6 +35,7 @@
 #include <cucascade/cudf/datasource.hpp>
 #include <duckdb/catalog/catalog.hpp>
 #include <duckdb/catalog/catalog_entry/duck_table_entry.hpp>
+#include <duckdb/common/exception.hpp>
 #include <duckdb/execution/physical_plan_generator.hpp>
 #include <duckdb/main/attached_database.hpp>
 #include <duckdb/main/client_context.hpp>
@@ -968,6 +969,69 @@ TEST_CASE("Native decode rejects metadata from an earlier checkpoint",
   std::move(*fixture.window).finish();
   fixture.window.reset();
   exec_ok(con, "ROLLBACK");
+}
+
+TEST_CASE("Interrupting native visibility capture leaves the coalescer unbound",
+          "[scan][integration][native_mvcc_delete][native_visibility_interrupt]")
+{
+  constexpr std::size_t group_rows = 122880;
+  constexpr std::size_t op         = 7;
+  auto const groups                = GENERATE(64u, 65u);
+  auto const rows                  = (groups - 1) * group_rows + 128;
+  CAPTURE(groups);
+  native_database fixture;
+  auto& con = *fixture.connection;
+  exec_ok(con, "SET gpu_execution=false");
+  {
+    sirius::test::scoped_sirius_setting threads(con, "threads", std::uint64_t{1});
+    exec_ok(con, "CREATE TABLE items AS SELECT range::INTEGER AS id FROM range(" +
+                   std::to_string(rows) + ")");
+    exec_ok(con, "CHECKPOINT");
+  }
+
+  auto check_binding = [&](bool all_pruned, std::size_t checks) {
+    CAPTURE(all_pruned, checks);
+    {
+      auto info          = native_info(fixture, 64, all_pruned);
+      info->catalog_name = fixture.attach_alias;
+      auto const query   = sirius::value_of(fixture.window->query_id());
+      duckdb_native_gpu_ingestible scan(std::move(info));
+      scan.ensure_metadata_prepared();
+      REQUIRE(scan.walk_plan_for_testing().n_row_groups == groups);
+      REQUIRE(scan.walk_plan_for_testing().pruned_row_groups == (all_pruned ? groups : 0u));
+
+      for (std::size_t stop = 1; stop <= checks; ++stop) {
+        CAPTURE(stop);
+        auto coalescer    = scan.create_batch_coalescer();
+        std::size_t calls = 0;
+        auto interrupt    = [&] {
+          if (++calls == stop) throw duckdb::InterruptException();
+        };
+        REQUIRE_THROWS_AS(scan.bind_disk_visibility(*coalescer, query, op, interrupt),
+                          duckdb::InterruptException);
+        REQUIRE(calls == stop);
+        REQUIRE_THROWS_AS(scan.check_disk_binding(*coalescer, query, op), std::logic_error);
+
+        calls = 0;
+        scan.bind_disk_visibility(*coalescer, query, op, [&] { ++calls; });
+        REQUIRE(calls == checks);
+        scan.check_disk_binding(*coalescer, query, op);
+      }
+    }
+    std::move(*fixture.window).finish();
+    fixture.window.reset();
+    exec_ok(con, "ROLLBACK");
+  };
+
+  // Two window checks plus the start and end of each pass. Physical group 64
+  // adds one check per pass even when every group is pruned.
+  check_binding(/*all_pruned=*/true, groups == 64 ? 6 : 8);
+  if (groups == 65) {
+    check_binding(/*all_pruned=*/false, 8);
+    exec_ok(con, "DELETE FROM items WHERE id = " + std::to_string(rows - 1));
+    // Two checks around mask construction and one after output allocation.
+    check_binding(/*all_pruned=*/false, 11);
+  }
 }
 
 TEST_CASE("Native delete masks follow range order and release unused storage",

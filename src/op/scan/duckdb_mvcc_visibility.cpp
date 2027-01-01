@@ -116,22 +116,27 @@ scan_manager::mvcc_chunk_mask capture_native_group_mask(
   duckdb::ClientContext& context,
   duckdb::shared_ptr<duckdb::RowGroup> const& group,
   duckdb::TransactionData snapshot,
-  std::size_t index,
   std::size_t start,
-  std::size_t rows)
+  std::size_t rows,
+  std::function<void()> const& check_running)
 {
-  duckdb::SegmentNode<duckdb::RowGroup> node(start, group, index);
-  auto const stats = duckdb::RowGroup::GetPartitionStats(node, snapshot);
-  if (!stats.row_start.IsValid() || stats.row_start.GetIndex() != start || stats.count > rows ||
-      node.GetNode().count.load() != rows || rows > std::numeric_limits<std::int32_t>::max())
+  // The caller validates the live node's index and row start under the tree lock.
+  // Only an exact match for this snapshot can skip selection, including on a cold read.
+  if (rows > std::numeric_limits<std::int32_t>::max() || group->count.load() != rows)
     throw std::runtime_error("native visibility partition geometry changed");
-  if (!needs_visibility_check(stats, rows)) return {};
+  auto const visible = group->GetVisibleRowCount(snapshot);
+  if (group->count.load() != rows || visible > rows)
+    throw std::runtime_error("native visibility partition geometry changed");
+  if (visible == rows) return {};
 
+  check_running();
   auto storage = allocate_native_words(context, detail::mask_word_count(rows));
   std::span<std::uint32_t> words{storage.words.get(), storage.remaining};
   std::fill(words.begin(), words.end(), 0u);
   mvcc_row_group_slice slice{group.get(), start, 0, rows, true};
-  if (!fill_keep_mask_for_row_groups(std::span{&slice, 1}, snapshot, words)) return {};
+  auto const masked = fill_keep_mask_for_row_groups(std::span{&slice, 1}, snapshot, words);
+  check_running();
+  if (!masked) return {};
   return {std::move(storage.words), rows};
 }
 

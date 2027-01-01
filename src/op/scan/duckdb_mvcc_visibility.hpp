@@ -24,6 +24,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <span>
 #include <vector>
@@ -64,9 +65,9 @@ scan_manager::mvcc_chunk_mask capture_native_group_mask(
   duckdb::ClientContext& context,
   duckdb::shared_ptr<duckdb::RowGroup> const& group,
   duckdb::TransactionData snapshot,
-  std::size_t index,
   std::size_t start,
-  std::size_t rows);
+  std::size_t rows,
+  std::function<void()> const& check_running);
 
 /// Returns the physical row count even for a fully visible batch with no mask.
 struct native_batch_mask {

@@ -622,30 +622,37 @@ void duckdb_native_gpu_ingestible::bind_disk_visibility(
   if (collection->GetRowGroupCount() != n)
     throw std::runtime_error("native visibility row-group count changed");
 
-  // Take a strong reference under the tree lock. Stats, allocation and version reads must
-  // happen outside that lock. No transaction or RowGroup reference escapes this function.
-  auto borrow = [&](std::size_t i) -> duckdb::shared_ptr<duckdb::RowGroup> {
-    auto lock = tree->Lock();
-    auto node = tree->GetSegmentByIndex(lock, static_cast<std::int64_t>(i));
-    if (!node || node->GetIndex() != i || node->GetRowStart() != _plan.row_group_start[i] ||
-        node->GetCount() != _plan.row_count[i])
-      throw std::runtime_error("native visibility live row group does not match plan");
-    return node->ReferenceNode();
-  };
-
   disk_scan_visibility state{
     query, op, _info->contract_id, _checkpoint_iteration, _block_manager, {}};
+  // Bound the distance between cancellation checks on the cheap path, including
+  // pruned groups. Mask construction and output allocation have separate checks.
+  constexpr std::size_t check_interval = 64;
   state.groups.reserve(n);
   std::vector<duckdb::shared_ptr<duckdb::RowGroup>> refs(n);
   detail::native_mask_capacity capacity{*_info, coalescer.target_batch_bytes()};
+  // Copy only on capture. The saved reference keeps the object alive through revalidation.
+  auto visit = [&](std::size_t i, bool recheck) -> char const* {
+    auto lock = tree->Lock();
+    auto node = tree->GetSegmentByIndex(lock, static_cast<std::int64_t>(i));
+    if (!node || !node->HasNode() || node->GetIndex() != i ||
+        node->GetRowStart() != _plan.row_group_start[i] || node->GetCount() != _plan.row_count[i])
+      return "native visibility live row group does not match plan";
+    auto const& live = node->ReferenceNode();
+    if (recheck) {
+      if (live.get() != refs[i].get()) return "native visibility row group replaced";
+    } else {
+      refs[i] = live;
+    }
+    return nullptr;
+  };
   for (std::size_t i = 0; i < n; ++i) {
-    check_running();
+    if (i % check_interval == 0) check_running();
     auto& g = state.groups.emplace_back(disk_scan_visibility::group{
       _plan.row_group_start[i], _plan.row_count[i], _plan.row_group_pruned_by_stats[i]});
     if (g.pruned) continue;
-    refs[i] = borrow(i);
+    if (auto error = visit(i, false)) throw std::runtime_error(error);
     if (!g.rows) continue;
-    g.mask = capture_native_group_mask(context, refs[i], snapshot, i, g.start, g.rows);
+    g.mask = capture_native_group_mask(context, refs[i], snapshot, g.start, g.rows, check_running);
     ++state.pending;
     std::optional<std::size_t> range;
     if (g.mask->has_mask()) {
@@ -654,16 +661,19 @@ void duckdb_native_gpu_ingestible::bind_disk_visibility(
     }
     capacity.add(g.rows, g.mask->has_mask(), range);
   }
+  check_running();
   state.output = allocate_native_words(context, capacity.words());
+  if (state.output.words) check_running();
 
   if (collection.get() != _plan.storage->GetRowGroupCollection().get() ||
       tree.get() != collection->GetRowGroups().get() || collection->GetRowGroupCount() != n)
     throw std::runtime_error("native visibility collection changed");
   for (std::size_t i = 0; i < n; ++i) {
-    check_running();
-    if (refs[i] && borrow(i).get() != refs[i].get())
-      throw std::runtime_error("native visibility row group replaced");
+    if (i % check_interval == 0) check_running();
+    if (!refs[i]) continue;
+    if (auto error = visit(i, true)) throw std::runtime_error(error);
   }
+  check_running();
   auto const now = duckdb::DuckTransaction::Get(context, database).GetSnapshotView();
   if (now.transaction_id != view.transaction_id || !(now.visibility_bound == view.visibility_bound))
     throw std::runtime_error("native visibility snapshot changed");
