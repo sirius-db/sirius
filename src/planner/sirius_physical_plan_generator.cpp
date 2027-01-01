@@ -2784,6 +2784,7 @@ void sirius_physical_plan_generator::insert_gpu_pipeline_operators(
   if (sirius_ctx && sirius_ctx->physical_counters()->track_units &&
       sirius_ctx->physical_counters()->after_lowering_for_testing)
     sirius_ctx->physical_counters()->after_lowering_for_testing();
+  if (check_after_lowering) check_after_lowering();
   if (op_params.distributed()) {
     // The scans above took this worker's share; without the exchanges each worker's answer is
     // partial.

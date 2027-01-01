@@ -15,6 +15,8 @@
  */
 
 #include "../operator/operator_test_utils.hpp"
+#include "exchange/exchange_service.hpp"
+#include "exchange/loopback_fabric.hpp"
 #include "exec/cancel_token.hpp"
 #include "exec/stream_plan_bindings.hpp"
 #include "exec/streaming_fragment.hpp"
@@ -71,6 +73,7 @@
 #include <optional>
 #include <set>
 #include <stdexcept>
+#include <stop_token>
 #include <string>
 #include <thread>
 #include <tuple>
@@ -2611,6 +2614,497 @@ TEST_CASE_METHOD(fragment_fixture,
     con->Rollback();
     throw;
   }
+}
+
+namespace {
+std::unique_ptr<duckdb::DuckDB> open_single_slot_db()
+{
+  sirius::test::scratch_dir scratch{"shared_fragments"};
+  auto const config = scratch.path() / "one_slot.yaml";
+  std::ofstream(config) << R"(sirius:
+  max_concurrent_queries: 1
+  topology: {num_gpus: 1}
+  space:
+    gpu: [{device_id: 0, memory_capacity: 2Gi}]
+    host: [{numa_id: 0, memory_capacity: 4Gi}]
+)";
+  return sirius::test::open_sirius_db(nullptr, config);
+}
+}  // namespace
+
+TEST_CASE("Shared planning rejects nested admission before it can wait on its own slot",
+          "[isolated_context][streaming_fragment][shared_fragment][shared_planning]")
+{
+  auto db = open_single_slot_db();
+  duckdb::Connection con(*db);
+  auto runtime = sirius::test::get_registered_sirius_context(con);
+  auto& ctx    = *con.context;
+  execute_sql(con, "CREATE TABLE vectors(id INTEGER, vec FLOAT[3])");
+  const auto knn = sirius::test::sql_plan_source(
+    "SELECT id FROM sirius_knn_search('vectors', 'vec', [1,2,3]::FLOAT[3], k => 1)");
+  fragment_spec control;
+  control.plan_source = knn;
+  streaming_fragment ordinary(ctx, std::move(control));
+  REQUIRE_THROWS_WITH(ctx.RunFunctionInTransaction([&] { ordinary.build(); }),
+                      ContainsSubstring("must be pinned"));
+
+  constexpr query_admission::attempt_key key{11, 12, 13};
+  auto owner  = runtime->acquire_shared_admission({key});
+  auto reject = [&](logical_plan_source source) {
+    fragment_spec spec;
+    spec.admission   = owner.bind(key);
+    spec.plan_source = std::move(source);
+    streaming_fragment fragment(ctx, std::move(spec));
+    auto build = std::async(std::launch::async,
+                            [&] { ctx.RunFunctionInTransaction([&] { fragment.build(); }); });
+    // Interrupt a regressed binder instead of hanging the suite. Only rejection counts.
+    auto const ready = build.wait_for(3s) == std::future_status::ready;
+    if (!ready) con.Interrupt();
+    CHECK_THROWS_WITH(build.get(),
+                      ContainsSubstring("nested admission during shared fragment planning"));
+    CHECK(ready);
+    auto const c = runtime->admission_counts();
+    CHECK(c.active_queries == 1);
+    CHECK(c.planners == 0);
+    CHECK(c.maintenance_waiters == 0);
+    CHECK(c.queued_queries == 0);
+    CHECK_FALSE(c.maintenance_active);
+  };
+  // This table function requests maintenance from inside DuckDB's bind callback.
+  reject(knn);
+  reject([&](auto& context) -> bound_plan {
+    query_window nested(*runtime, context, "nested");
+    return {};
+  });
+  reject([&](auto& context) -> bound_plan {
+    duckdb::SiriusContext::SlotGuard nested(*runtime, context, query_access::planning);
+    return {};
+  });
+  reject([&](auto& context) -> bound_plan {
+    auto nested = runtime->acquire_pinned_update_guard(context);
+    return {};
+  });
+  reject([&](auto&) -> bound_plan {
+    auto const end = steady_clock::now() + 1s;
+    auto nested    = admission::acquire(*runtime, [=] { return steady_clock::now() >= end; });
+    return {};
+  });
+  reject([&](auto&) -> bound_plan {
+    auto nested = runtime->acquire_shared_admission({{11, 12, 14}, {}, steady_clock::now() + 1s});
+    return {};
+  });
+
+  // A rejected recursive build must leave the outer stream binding intact.
+  auto outer        = stream_passthrough();
+  outer.admission   = owner.bind(key);
+  outer.plan_source = [source = std::move(outer.plan_source)](auto& context) {
+    auto catalog  = catalog_for(context);
+    auto original = catalog->get(0).repository;
+    streaming_fragment nested(context, stream_passthrough());
+    REQUIRE_THROWS_AS(nested.build(), duckdb::InvalidInputException);
+    CHECK(catalog->get(0).repository == original);
+    return source(context);
+  };
+  streaming_fragment receiver(ctx, std::move(outer));
+  ctx.RunFunctionInTransaction([&] { receiver.build(); });
+  CHECK_FALSE(catalog_for(ctx)->contains(0));
+  owner.finish();
+  ctx.ClearInterrupt();
+  {
+    duckdb::SiriusContext::SlotGuard maintenance(*runtime, ctx, query_access::maintenance);
+    CHECK(runtime->admission_counts().maintenance_active);
+  }
+  streaming_fragment next(ctx, values_leaf());
+  ctx.RunFunctionInTransaction([&] { next.build(); });
+  check_reuse(*runtime, ctx, next);
+}
+
+TEST_CASE("Rejected builds on a different thread preserve the outer connection's stream",
+          "[isolated_context][streaming_fragment][shared_fragment][shared_planning]")
+{
+  auto db = open_single_slot_db();
+  duckdb::Connection con(*db);
+  auto runtime = sirius::test::get_registered_sirius_context(con);
+  auto& ctx    = *con.context;
+  constexpr query_admission::attempt_key key{21, 22, 23};
+  auto owner = runtime->acquire_shared_admission({key});
+  {
+    auto const shared = GENERATE(true, false);
+    CAPTURE(shared);
+    auto outer        = stream_passthrough();
+    outer.admission   = owner.bind(key);
+    outer.plan_source = [&, source = std::move(outer.plan_source)](auto& context) {
+      auto catalog  = catalog_for(context);
+      auto original = catalog->get(0).repository;
+      bool called   = false;
+      // Hand the connection over exclusively until get() returns.
+      auto nested = std::async(std::launch::async, [&] {
+        auto spec = stream_passthrough();
+        if (shared) spec.admission = owner.bind(key);
+        spec.plan_source = [&](auto&) -> bound_plan {
+          called = true;
+          return {};
+        };
+        streaming_fragment other(context, std::move(spec));
+        other.build();
+      });
+      CHECK_THROWS_WITH(nested.get(),
+                        ContainsSubstring("nested admission during shared fragment planning"));
+      CHECK_FALSE(called);
+      REQUIRE(catalog->contains(0));
+      CHECK(catalog->get(0).repository == original);
+      return source(context);
+    };
+    streaming_fragment receiver(ctx, std::move(outer));
+    ctx.RunFunctionInTransaction([&] { receiver.build(); });
+    CHECK_FALSE(catalog_for(ctx)->contains(0));
+    CHECK(runtime->admission_counts().planners == 0);
+  }
+  owner.finish();
+  check_idle(*runtime, ctx);
+}
+
+TEST_CASE("Local fragment builds observe cancellation during physical planning",
+          "[isolated_context][streaming_fragment][shared_fragment][shared_planning]")
+{
+  auto db = open_single_slot_db();
+  duckdb::Connection con(*db);
+  auto runtime  = sirius::test::get_registered_sirius_context(con);
+  auto& ctx     = *con.context;
+  auto counters = runtime->physical_counters();
+  enum class signal { independent, shared, cancel, unavailable };
+  for (auto mode : {signal::independent, signal::shared, signal::cancel, signal::unavailable}) {
+    CAPTURE(static_cast<int>(mode));
+    constexpr query_admission::attempt_key key{24, 25, 26};
+    auto spec = values_leaf();
+    std::optional<query_admission::shared_owner> owner;
+    if (mode != signal::independent) {
+      owner.emplace(runtime->acquire_shared_admission({key}));
+      spec.admission = owner->bind(key);
+    }
+    bool reached                         = false;
+    absl::Cleanup reset                  = [&] { counters->after_lowering_for_testing = {}; };
+    counters->after_lowering_for_testing = [&] {
+      reached = true;
+      if (mode == signal::cancel)
+        owner->cancel();
+      else if (mode == signal::unavailable)
+        runtime->mark_runtime_unavailable();
+      else
+        con.Interrupt();
+    };
+    streaming_fragment fragment(ctx, std::move(spec));
+    auto build = [&] { ctx.RunFunctionInTransaction([&] { fragment.build(); }); };
+    if (mode == signal::unavailable)
+      CHECK_THROWS_AS(build(), duckdb::SiriusRuntimeUnavailableException);
+    else
+      CHECK_THROWS_AS(build(), duckdb::InterruptException);
+    CHECK(reached);
+    CHECK_THROWS_AS(fragment.sink_types(), sirius::invalid_input_exception);
+    counters->after_lowering_for_testing = {};
+    if (owner) owner->finish();
+    CHECK(runtime->admission_counts().planners == 0);
+    check_idle(*runtime, ctx);
+    if (mode == signal::unavailable) break;
+    ctx.ClearInterrupt();
+    streaming_fragment next(ctx, values_leaf());
+    ctx.RunFunctionInTransaction([&] { next.build(); });
+    check_reuse(*runtime, ctx, next);
+  }
+}
+
+TEST_CASE("Shared cancellation during lowering leaves distributed query numbering untouched",
+          "[isolated_context][streaming_fragment][shared_fragment][shared_planning]")
+{
+  using namespace sirius::test::exchange_utils;
+  auto db = open_single_slot_db();
+  duckdb::Connection con(*db);
+  auto& ctx    = *con.context;
+  auto runtime = sirius::test::get_registered_sirius_context(con);
+  auto& gpu    = *runtime->get_memory_manager().get_memory_space(cucascade::memory::Tier::GPU, 0);
+  loopback_hub hub(2);
+  frame_ring send(4, 64 << 10), recv(8, 64 << 10);
+  frame_ring peer_send(4, 64 << 10), peer_recv(8, 64 << 10);
+  auto local = hub.attach(0, send, recv);
+  auto peer  = hub.attach(1, peer_send, peer_recv);
+  sirius::exchange::exchange_service other(*peer, peer_send, peer_recv, gpu, nullptr);
+  auto service =
+    std::make_shared<sirius::exchange::exchange_service>(*local, send, recv, gpu, nullptr);
+  // A regression must fail promptly instead of waiting for the peer's plan.
+  // Only the connection's interrupt type and an unspent number count as success.
+  service->abort(1, "unexpected distributed plan after cancellation");
+  runtime->set_exchange_service_for_testing(service);
+  auto counters       = runtime->physical_counters();
+  absl::Cleanup reset = [&] {
+    counters->after_lowering_for_testing = {};
+    runtime->set_exchange_service_for_testing(nullptr);
+  };
+  duckdb::session_operator_params(ctx).exchange_peers = {"127.0.0.1:1", "127.0.0.1:2"};
+  constexpr query_admission::attempt_key key{27, 28, 29};
+  auto owner                           = runtime->acquire_shared_admission({key});
+  auto spec                            = values_leaf();
+  spec.admission                       = owner.bind(key);
+  bool reached                         = false;
+  counters->after_lowering_for_testing = [&] {
+    reached = true;
+    owner.cancel();
+  };
+  streaming_fragment fragment(ctx, std::move(spec));
+  CHECK_THROWS_AS(ctx.RunFunctionInTransaction([&] { fragment.build(); }),
+                  duckdb::InterruptException);
+  CHECK(reached);
+  CHECK(duckdb::get_sirius_connection_state(ctx)->planned_distributed_query == 0);
+  CHECK(runtime->next_distributed_query(ctx) == 1);
+  owner.finish();
+  check_idle(*runtime, ctx);
+}
+
+TEST_CASE("Shared planning rechecks health and interruption before physical lowering",
+          "[isolated_context][streaming_fragment][shared_fragment][shared_planning]")
+{
+  auto db = open_single_slot_db();
+  duckdb::Connection con(*db);
+  auto runtime                         = sirius::test::get_registered_sirius_context(con);
+  auto& ctx                            = *con.context;
+  auto counters                        = runtime->physical_counters();
+  unsigned lowered                     = 0;
+  absl::Cleanup reset                  = [&] { counters->after_lowering_for_testing = {}; };
+  counters->after_lowering_for_testing = [&] { ++lowered; };
+
+  enum class signal { connection, cancel, stop, deadline, unavailable };
+  // Keep the irreversible failure last. Every other case must allow reuse.
+  for (auto mode :
+       {signal::connection, signal::cancel, signal::stop, signal::deadline, signal::unavailable}) {
+    CAPTURE(static_cast<int>(mode));
+    constexpr query_admission::attempt_key key{14, 15, 16};
+    std::stop_source stop;
+    auto const deadline =
+      mode == signal::deadline ? steady_clock::now() + 200ms : steady_clock::time_point::max();
+    auto owner       = runtime->acquire_shared_admission({key, stop.get_token(), deadline});
+    auto spec        = values_leaf();
+    spec.admission   = owner.bind(key);
+    bool called      = false;
+    spec.plan_source = [&, source = std::move(spec.plan_source)](auto& context) {
+      auto bound = source(context);
+      called     = true;
+      switch (mode) {
+        case signal::connection: con.Interrupt(); break;
+        case signal::cancel: owner.cancel(); break;
+        case signal::stop: stop.request_stop(); break;
+        case signal::deadline: std::this_thread::sleep_until(deadline); break;
+        case signal::unavailable: runtime->mark_runtime_unavailable(); break;
+      }
+      return bound;
+    };
+    streaming_fragment fragment(ctx, std::move(spec));
+    auto const before = lowered;
+    auto build        = [&] { ctx.RunFunctionInTransaction([&] { fragment.build(); }); };
+    if (mode == signal::unavailable) {
+      CHECK_THROWS_AS(build(), duckdb::SiriusRuntimeUnavailableException);
+    } else {
+      CHECK_THROWS_AS(build(), duckdb::InterruptException);
+    }
+    CHECK(called);
+    CHECK(lowered == before);
+    CHECK_THROWS_AS(fragment.sink_types(), sirius::invalid_input_exception);
+    owner.finish();
+    CHECK(runtime->admission_counts().planners == 0);
+    check_idle(*runtime, ctx);
+    if (mode == signal::unavailable) break;
+
+    streaming_fragment next(ctx, values_leaf());
+    ctx.RunFunctionInTransaction([&] { next.build(); });
+    CHECK(lowered > before);
+    check_reuse(*runtime, ctx, next);
+  }
+}
+
+TEST_CASE("Shared fragments build and execute behind pending maintenance at one slot",
+          "[isolated_context][streaming_fragment][shared_fragment]")
+{
+  auto db = open_single_slot_db();
+  duckdb::Connection a(*db), b(*db), admin(*db);
+  auto runtime   = sirius::test::get_registered_sirius_context(a);
+  auto& registry = runtime->get_query_lifecycle_registry();
+  REQUIRE(runtime->get_config().max_concurrent_queries() == 1);
+  auto const completed = runtime->admission_counts().completed_queries;
+  std::future<query_admission::counts> maintenance;
+  constexpr query_admission::attempt_key key{1, 2, 3};
+  auto owner = runtime->acquire_shared_admission({key, {}, steady_clock::now() + 30s});
+
+  // Pause the first fragment after its repository exists. Only the second can make
+  // progress until the host releases the gate. Catch regressions with a bounded wait.
+  std::promise<sirius::query_id_t> opened;
+  auto first_id = opened.get_future();
+  std::promise<void> release;
+  auto gate = release.get_future();
+  std::optional<sirius::query_id_t> second_id;
+  std::atomic<unsigned> windows{};
+  bool overlapped                             = false;
+  runtime->window_repository_hook_for_testing = [&](auto id) {
+    if (++windows == 1) {
+      opened.set_value(id);
+      if (gate.wait_for(20s) != std::future_status::ready)
+        throw std::runtime_error("first fragment gate timed out");
+    } else {
+      second_id  = id;
+      auto c     = runtime->admission_counts();
+      overlapped = registry.size() == 2 && c.active_queries == 1 && c.maintenance_waiters == 1 &&
+                   !c.maintenance_active;
+    }
+  };
+  absl::Cleanup reset = [&] { runtime->window_repository_hook_for_testing = {}; };
+  auto spec           = values_leaf();
+  spec.admission      = owner.bind(key);
+  streaming_fragment first(*a.context, std::move(spec));
+  a.context->RunFunctionInTransaction([&] { first.build(); });
+  first.start();
+  {
+    absl::Cleanup unblock = [&] { release.set_value(); };
+    REQUIRE(first_id.wait_for(5s) == std::future_status::ready);
+    auto const id  = first_id.get();
+    maintenance    = std::async(std::launch::async, [&] {
+      duckdb::SiriusContext::SlotGuard guard(*runtime, *admin.context, query_access::maintenance);
+      return runtime->admission_counts();
+    });
+    auto const end = steady_clock::now() + 5s;
+    while (!runtime->admission_counts().maintenance_waiters && steady_clock::now() < end)
+      std::this_thread::yield();
+    REQUIRE(runtime->admission_counts().maintenance_waiters == 1);
+
+    fragment_spec peer;
+    peer.admission   = owner.bind(key);
+    peer.outputs     = {0};
+    peer.plan_source = [&](auto& ctx) {
+      auto c = runtime->admission_counts();
+      CHECK(c.active_queries == 1);
+      CHECK(c.planners == 1);
+      CHECK(c.maintenance_waiters == 1);
+      auto plan = sirius::test::extract_logical_plan_sirius_order(
+        ctx, "SELECT a FROM (VALUES (91), (92), (92)) t(a)");
+      return bound_plan{std::move(plan.logical_plan), nullptr};
+    };
+    streaming_fragment second(*b.context, std::move(peer));
+    b.context->RunFunctionInTransaction([&] { second.build(); });
+    second.start();
+    second.wait();
+    REQUIRE(overlapped);
+    REQUIRE(second_id);
+    CHECK(*second_id != id);
+    CHECK_FALSE(runtime->window_completion(*second_id));
+    CHECK(runtime->window_completion(id));
+    CHECK(drain_values(second, 0) == std::vector<std::int32_t>{91, 92, 92});
+    owner.finish();
+    CHECK(runtime->admission_counts().active_queries == 1);
+    CHECK(maintenance.wait_for(0s) == std::future_status::timeout);
+  }
+  first.wait();
+  auto exclusive = maintenance.get();
+  CHECK(exclusive.maintenance_active);
+  CHECK(exclusive.active_queries == 0);
+  CHECK(exclusive.planners == 0);
+  CHECK(exclusive.completed_queries == completed + 1);
+  CHECK(windows == 2);
+  CHECK(drain_values(first, 0) == std::vector<std::int32_t>{1, 2, 3, 4, 5});
+  std::move(reset).Invoke();
+  streaming_fragment next(*a.context, values_leaf());
+  a.context->RunFunctionInTransaction([&] { next.build(); });
+  check_reuse(*runtime, *a.context, next);
+}
+
+TEST_CASE_METHOD(fragment_fixture,
+                 "Expired shared credentials cannot plan or open another fragment",
+                 "[integration][streaming_fragment][shared_fragment]")
+{
+  auto runtime = sirius::test::get_registered_sirius_context(*con);
+  constexpr query_admission::attempt_key key{4, 5, 6};
+  auto owner     = runtime->acquire_shared_admission({key});
+  auto handle    = owner.bind(key);
+  auto spec      = values_leaf();
+  spec.admission = handle;
+  streaming_fragment built(*con->context, std::move(spec));
+  con->context->RunFunctionInTransaction([&] { built.build(); });
+  {
+    query_window live(*runtime, *con->context, "shared", query_access::query, std::nullopt, handle);
+    owner.cancel();
+    CHECK(runtime->window_completion(live.query_id())->interrupted());
+    CHECK(runtime->admission_counts().active_queries == 1);
+  }
+  bool called = false;
+  fragment_spec late;
+  late.admission   = handle;
+  late.plan_source = [&](auto&) {
+    called = true;
+    return bound_plan{};
+  };
+  streaming_fragment rejected(*con->context, std::move(late));
+  REQUIRE_THROWS_AS(con->context->RunFunctionInTransaction([&] { rejected.build(); }),
+                    duckdb::InterruptException);
+  CHECK_FALSE(called);
+  std::atomic<int> calls{};
+  built.start([&](auto error) {
+    if (error) ++calls;
+  });
+  REQUIRE_THROWS_AS(built.wait(), duckdb::InterruptException);
+  CHECK(calls == 1);
+  check_idle(*runtime, *con->context);
+}
+
+TEST_CASE_METHOD(fragment_fixture,
+                 "Shared planning rejects a guarded writer and an open failure returns its lease",
+                 "[integration][streaming_fragment][shared_fragment]")
+{
+  auto runtime = sirius::test::get_registered_sirius_context(*con);
+  auto& ctx    = *con->context;
+  auto state   = duckdb::get_sirius_connection_state(ctx);
+  REQUIRE(state);
+  constexpr query_admission::attempt_key key{7, 8, 9};
+  auto owner  = runtime->acquire_shared_admission({key});
+  auto handle = owner.bind(key);
+  {
+    state->set_pinned_update_guard(runtime->acquire_pinned_update_guard(ctx));
+    absl::Cleanup release = [&] { state->set_pinned_update_guard({}); };
+    CHECK_THROWS_AS(duckdb::SiriusContext::SharedPlanningScope(*runtime, ctx, handle),
+                    duckdb::InvalidInputException);
+    CHECK(runtime->admission_counts().writers == 1);
+    CHECK(runtime->admission_counts().planners == 0);
+  }
+  {
+    absl::Cleanup reset = [&] { runtime->window_repository_hook_for_testing = {}; };
+    runtime->window_repository_hook_for_testing = [](auto) {
+      throw std::runtime_error("injected open failure");
+    };
+    CHECK_THROWS_AS(
+      query_window(*runtime, ctx, "failure", query_access::query, std::nullopt, handle),
+      duckdb::SiriusBeginWindowFailureException);
+  }
+  CHECK_FALSE(state->execution_window_active);
+  CHECK(runtime->get_query_lifecycle_registry().size() == 0);
+  CHECK(runtime->admission_counts().active_queries == 1);
+  owner.finish();
+  check_idle(*runtime, ctx);
+}
+
+TEST_CASE("Sharing requires thread-based reservations even at one logical slot",
+          "[isolated_context][shared_fragment]")
+{
+  sirius::test::scratch_dir scratch{"shared_reservations"};
+  auto const config = scratch.path() / "per_stream.yaml";
+  std::ofstream(config) << R"(sirius:
+  max_concurrent_queries: 1
+  topology: {num_gpus: 1}
+  space:
+    gpu: [{device_id: 0, memory_capacity: 2Gi, per_stream_reservation: true}]
+    host: [{numa_id: 0, memory_capacity: 4Gi}]
+)";
+  auto db = sirius::test::open_sirius_db(nullptr, config);
+  duckdb::Connection con(*db);
+  auto runtime = sirius::test::get_registered_sirius_context(con);
+  CHECK_THROWS_WITH(runtime->acquire_shared_admission({{1, 2, 3}}),
+                    ContainsSubstring("per_stream_reservation: false"));
+  CHECK(runtime->admission_counts().active_queries == 0);
+  auto independent = admission::acquire(*runtime);
+  CHECK(runtime->admission_counts().active_queries == 1);
 }
 
 TEST_CASE("FRAG-19: build on a second connection while a fragment runs with spare capacity",

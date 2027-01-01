@@ -147,6 +147,7 @@ class SiriusConnectionState : public ClientContextState {
   std::optional<sirius::compression_config> compression_overrides;
   std::shared_ptr<const sirius::operator_params> execution_options;
   bool execution_window_active{false};
+  bool shared_planning_active{false};
   /// The execution window open on this connection, 0 when none.
   uint64_t active_window{0};
   /// The distributed query this connection planned before its execution window opened; the
@@ -734,6 +735,14 @@ class SiriusContext : public ClientContextState {
   /// \brief Throw the stable runtime-unavailable error (non-invalidating).
   [[noreturn]] void throw_runtime_unavailable() const;
 
+  using SharedAdmission        = sirius::exec::query_admission::shared_handle;
+  using SharedAdmissionOwner   = sirius::exec::query_admission::shared_owner;
+  using SharedAdmissionRequest = sirius::exec::query_admission::shared_request;
+
+  /// Reserve one logical slot. Bind each member with the expected attempt identity.
+  /// Retain the owner until all intended windows have entered or the attempt is cancelled.
+  [[nodiscard]] SharedAdmissionOwner acquire_shared_admission(SharedAdmissionRequest request);
+
   /**
    * @brief Scoped planning or maintenance admission, without holding a mutex
    * across the work. Planning is shared; maintenance excludes resource users.
@@ -750,6 +759,29 @@ class SiriusContext : public ClientContextState {
     SlotGuard& operator=(const SlotGuard&) = delete;
 
    private:
+    sirius::exec::query_admission::permit permit_;
+  };
+
+  /// A synchronous shared build must never queue behind its own admission.
+  /// Keep this scope on the build stack, including during binding and lowering.
+  class SharedPlanningScope {
+   public:
+    SharedPlanningScope(SiriusContext& runtime,
+                        ClientContext& context,
+                        const SharedAdmission& handle);
+    ~SharedPlanningScope() noexcept;
+    SharedPlanningScope(const SharedPlanningScope&)            = delete;
+    SharedPlanningScope& operator=(const SharedPlanningScope&) = delete;
+
+    static void reject_reentry(const SiriusContext& runtime);
+
+   private:
+    // A native call can re-enter the runtime without passing the connection.
+    // This chain only detects synchronous recursion. It never authorizes admission.
+    static thread_local SharedPlanningScope* current_;
+    SharedPlanningScope* previous_;
+    SiriusContext& runtime_;
+    shared_ptr<SiriusConnectionState> connection_;
     sirius::exec::query_admission::permit permit_;
   };
 
@@ -845,7 +877,8 @@ class SiriusContext : public ClientContextState {
       ClientContext& context,
       std::string_view label,
       sirius::exec::query_admission::access kind = sirius::exec::query_admission::access::query,
-      std::optional<sirius::exec::cancel_token> token = std::nullopt);
+      std::optional<sirius::exec::cancel_token> token = std::nullopt,
+      const std::optional<SharedAdmission>& shared    = std::nullopt);
     StandaloneQueryScope(StandaloneQueryScope&&) = delete;
     RetiredQuery finish() &&;
     using ActiveQuery::query_id;
@@ -1114,19 +1147,18 @@ class SiriusContext : public ClientContextState {
  private:
   void throw_if_not_initialized() const;
   void rebind_fs_cache_on_host_executors();
-  /// Acquire the slot. Errors on same-thread reacquire — a nested acquire on
-  /// one thread would otherwise be a silent permanent wait. After acquiring
-  /// (and before returning) re-checks BOTH runtime health and the acquiring
-  /// connection's cancellation: a cancelled waiter never late-enters the
-  /// window (it releases and throws instead of running any shared mutation).
+  /// Reject re-entry on a connection already executing or planning a shared fragment.
+  /// Waiting callers poll runtime health and interruption before admission.
   sirius::exec::query_admission::permit acquire_query_lifecycle_slot(
     ClientContext* context,
     sirius::exec::query_admission::access kind,
-    const sirius::exec::cancel_token* token = nullptr);
+    const sirius::exec::cancel_token* token      = nullptr,
+    const std::optional<SharedAdmission>& shared = std::nullopt);
   sirius::exec::query_admission::permit acquire_window_permit(
     sirius::exec::query_admission::access kind,
     const std::function<bool()>& interrupted,
-    const sirius::exec::query_admission::permit* writer = nullptr);
+    const sirius::exec::query_admission::permit* writer = nullptr,
+    const std::optional<SharedAdmission>& shared        = std::nullopt);
   /// Retire work and release query state inside the held admission permit; may throw. Only the
   /// mandatory steps (query/drain/repositories/scan/task resets) can throw out of it — telemetry
   /// and logging inside are best-effort and never abort the remaining steps. @p query_id selects

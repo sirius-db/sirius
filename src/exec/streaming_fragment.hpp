@@ -17,6 +17,7 @@
 #pragma once
 
 #include "exec/cancel_token.hpp"
+#include "exec/query_admission.hpp"
 #include "exec/stream_bind_catalog.hpp"
 #include "exec/stream_session.hpp"
 #include "op/sirius_physical_streaming_sink.hpp"
@@ -77,6 +78,9 @@ struct fragment_spec {
   std::vector<stream_id_t> outputs;
   /// Absent = gather (single destination, no partitioning). Illegal when outputs.size() < 2.
   std::optional<op::partition_spec> partitioning;
+  /// Opt into a host-owned attempt for planning and execution on this runtime.
+  /// A credential alone does not retain its slot. Keep the owner open through admission.
+  std::optional<query_admission::shared_handle> admission{};
 };
 
 /// The execution window ends before run() or wait() returns. The fragment owns the
@@ -99,7 +103,8 @@ class streaming_fragment {
   /// Declare inputs, lower to STREAMING_SOURCE plus STREAMING_SINK or RESULT_COLLECTOR, and
   /// register with the session. Physical planning takes shared planning access, not a query
   /// permit, and can overlap execution on another connection. Inputs can be filled after this
-  /// returns.
+  /// returns. With shared admission the guard also covers plan_source. Nested
+  /// admission on the connection or synchronously on that runtime is rejected.
   /// @throws sirius::invalid_input_exception when already built, after a failed build() (no
   ///         retry; create a new fragment), no catalog, no Sirius state, null plan, a declared
   ///         input the plan never reads, or bound_plan::prepared types that do not match the

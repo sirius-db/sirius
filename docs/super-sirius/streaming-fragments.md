@@ -136,6 +136,7 @@ struct fragment_spec {
   std::map<stream_id_t, stream_input_spec> inputs;    // schema + expected senders per input
   std::vector<stream_id_t> outputs;                   // outputs[i] = partition i; empty = result
   std::optional<op::partition_spec> partitioning;     // illegal when outputs.size() < 2
+  std::optional<query_admission::shared_handle> admission;  // optional host credential
 };
 ```
 
@@ -150,12 +151,14 @@ physical plan, and roots it in a `sirius_physical_streaming_sink` or
 
 - **No query window.** `build()` takes shared planning access while it records the pinned-table
   registry's epoch and calls `create_plan()`. This excludes pin changes but allows execution on
-  another connection to continue. `plan_source` runs before this guard; callers that write the
-  same catalog view must coordinate those transactions through commit or rollback.
+  another connection to continue. Independent fragments run `plan_source` before taking this
+  guard. A [shared fragment](#sharing-admission) takes it before calling `plan_source` and
+  keeps it through physical planning. Callers that write the same catalog view must coordinate
+  those transactions through commit or rollback.
 - **Queued maintenance blocks new planning.** Even with a spare query slot, ordinary planning
-  waits behind pending exclusive maintenance. An existing guarded writer can continue planning
-  so it can finish and release its writer permit. See [Admission, planning and
-  maintenance](concurrent-queries.md#admission-planning-and-maintenance).
+  waits behind pending exclusive maintenance. An existing guarded writer or an admitted
+  attempt with a valid shared handle can continue planning to finish its work.
+  See [Admission, planning and maintenance](concurrent-queries.md#admission-planning-and-maintenance).
 - **Planning resource limitation.** The [fragment planning target (#2987)](https://github.com/sirius-db/sirius/issues/2987)
   is to require neither remote reads nor GPU allocations. Shared access alone does not meet that
   target. Iceberg equality deletes can require remote reads and GPU tables, and distributed
@@ -216,6 +219,60 @@ reverse order. The last member, `_worker`, stops and joins first. Then `_session
 destroyed before the plan it borrows from. The repositories outlive both `_plan_root` and
 the engine. A result collector owns its prepared plan for as long as the collector lives.
 
+### Sharing admission
+
+An internal host can build and start dependent fragments incrementally on separate connections.
+The host supplies a unique attempt key and chooses a steady-clock deadline, if needed.
+Each attempt takes one [logical slot](concurrent-queries.md#sharing-one-admission-across-local-fragments).
+The following assumes both specs are ready for planning and each connection is idle.
+
+```cpp
+using namespace sirius::exec;
+query_admission::attempt_key key{query_hi, query_lo, generation};
+auto owner = runtime.acquire_shared_admission({key, stop.get_token(), deadline});
+first_spec.admission = owner.bind(key);
+streaming_fragment first(a, std::move(first_spec));
+a.RunFunctionInTransaction([&] { first.build(); });
+first.start();
+second_spec.admission = owner.bind(key);
+streaming_fragment second(b, std::move(second_spec));
+b.RunFunctionInTransaction([&] { second.build(); });
+second.start();
+second.wait();
+first.wait();
+owner.finish();
+```
+
+Here `a` and `b` are separate DuckDB client contexts on the same runtime. The usual closed-input
+requirement applies. Each build checks the credential before calling its plan source. During
+binding and physical planning, a nested admission on the same connection or a synchronous
+request back into the same runtime fails before it can queue. This includes maintenance
+requested by a table-function binder such as `sirius_knn_search`. A recursive build on
+the same connection is rejected before changing stream bindings, including when the
+callback hands the connection exclusively to another thread. Other connections on other
+threads retain their usual admission rules. Do not dispatch work to another thread and wait
+for it if it needs the current attempt to release its slot.
+
+After the plan source returns, a shared build checks runtime health, the connection interrupt
+and the host's cancellation or deadline again before physical planning. The original guard
+remains held. A failed check prevents lowering and makes the fragment unusable.
+Ordinary and shared builds recheck the connection interrupt and runtime health after
+lowering. Shared builds also recheck the host's stop and deadline. This happens before
+distributed planning assigns a query number. These checks do not preempt a running
+host callback. The host must arrange for blocking callbacks to return when cancelled.
+
+A submitted worker can still be waiting to enter its window when `start()` returns. Calling
+`finish()` then would reject that late entry. Keep the owner open through the joins or until
+the host has established that all required windows entered.
+
+The example shows the success path. The host must arrange to stop peers on failure and bound
+the wait for missing work. Calling `cancel()`, abandoning an open owner, requesting the supplied
+stop or reaching the supplied steady-clock deadline interrupts current users and prevents new
+entries. Running windows poll for interruption. The admission monitor observes idle attempts
+on its next check, including while another caller waits for capacity or maintenance. There is
+no background timer. A successful `finish()` seals the attempt without interrupting its users.
+In both cases the slot stays charged until every guard and window releases it.
+
 ### Internal asynchronous execution
 
 After the build transaction ends and all inputs are closed, lend the fragment an idle
@@ -240,8 +297,8 @@ returns. Use the callback for notification only. It must never access, wait on o
 fragment. A callback exception cannot change the outcome. Call `wait()` once to join and
 rethrow any failure, then use `take_result()` or `pull()` as after a successful `run()`.
 
-After the join, the host can reuse the connection and the retired window's admission slot,
-including for another fragment built in the same transaction. Keep the owning connection,
+After the join, the host can reuse the connection, including for another fragment built in
+the same transaction. An independent window also returns its slot at retirement. Keep the owning connection,
 its DuckDB `ClientContext` and its registered `SiriusContext` alive through fragment destruction.
 The fragment keeps its output repositories and the engine that owns the plan. Its stream
 session is destroyed before the engine, whose destructor still accesses the runtime. The
