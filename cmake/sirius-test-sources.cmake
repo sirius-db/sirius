@@ -169,6 +169,8 @@ set(TEST_SOURCES
     test/cpp/integration/test_gpu_execution_conditional_errors.cpp
     test/cpp/integration/test_gpu_execution_constant_or_null.cpp
     test/cpp/integration/test_gpu_execution_cross_product.cpp
+    test/cpp/integration/test_gpu_execution_contained_aggregate_sharing.cpp
+    test/cpp/integration/test_gpu_execution_scalar_aggregate_merge.cpp
     test/cpp/integration/test_gpu_execution_scalar_subquery.cpp
     test/cpp/integration/test_gpu_execution_string_constants.cpp
     test/cpp/integration/test_gpu_execution_cte.cpp
@@ -413,6 +415,8 @@ set(TEST_SOURCES
     test/cpp/planner/test_decimal_sum_input_bounds.cpp
     test/cpp/planner/test_duckdb_host_reference_symbols.cpp
     test/cpp/planner/test_duckdb_host_static_symbol.cpp
+    test/cpp/planner/test_contained_aggregate_sharing.cpp
+    test/cpp/planner/test_scalar_aggregate_merge.cpp
     test/cpp/planner/test_scan_column_origin.cpp
     test/cpp/planner/test_join_implied_filters.cpp
     test/cpp/planner/test_join_key_nullability.cpp
