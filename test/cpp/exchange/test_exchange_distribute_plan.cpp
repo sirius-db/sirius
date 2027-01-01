@@ -909,14 +909,41 @@ TEST_CASE("instantiate_plan builds a description only into a plan whose joins it
     // Each worker plans the same SQL. The 100,000-row build is between their GPU budgets.
     std::vector<std::uint64_t> swaps;
     auto described = f.lowered_after_rewrites(sql, [&](auto& logical) {
-      swaps = sirius::planner::swap_unfiltered_builds(*f.con->context, logical, 1);
+      swaps = sirius::planner::swap_large_builds(*f.con->context, logical, 1);
     });
     auto mine      = f.lowered_after_rewrites(sql, [&](auto& logical) {
-      REQUIRE(
-        sirius::planner::swap_unfiltered_builds(*f.con->context, logical, 10'000'000).empty());
+      REQUIRE(sirius::planner::swap_large_builds(*f.con->context, logical, 10'000'000).empty());
     });
     REQUIRE(swaps == std::vector<std::uint64_t>{0});
     REQUIRE(operators_of(*described) == operators_of(*mine));
+    auto const description = sirius::planner::describe_plan(described, 3, 0, swaps);
+    CHECK_THROWS_WITH(instantiate(mine, description),
+                      Catch::Matchers::ContainsSubstring("made for another plan"));
+    CHECK_NOTHROW(sirius::planner::instantiate_plan(
+      described, description, c.all[1].service, f.gpu(), 7, c.lifecycle, {}, swaps));
+  }
+
+  SECTION("an anti join cannot follow a description made with the other build side")
+  {
+    f.add_table("calendar", "SELECT i AS d_day, i // 365 AS d_year FROM range(73000) t(i)", 100000);
+    f.add_table("sales",
+                "SELECT i AS s_id, i % 7 AS s_a, i % 11 AS s_b, 36500 + i % 1825 AS s_day FROM "
+                "range(40000) t(i)",
+                100000);
+    f.add_table("returns", "SELECT i * 3 AS r_id FROM range(10000) t(i)", 100000);
+    sirius::test::scoped_sirius_setting footers{*f.con, "parquet_footer_statistics", true};
+    auto const sql =
+      "SELECT sum(s_a), sum(s_b) FROM sales LEFT JOIN returns ON s_id = r_id JOIN calendar ON "
+      "s_day = d_day WHERE r_id IS NULL AND d_year = 100";
+    // The workers' GPU budgets lie on either side of the sales of that year.
+    std::vector<std::uint64_t> swaps;
+    auto described = f.lowered_after_rewrites(sql, [&](auto& logical) {
+      swaps = sirius::planner::swap_large_builds(*f.con->context, logical, 1);
+    });
+    auto mine      = f.lowered_after_rewrites(sql, [&](auto& logical) {
+      REQUIRE(sirius::planner::swap_large_builds(*f.con->context, logical, 10'000'000).empty());
+    });
+    REQUIRE(swaps.size() == 1);
     auto const description = sirius::planner::describe_plan(described, 3, 0, swaps);
     CHECK_THROWS_WITH(instantiate(mine, description),
                       Catch::Matchers::ContainsSubstring("made for another plan"));

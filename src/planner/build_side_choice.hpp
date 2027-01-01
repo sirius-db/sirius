@@ -24,7 +24,10 @@
 
 namespace sirius::planner {
 
-/// Makes the filtered side of an inner join its build when the unfiltered side is the larger one.
+/// Gives a build that is too large to hold to the other side of its join, for two kinds of join
+/// whose build side DuckDB picks from an estimate that is far off.
+///
+/// Inner joins: the filtered side becomes the build when the unfiltered side is the larger one.
 ///
 /// DuckDB chooses the build side by estimated bytes, and its row estimate for a filter it cannot
 /// rate is a fifth of the table. TPC-H q9 at SF100000 then builds its last join on all of orders
@@ -39,10 +42,20 @@ namespace sirius::planner {
 /// The two sides' sizes are not compared: DuckDB's estimate for the filtered side is too high
 /// (7 times for q9 at SF100000).
 ///
+/// RIGHT_ANTI joins, built on the rows they keep: the other side becomes the build (ANTI) when the
+/// kept side is a Parquet scan joined with a second table under an equality filter and the range of
+/// the scan's join key, from its footers (transparent::parquet_scan_value_span), puts it above @p
+/// min_build_bytes and above the other side, which must be a scan without a filter. DuckDB spreads
+/// the second table's keys over that table's whole range. TPC-DS q78 at SF100000 keeps one year of
+/// store_sales, estimated from 200 years of date_dim at 1.7 billion rows: about 55 billion rows,
+/// more than the 29 billion of store_returns. The new estimate is too high when the second table's
+/// keys lie outside the scan's range; the join then builds on a side that is larger than the kept
+/// one.
+///
 /// @return The zero-based positions of the swapped comparison joins, in postorder of the
 /// original tree. Distributed workers compare these even when both sides scan the same files.
-std::vector<std::uint64_t> swap_unfiltered_builds(duckdb::ClientContext& context,
-                                                  duckdb::LogicalOperator& plan,
-                                                  std::uint64_t min_build_bytes);
+std::vector<std::uint64_t> swap_large_builds(duckdb::ClientContext& context,
+                                             duckdb::LogicalOperator& plan,
+                                             std::uint64_t min_build_bytes);
 
 }  // namespace sirius::planner

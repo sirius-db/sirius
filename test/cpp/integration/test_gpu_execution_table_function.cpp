@@ -21,14 +21,19 @@
  *        optimizer runs on the plan Sirius executes.
  */
 
+#include "planner/build_side_choice.hpp"
+#include "sirius_context.hpp"
+
 #include <catch.hpp>
 #include <duckdb.hpp>
 #include <duckdb/main/settings.hpp>
 #include <utils/gpu_execution_fixture.hpp>
 #include <utils/parquet_fixture_utils.hpp>
 #include <utils/scoped_sirius_setting.hpp>
+#include <utils/transparent_execution_test_utils.hpp>
 
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace {
@@ -205,6 +210,53 @@ TEST_CASE_METHOD(GpuExecutionTableFunctionFixture,
     CHECK(query_rows(gpu_execution(sql, ", enable_optimizer = false")) == expected);
     CHECK(query_rows(gpu_execution(sql, ", enable_optimizer = true")) == expected);
   }
+}
+
+TEST_CASE_METHOD(GpuExecutionTableFunctionFixture,
+                 "an anti join built on its other side returns the same rows on the GPU",
+                 "[integration][gpu_execution][build_side_choice]")
+{
+  sirius::test::scratch_dir dir{"anti_join_side"};
+  auto const sales    = dir.file_literal("sales.parquet");
+  auto const returns  = dir.file_literal("returns.parquet");
+  auto const calendar = dir.file_literal("calendar.parquet");
+  run_ok(
+    "COPY (SELECT CASE WHEN i % 89 = 0 THEN NULL ELSE i END::BIGINT AS s_ticket, i % 7 AS s_a, "
+    "i % 11 AS s_b, 36500 + i % 1825 AS s_day FROM range(40000) t(i)) TO " +
+    sales + " (FORMAT parquet)");
+  run_ok(
+    "COPY (SELECT CASE WHEN i % 97 = 0 THEN NULL ELSE i * 3 END::BIGINT AS r_ticket FROM "
+    "range(10000) t(i)) TO " +
+    returns + " (FORMAT parquet)");
+  run_ok("COPY (SELECT i AS d_day, i // 365 AS d_year FROM range(73000) t(i)) TO " + calendar +
+         " (FORMAT parquet)");
+  // Sizes that no GPU holds, so that the real memory budget swaps the join.
+  auto const sql =
+    "SELECT s_a, count(*), count(s_ticket), sum(s_b) FROM read_parquet(" + sales +
+    ", explicit_cardinality=10000000000000) LEFT JOIN read_parquet(" + returns +
+    ", explicit_cardinality=1000000000000) ON s_ticket = r_ticket JOIN read_parquet(" + calendar +
+    ") ON s_day = d_day WHERE r_ticket IS NULL AND d_year = 100 GROUP BY s_a ORDER BY s_a";
+  auto const expected = query_rows(sql);
+
+  sirius::test::scoped_sirius_setting footers{*con, "parquet_footer_statistics", true};
+  sirius::test::scoped_sirius_setting no_fallback{*con, "enable_duckdb_fallback", false};
+  sirius::test::scoped_sirius_setting gpu{*con, "gpu_execution", true};
+  run_ok("BEGIN TRANSACTION READ ONLY");
+  std::ignore = con->ExtractPlan(sql);
+  auto const captured =
+    duckdb::get_sirius_connection_state(*con->context)->take_captured_plan_if_current();
+  REQUIRE(captured);
+  auto const budget = sirius::test::get_registered_sirius_context(*con)
+                        ->get_config()
+                        .smallest_gpu_downgrade_threshold();
+  REQUIRE(budget > 0);
+  CHECK(sirius::planner::swap_large_builds(*con->context, *captured, budget).size() == 1);
+  run_ok("ROLLBACK");
+
+  auto const before = sirius::test::get_transparent_execution_stats(*con);
+  CHECK(query_rows(sql) == expected);
+  sirius::test::require_transparent_execution_delta(
+    before, sirius::test::get_transparent_execution_stats(*con), 1, 0, 1);
 }
 
 TEST_CASE_METHOD(GpuExecutionTableFunctionFixture,
