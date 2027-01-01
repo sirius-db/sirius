@@ -388,6 +388,24 @@ The aggregate has a group for a key exactly when `S` has a row for it, which is 
 
 **Config:** Always on. TPC-H SF1000 on a GB300, together with natural-order pinning: q18 1.148 s → 0.830 s.
 
+### Early Merge of Grouped Partials
+
+**Motivation:** `HASH_GROUP_BY` groups one batch at a time. When a batch holds almost only different keys, it shrinks nothing, and `PARTITION` and `MERGE_GROUP_BY` hold every row until the last one has arrived, although few groups exist. TPC-DS Q23 at SF100000 groups about 230 billion rows into at most 733 million groups: its partials shrink by 7 %, and 9.6 TB go to disk.
+
+**Mechanism:** The plan does not change. `PARTITION` does two things more:
+- **It can start early.** Once a quarter of the memory has arrived, `PARTITION` fixes its count and starts. The memory is what the GPUs and the host hold before they spill. The count is the one for an input as large as the memory: the real size is not known, and merging keeps what the partitions hold near it. An input that completes before that is sized and routed as without this feature. A start with the memory full came too late: TPC-DS Q23 at SF100000 took 1,071 s, because partitioning what waited was slow.
+- **It merges what it wrote.** Its output waits in the merge's queue, which nothing reads before `PARTITION` ends. A `PARTITION` task can therefore take the batches of one partition, merge them with `merge_partials()`, the code of the final merge, and put one batch back.
+
+`early_merge_schedule` decides when a partition is merged. Nothing is merged while the partitions hold less than half of the memory: partials that fit are cheaper to merge once. Above it, the partition with the most new bytes is merged first. Enough bytes must have arrived since the last merge, and as many rows as that merge left. The share of repeated keys in a merge gives a rough count of the partition's groups; the next merge waits until the rows seen reach it. Rows reach the partitions by hash, so the partitions are alike: once a merge finds that fewer than one row in 64 repeats a key, merging stops for all of them.
+
+More partitions than the input needs would cut it into small batches, which are slow to move to host memory and back: TPC-DS Q67 at SF10000 took 46 s with 199 partitions and 22 s with 38. A `PARTITION` that started early therefore waits until `concat_batch_bytes` of input are there for a task, and takes them even above 2 GiB, the limit that otherwise keeps `STRING` columns on 32-bit offsets. `hash_partition()` still checks the characters of each output batch.
+
+**When it does not apply:** `COUNT(DISTINCT)`, `FIRST`, a single group key (its merge can use sorted input), or `enable_runtime_size_estimation`, which sizes `PARTITION` in its own way.
+
+**Code path:** `src/op/partition/early_merge_schedule.cpp`, `src/op/sirius_physical_partition.cpp`, `bind_partition_input()` in `src/op/partition/consumer_partition_policy.cpp`. A `PARTITION` that started early logs its merges, and their rows in and out, when it ends.
+
+**Config:** none. The size can be set for tests with `early_grouped_merge_bytes` (see [Configuration](configuration.md)).
+
 ### Order-Preserving Partition and Sorted Merge
 
 **Motivation:** After a sorted-key partial aggregation each partial is sorted, and with a table pinned in key order the partials cover consecutive key ranges. `cudf::hash_partition` does not keep row order, so the merge had to hash and re-aggregate everything (q18: 352 ms of merge kernels at SF1000).

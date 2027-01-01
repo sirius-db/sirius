@@ -22,6 +22,7 @@ target_sources(
           discard_copy_function.cpp
           order/gpu_order_impl.cpp
           partition/gpu_partition_impl.cpp
+          partition/early_merge_schedule.cpp
           partition/partition_exchange.cpp
           partition/consumer_partition_policy.cpp
           dynamic_filter/hash_join_partition_observer.cpp

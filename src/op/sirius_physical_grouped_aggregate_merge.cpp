@@ -237,6 +237,52 @@ std::unique_ptr<operator_data> sirius_physical_grouped_aggregate_merge::get_next
   }
 }
 
+std::size_t sirius_physical_grouped_aggregate_merge::max_partials_per_key() const
+{
+  // HASH_GROUP_BY emits one partial per full key (including the grouping set id). Each
+  // PARTITION input can therefore contribute at most one row to that key. An intervening
+  // exchange loses this guarantee.
+  if (children.size() != 1) { return 0; }
+  auto const* partition = dynamic_cast<sirius_physical_partition const*>(children[0].get());
+  bool const local_partials =
+    partition && partition->children.size() == 1 &&
+    partition->children[0]->type == SiriusPhysicalOperatorType::HASH_GROUP_BY;
+  return local_partials ? partition->max_input_batches_per_output() : 0;
+}
+
+std::shared_ptr<::cucascade::data_batch> sirius_physical_grouped_aggregate_merge::merge_partials(
+  std::vector<::cucascade::read_only_data_batch> const& batches, ::cuda::stream_ref stream)
+{
+  auto const layout = partial_layout();
+  // Check before cuDF adds the partials because its SUM wraps past 128 bits.
+  for (auto const& slot : aggregate_slots) {
+    std::optional<std::size_t> sum_idx;
+    if (auto const* plain = std::get_if<plain_slot>(&slot); plain && plain->sums_decimal128_input) {
+      sum_idx = plain->partial_idx;
+    } else if (auto const* avg = std::get_if<avg_slot>(&slot); avg && avg->sums_decimal128_input) {
+      sum_idx = avg->sum_idx;
+    }
+    if (!sum_idx) { continue; }
+    std::vector<cudf::column_view> partials;
+    for (auto const& batch : batches) {
+      partials.push_back(get_cudf_table_view(batch).column(layout.partial_column(*sum_idx)));
+    }
+    require_decimal128_partial_sums_in_range(partials,
+                                             stream,
+                                             batches[0].get_memory_space()->get_default_allocator(),
+                                             max_partials_per_key());
+  }
+  return gpu_merge_impl::merge_grouped_aggregate(batches,
+                                                 static_cast<int>(layout.num_keys()),
+                                                 cudf_aggregates,
+                                                 static_cast<int>(layout.num_carried()),
+                                                 make_carried_block_layout(aggregate_slots).order,
+                                                 stream,
+                                                 *batches[0].get_memory_space(),
+                                                 batch_telemetry(),
+                                                 cudf_aggregate_is_wide_integer_sum);
+}
+
 std::unique_ptr<operator_data> sirius_physical_grouped_aggregate_merge::execute(
   const operator_data& input_data, ::cuda::stream_ref stream)
 {
@@ -261,16 +307,10 @@ std::unique_ptr<operator_data> sirius_physical_grouped_aggregate_merge::execute(
     });
   };
 
-  // HASH_GROUP_BY emits one partial per full key (including the grouping set id). Each
-  // PARTITION input can therefore contribute at most one row to that key. An intervening
-  // exchange loses this guarantee.
   auto const* partition = children.size() == 1
                             ? dynamic_cast<sirius_physical_partition const*>(children[0].get())
                             : nullptr;
   auto const max_inputs = partition ? partition->max_input_batches_per_output() : 0;
-  bool const local_partials =
-    partition && partition->children.size() == 1 &&
-    partition->children[0]->type == SiriusPhysicalOperatorType::HASH_GROUP_BY;
 
   // A grouped PARTITION or an exchange can put repeated keys in a single batch.
   bool const skip_merge = input_batches.size() == 1 && max_inputs == 1;
@@ -287,37 +327,7 @@ std::unique_ptr<operator_data> sirius_physical_grouped_aggregate_merge::execute(
       stream,
       telemetry::quent_data_batch_probe::create(batch_telemetry(), clone_batch_id));
   } else {
-    // Check before cuDF adds the partials because its SUM wraps past 128 bits.
-    for (auto const& slot : aggregate_slots) {
-      std::optional<std::size_t> sum_idx;
-      if (auto const* plain = std::get_if<plain_slot>(&slot);
-          plain && plain->sums_decimal128_input) {
-        sum_idx = plain->partial_idx;
-      } else if (auto const* avg = std::get_if<avg_slot>(&slot);
-                 avg && avg->sums_decimal128_input) {
-        sum_idx = avg->sum_idx;
-      }
-      if (!sum_idx) { continue; }
-      std::vector<cudf::column_view> partials;
-      for (auto const& batch : input_batches) {
-        partials.push_back(get_cudf_table_view(batch).column(layout.partial_column(*sum_idx)));
-      }
-      require_decimal128_partial_sums_in_range(
-        partials,
-        stream,
-        input_batches[0].get_memory_space()->get_default_allocator(),
-        local_partials ? max_inputs : 0);
-    }
-    merged =
-      gpu_merge_impl::merge_grouped_aggregate(input_batches,
-                                              num_group_cols,
-                                              cudf_aggregates,
-                                              static_cast<int>(layout.num_carried()),
-                                              make_carried_block_layout(aggregate_slots).order,
-                                              stream,
-                                              *input_batches[0].get_memory_space(),
-                                              batch_telemetry(),
-                                              cudf_aggregate_is_wide_integer_sum);
+    merged = merge_partials(input_batches, stream);
   }
 
   // If no post-processing needed, return merged result directly

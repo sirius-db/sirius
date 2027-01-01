@@ -19,6 +19,7 @@
 #include "duckdb/planner/operator/logical_comparison_join.hpp"
 #include "late_mat/column_origin.hpp"
 #include "late_mat/defer_directive.hpp"
+#include "op/partition/consumer_partition_policy.hpp"
 #include "op/sirius_physical_grouped_aggregate_merge.hpp"
 #include "op/sirius_physical_projection.hpp"
 #include "operator/aggregate/aggregate_test_utils.hpp"
@@ -1863,4 +1864,80 @@ TEST_CASE("fixed hash routing and concat-all assemble fragmented input for an op
   CHECK(tasks == 4);
   CHECK(consumer_repo.num_partitions() == 4);
   CHECK(consumer_repo.total_size() == 4);
+}
+
+TEST_CASE("a hash PARTITION merges the grouped partials it wrote while more arrive",
+          "[physical_partition][early_merge]")
+{
+  auto manager = sirius::test::operator_utils::initialize_memory_manager();
+  auto* space  = manager->get_memory_space(Tier::GPU, 0);
+  REQUIRE(space);
+  using traits      = gpu_type_traits<int64_t>;
+  auto const stream = default_stream();
+  // One partial per key pair (i, i % 10), each with the sum 1.
+  auto const partials = [&](int64_t rows) {
+    std::vector<int64_t> a(rows);
+    std::vector<int64_t> b(rows);
+    for (int64_t i = 0; i < rows; ++i) {
+      a[i] = i;
+      b[i] = i % 10;
+    }
+    std::vector<std::unique_ptr<cudf::column>> columns;
+    for (auto const& values : {a, b, std::vector<int64_t>(rows, 1)}) {
+      columns.push_back(
+        sirius::test::vector_to_cudf_column<traits>(values, stream, get_resource_ref(*space)));
+    }
+    return data_batch::make(sirius::get_next_batch_id(),
+                            std::make_unique<gpu_table_representation>(
+                              std::make_unique<cudf::table>(std::move(columns)), *space, stream));
+  };
+
+  auto agg   = sirius::test::create_aggregate_expressions<traits>({0, 1}, {"sum"}, {2});
+  auto types = agg.output_types;
+  sirius_physical_grouped_aggregate_merge merge(
+    std::move(agg.output_types), std::move(agg.aggregates), std::move(agg.groups), 100);
+  sirius_physical_partition partition(types, 100, partition_spec{{0, 1}});
+  bind_partition_input(merge, partition, {.memory_bytes = 1, .merge_bytes = mib});
+  REQUIRE(partition.may_merge_early());
+
+  auto const producer = std::make_shared<controllable_pipeline>(false);
+  cucascade::shared_data_repository input;
+  cucascade::shared_data_repository output;
+  auto in          = std::make_unique<sirius_physical_operator::port>();
+  in->type         = MemoryBarrierType::PARTIAL;
+  in->repo         = &input;
+  in->src_pipeline = producer;
+  partition.add_port("default", std::move(in));
+  auto out  = std::make_unique<sirius_physical_operator::port>();
+  out->type = MemoryBarrierType::FULL;
+  out->repo = &output;
+  merge.add_port("default", std::move(out));
+  partition.add_next_port_after_sink({&merge, "default"});
+
+  // The input is not complete, so each batch finds the merged ones before it.
+  constexpr int num_batches = 4;
+  std::size_t tasks         = 0;
+  for (int i = 0; i < num_batches; ++i) {
+    partition.push_data_batch("default", partials(100));
+    while (auto task = partition.get_next_task_input_data()) {
+      partition.sink(*partition.execute(*task, stream), stream);
+      ++tasks;
+    }
+  }
+  REQUIRE_FALSE(producer->is_pipeline_finished());
+  // Every batch is partitioned, and every one after the first is merged into the rows before it.
+  CHECK(tasks > num_batches);
+  CHECK(output.total_size() == output.num_partitions());
+
+  int64_t rows = 0;
+  for (std::size_t p = 0; p < output.num_partitions(); ++p) {
+    while (auto batch = output.pop_next_data_batch(p)) {
+      auto const view = sirius::get_cudf_table_view(*batch);
+      rows += view.num_rows();
+      for (auto const sum : copy_column_to_host<int64_t>(view.column(2))) {
+        CHECK(sum == num_batches);
+      }
+    }
+  }
+  CHECK(rows == 100);
 }

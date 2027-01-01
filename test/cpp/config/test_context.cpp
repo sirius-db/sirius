@@ -387,6 +387,7 @@ TEST_CASE("Test-only settings require explicit process opt-in",
     REQUIRE(setting_count(con, "enable_decimal_sum_stats_bound") == 0);
     REQUIRE(setting_count(con, "partial_aggregate_min_kept_share") == 0);
     REQUIRE(setting_count(con, "partial_aggregate_max_extra_keys") == 0);
+    REQUIRE(setting_count(con, "early_grouped_merge_bytes") == 0);
     REQUIRE(setting_count(con, "partial_aggregate_min_rows_per_key") == 0);
     REQUIRE(con.Query("SET partial_aggregate_min_kept_share = 0.5")->HasError());
     REQUIRE(con.Query("SET partial_aggregate_max_extra_keys = 2")->HasError());
@@ -463,6 +464,7 @@ TEST_CASE("Test-only settings require explicit process opt-in",
     REQUIRE(setting_count(con, "enable_decimal_sum_stats_bound") == 0);
     REQUIRE(setting_count(con, "partial_aggregate_min_kept_share") == 0);
     REQUIRE(setting_count(con, "partial_aggregate_max_extra_keys") == 0);
+    REQUIRE(setting_count(con, "early_grouped_merge_bytes") == 0);
     REQUIRE(setting_count(con, "partial_aggregate_min_rows_per_key") == 0);
   }
 
@@ -491,6 +493,7 @@ TEST_CASE("Test-only settings require explicit process opt-in",
     REQUIRE(setting_count(con, "enable_decimal_sum_stats_bound") == 1);
     REQUIRE(setting_count(con, "partial_aggregate_min_kept_share") == 1);
     REQUIRE(setting_count(con, "partial_aggregate_max_extra_keys") == 1);
+    REQUIRE(setting_count(con, "early_grouped_merge_bytes") == 1);
     REQUIRE(setting_count(con, "partial_aggregate_min_rows_per_key") == 1);
     duckdb::Value native_enabled;
     auto native_setting =

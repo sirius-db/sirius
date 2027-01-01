@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include "op/partition/early_merge_schedule.hpp"
 #include "op/partition/partition_exchange.hpp"
 #include "op/partition/partition_input_observer.hpp"
 #include "pipeline/data_size_estimator.hpp"
@@ -28,6 +29,8 @@ class SiriusContext;
 }
 
 namespace sirius::op {
+
+class sirius_physical_grouped_aggregate_merge;
 
 /// Routes rows using explicit keys and a layout resolved before the first input claim.
 /// Consumers supply sizing/algorithm policy through a plan-bound partition_exchange.
@@ -94,6 +97,18 @@ class sirius_physical_partition : public sirius_physical_operator {
     return _layout.load(std::memory_order_acquire);
   }
 
+  /// Let this partition start before its input is complete, once limits.start_bytes() wait, and
+  /// merge the partials it has written to one partition of @p merge while more arrive. An input
+  /// that completes before that is routed as without this call.
+  void allow_early_merge(sirius_physical_grouped_aggregate_merge& merge, early_merge_limits limits)
+  {
+    _early_merge        = &merge;
+    _early_merge_limits = limits;
+  }
+  [[nodiscard]] bool may_merge_early() const { return _early_merge != nullptr; }
+  /// The layout was chosen before the input was complete: merge what @p num_partitions receive.
+  void start_early_merges(std::size_t num_partitions);
+
   /// Input policy queries; these never claim batches.
   std::optional<task_creation_hint> sizing_hint();
   [[nodiscard]] bool input_complete() const;
@@ -111,6 +126,10 @@ class sirius_physical_partition : public sirius_physical_operator {
   /// partition takes one batch per task: it does not hash or the input order matters. The batches
   /// of a group are in one memory space; an input observer is told of each of them.
   std::unique_ptr<operator_data> claim_input_group();
+  /// A task that merges the partials waiting in one partition of the merge, when that pays off.
+  std::unique_ptr<operator_data> claim_early_merge();
+  /// After an early start: whether to wait until the input of a whole task is there.
+  [[nodiscard]] bool waits_for_input_group() const;
   uint64_t compute_total_bytes() { return compute_input_totals().bytes; }
   std::optional<uint64_t> estimated_total_input_bytes();
 
@@ -136,6 +155,12 @@ class sirius_physical_partition : public sirius_physical_operator {
   std::vector<uint64_t> _claim_ids;
   std::size_t _claim_next{0};
   std::atomic<std::size_t> _max_input_batches{0};
+  sirius_physical_grouped_aggregate_merge* _early_merge{nullptr};
+  early_merge_limits _early_merge_limits;
+  std::atomic<uint64_t> _arrived_bytes{0};
+  std::atomic<uint64_t> _arrived_batches{0};
+  /// Set once, before the first output, when the layout is chosen early.
+  std::unique_ptr<early_merge_schedule> _early_merges;
 };
 
 }  // namespace sirius::op

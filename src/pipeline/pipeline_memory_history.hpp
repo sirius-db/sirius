@@ -212,7 +212,17 @@ class pipeline_memory_history {
   [[nodiscard]] history_totals totals() const
   {
     std::lock_guard<std::mutex> lock(_mutex);
-    return _totals;
+    auto totals = _totals;
+    totals.output_bytes -= std::min(totals.output_bytes, _taken_back_bytes);
+    return totals;
+  }
+
+  /// A task consumed @p bytes that this pipeline had already emitted, and emits their replacement:
+  /// they are not part of what the pipeline hands over.
+  void take_back_output(std::size_t bytes)
+  {
+    std::lock_guard<std::mutex> lock(_mutex);
+    _taken_back_bytes += bytes;
   }
 
  private:
@@ -222,6 +232,7 @@ class pipeline_memory_history {
   std::vector<task_memory_record> _records;
   std::size_t _write_pos = 0;
   history_totals _totals;
+  std::size_t _taken_back_bytes = 0;  ///< Can lead _totals: a task records after it publishes.
 };
 
 }  // namespace sirius::pipeline

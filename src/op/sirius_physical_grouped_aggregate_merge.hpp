@@ -153,7 +153,27 @@ class sirius_physical_grouped_aggregate_merge : public sirius_physical_partition
   std::unique_ptr<operator_data> execute(const operator_data& input_data,
                                          ::cuda::stream_ref stream) override;
 
+  /**
+   * @brief Merges at least two batches of partials into one, in the partials' own layout.
+   *
+   * The result holds one row per group and can be merged again.
+   *
+   * @throws If a 128-bit partial sum could pass its range
+   */
+  [[nodiscard]] std::shared_ptr<::cucascade::data_batch> merge_partials(
+    std::vector<::cucascade::read_only_data_batch> const& batches, ::cuda::stream_ref stream);
+
+  /// Whether PARTITION may merge this aggregate's partials before all of them have arrived. Not for
+  /// COUNT(DISTINCT) sets or FIRST rows, nor for a single key, whose merge can use sorted input.
+  [[nodiscard]] bool supports_early_merge() const
+  {
+    return num_output_group_columns() > 1 && !has_count_distinct && !has_first();
+  }
+
  private:
+  /// The largest number of partials of one key in a batch from PARTITION; 0 when unknown.
+  [[nodiscard]] std::size_t max_partials_per_key() const;
+
   /// Consumer-owned sizing target; batch-only receivers have no sizing configuration.
   uint64_t _hash_partition_bytes = config::DEFAULT_HASH_PARTITION_BYTES;
 
