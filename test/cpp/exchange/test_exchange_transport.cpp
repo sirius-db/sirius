@@ -36,6 +36,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <future>
 #include <limits>
@@ -1290,6 +1291,32 @@ TEST_CASE("versioned writes must fit even before the peer frame size is known",
     f.sequence = UINT64_MAX;
     bytes.replace(32, 8, 8, '\xff');
   }
+  CHECK_THROWS_AS(protocol::encode(f), invalid_input_exception);
+  CHECK_THROWS_AS(protocol::decode(bytes), invalid_input_exception);
+}
+
+TEST_CASE("the entire batch must fit in the frame ordinal space", "[exchange][protocol]")
+{
+  using namespace sirius::exchange;
+  using sirius::invalid_input_exception;
+  auto const key = stream_key_of(1, 0, 1);
+  protocol::frame f{key, 0, 0, 0, 1, 1, UINT32_MAX, {2, {}}, {}, {1}};
+  auto bytes = protocol::encode(f);
+  REQUIRE(protocol::decode(bytes) == protocol::notification{f});
+  // A non-final one-byte write fixes the width at one byte.
+  ++f.stream_bytes;
+  std::memcpy(bytes.data() + 64, &f.stream_bytes, sizeof(f.stream_bytes));
+  CHECK_THROWS_AS(protocol::encode(f), invalid_input_exception);
+  CHECK_THROWS_AS(protocol::decode(bytes), invalid_input_exception);
+
+  // With one preceding full frame the same byte could be the short tail
+  // of a much wider run. Two preceding frames cannot split this odd prefix.
+  f.header.clear();
+  f.k   = 1;
+  bytes = protocol::encode(f);
+  REQUIRE(protocol::decode(bytes) == protocol::notification{f});
+  f.k       = 2;
+  bytes[40] = 2;
   CHECK_THROWS_AS(protocol::encode(f), invalid_input_exception);
   CHECK_THROWS_AS(protocol::decode(bytes), invalid_input_exception);
 }

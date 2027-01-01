@@ -96,14 +96,15 @@ void check_frame(frame const& f, std::size_t header)
             f.k <= UINT32_MAX - f.frames && f.recv_frame <= UINT32_MAX - f.frames &&
             f.sequence != UINT64_MAX,
           "invalid write range");
-  auto const outside = f.stream_bytes - f.bytes;
-  if (f.bytes % f.frames == 0) {
-    // A run of full frames gives the smallest possible width. A larger width
-    // can only increase the space needed by the preceding frames.
-    require(!f.k || f.k <= outside / (f.bytes / f.frames), "invalid write range");
+  auto const outside    = f.stream_bytes - f.bytes;
+  auto const full_width = f.bytes / f.frames;
+  if (f.bytes % f.frames == 0 && (f.stream_bytes - 1) / UINT32_MAX < full_width) {
+    // The whole batch fits in UINT32_MAX frames at this width. A larger
+    // width can only increase the space needed by the preceding frames.
+    require(!f.k || f.k <= outside / full_width, "invalid write range");
   } else {
-    // Only the last frame can be short, so all other bytes precede this run.
-    // With no prefix, try the smallest width that can hold the whole batch.
+    // Full frames cannot work. Even a divisible byte count could be a short
+    // tail at a larger width. All other bytes must precede this run.
     auto const width = f.k ? outside / f.k : 1 + (f.bytes - 1) / f.frames;
     require(
       width && (f.k ? outside % f.k == 0 : outside == 0) && (f.bytes - 1) / width == f.frames - 1,
