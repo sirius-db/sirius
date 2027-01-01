@@ -20,6 +20,7 @@
 #include "duckdb/catalog/catalog_entry/aggregate_function_catalog_entry.hpp"
 #include "duckdb/function/function_binder.hpp"
 #include "duckdb/main/client_context.hpp"
+#include "expression/aggregate_id.hpp"
 
 #include <algorithm>
 #include <utility>
@@ -98,6 +99,28 @@ char const* sum_blocker(duckdb::LogicalType const& argument, sum_grouping groupi
       return grouping == sum_grouping::SINGLE_KEY_PER_GROUP ? nullptr : "sum:floating";
     case duckdb::LogicalTypeId::HUGEINT: return "sum:hugeint";
     default: return "sum:other";
+  }
+}
+
+bool supports_aggregate_filter(duckdb::BoundAggregateExpression const& aggregate)
+{
+  auto const id =
+    sirius::from_duckdb_aggregate_name(aggregate.Function().GetName().GetIdentifierName());
+  if (!id || aggregate.GetOrderBys() ||
+      (aggregate.IsDistinct() && *id != sirius::aggregate_id::count)) {
+    return false;
+  }
+  auto const& arguments = aggregate.GetChildren();
+  switch (*id) {
+    case sirius::aggregate_id::count_star: return arguments.empty();
+    case sirius::aggregate_id::count:
+    case sirius::aggregate_id::sum:
+    case sirius::aggregate_id::sum_no_overflow:
+    case sirius::aggregate_id::min:
+    case sirius::aggregate_id::max:
+    case sirius::aggregate_id::avg:
+      return arguments.size() == 1 && !arguments[0]->GetReturnType().IsNested();
+    default: return false;  // first, and any future id
   }
 }
 

@@ -544,8 +544,8 @@ bool same_multiset(std::span<Expression const* const> a, std::span<Expression co
   });
 }
 
-/// For each leaf of @p b, the one leaf of @p a reading the same rows, when that is a bijection of
-/// scans.
+}  // namespace
+
 std::optional<std::vector<std::size_t>> match_leaves(duckdb::ClientContext& context,
                                                      flat_tree const& a,
                                                      flat_tree const& b)
@@ -570,8 +570,6 @@ std::optional<std::vector<std::size_t>> match_leaves(duckdb::ClientContext& cont
   }
   return leaf_of;
 }
-
-}  // namespace
 
 /// Each tree is the product of its leaves filtered by the conjunction of its predicates. Matched
 /// leaves read the same rows, so the products are equal, and the conjunctions are equivalent:
