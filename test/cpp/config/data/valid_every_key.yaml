@@ -120,7 +120,7 @@ sirius:
         drain_quiet_ms: 50
       preparation:
         max_inflight_metadata_jobs: 128
-        max_inflight_dv_jobs: 8
+        max_permits: 8
         lookahead_batches: 3
         max_control_work: 5
         drain_quantum: 6

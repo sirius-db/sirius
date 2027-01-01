@@ -1891,9 +1891,9 @@ std::vector<position_delete_run> read_positional_delete_file(
       }
       return projection;
     },
-    [&] {
+    [&](bool) {
       auto& worker = partials.emplace_back();
-      return [&worker, &applies_to](duckdb::DataChunk& chunk, uint64_t row_group) {
+      return [&worker, &applies_to](uint64_t, duckdb::DataChunk& chunk, uint64_t row_group) {
         duckdb::UnifiedVectorFormat paths;
         duckdb::UnifiedVectorFormat offsets;
         chunk.data[0].ToUnifiedFormat(paths);
