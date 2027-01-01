@@ -22,6 +22,48 @@
 
 namespace sirius::test {
 
+class scoped_rest_start_fault {
+ public:
+  [[nodiscard]] static bool available() noexcept { return api() != nullptr; }
+  [[nodiscard]] static bool target_resolved() noexcept
+  {
+    return dlsym(RTLD_DEFAULT, "_ZN9cucascade2io4rest12rest_reactor5startEv") != nullptr;
+  }
+
+  scoped_rest_start_fault()
+  {
+    if (auto* const fn = api()) {
+      (void)fn(true);
+      armed_ = true;
+    }
+  }
+  ~scoped_rest_start_fault()
+  {
+    if (armed_) { (void)stop(); }
+  }
+  scoped_rest_start_fault(scoped_rest_start_fault const&)            = delete;
+  scoped_rest_start_fault& operator=(scoped_rest_start_fault const&) = delete;
+
+  [[nodiscard]] unsigned stop() noexcept
+  {
+    if (!armed_) { return stopped_count_; }
+    armed_         = false;
+    stopped_count_ = api() != nullptr ? api()(false) : 0u;
+    return stopped_count_;
+  }
+
+ private:
+  using toggle = unsigned (*)(bool) noexcept;
+  static toggle api() noexcept
+  {
+    static auto const fn =
+      reinterpret_cast<toggle>(dlsym(RTLD_DEFAULT, "sirius_test_rest_start_fault"));
+    return fn;
+  }
+  bool armed_             = false;
+  unsigned stopped_count_ = 0;
+};
+
 /**
  * @brief Arms the `operator new` fault helper
  * (`test/cpp/utils/dynamic_filter_host_allocation_fault.cpp`) on the calling thread until

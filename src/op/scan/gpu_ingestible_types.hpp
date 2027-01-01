@@ -28,11 +28,13 @@
 #include <algorithm>
 #include <atomic>
 #include <cstddef>
+#include <functional>
 #include <memory>
 #include <span>
 #include <stdexcept>
 #include <stop_token>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -109,6 +111,9 @@ class ingestible_table_info {
   /// The S3 configuration this statement resolved for each remote file it opens, by path. The
   /// scan opens with it: the path's own entry is shared by every connection and may be replaced.
   std::unordered_map<std::string, sirius::io::scoped_object_store_configs::snapshot> s3_configs;
+  /// Never consult SQL configuration for a bound scan. Only local paths may lack an entry.
+  bool bound_routes_only = false;
+  std::function<void(std::string_view path, std::string_view endpoint)> on_io_context_request;
 
   virtual ~ingestible_table_info() = default;
   virtual bool allows_cached_rows() const { return true; }
@@ -159,7 +164,8 @@ class scan_info : public std::enable_shared_from_this<scan_info> {
 
   scan_info() = default;
 
-  explicit scan_info(std::vector<fadvise_entry> hints) : _hints(std::move(hints))
+  explicit scan_info(std::vector<fadvise_entry> hints, std::stop_token prefetch_stop = {})
+    : _hints(std::move(hints)), _prefetch_stop(std::move(prefetch_stop))
   {
     _datasources.reserve(_hints.size());
     for (auto const& entry : _hints) {
@@ -184,7 +190,7 @@ class scan_info : public std::enable_shared_from_this<scan_info> {
   /// unused.
   struct prefetch_outcome {
     std::size_t issued{0};    ///< datasources that started IO
-    std::size_t declined{0};  ///< datasources that refused the request
+    std::size_t declined{0};  ///< requests refused or cancelled before issue
     /// Refused because the cache pool could not attach staging buffers.  The
     /// only refusal reason that has to travel: every other one is a statement
     /// about the consumer, which the readahead manager can read off its own
@@ -251,6 +257,7 @@ class scan_info : public std::enable_shared_from_this<scan_info> {
   {
     prepare_outcome out;
     for (auto const& ds : _datasources) {
+      if (_prefetch_stop.stop_requested()) return {};
       switch (ds->prepare_prefetch(wait_for_eviction)) {
         case cucascade::io::prepare_result::prepared: ++out.prepared; break;
         case cucascade::io::prepare_result::allocation_failed: ++out.failed; break;
@@ -287,6 +294,12 @@ class scan_info : public std::enable_shared_from_this<scan_info> {
     auto pending =
       std::make_shared<prefetch_completion>(_datasources.size() + 1, std::move(on_done));
     for (auto const& ds : _datasources) {
+      if (_prefetch_stop.stop_requested()) {
+        // Settle the unissued share. Earlier sources may still complete asynchronously.
+        pending->declined.fetch_add(1, std::memory_order_relaxed);
+        pending->arrive({});
+        continue;
+      }
       switch (ds->prefetch_async([pending](cucascade::io::cache::prefetch_result result) noexcept {
         pending->arrive(result);
       })) {
@@ -413,6 +426,7 @@ class scan_info : public std::enable_shared_from_this<scan_info> {
   };
 
   std::vector<fadvise_entry> _hints;
+  std::stop_token _prefetch_stop;
   std::vector<std::shared_ptr<cucascade::io::datasource>> _datasources;
   std::atomic<cucascade::io::cache::scan_stage> _scan_stage{cucascade::io::cache::scan_stage::none};
 

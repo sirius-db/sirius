@@ -143,17 +143,6 @@ std::string decoded_uri_path(std::string_view path)
   return decoded;
 }
 
-void check_route(request const& request)
-{
-  for (auto const& file : request.files()) {
-    if (has_scheme(file.location, "s3://"))
-      refuse(reason::lake_store_unconfigured, "no object store serves this location");
-    if (local_path_of(file.location).empty())
-      refuse(reason::lake_location_scheme, "a location is neither a local file nor s3://");
-    if (file.version) refuse(reason::lake_version_local, "a version on a local file");
-  }
-}
-
 }  // namespace
 
 void statement_report::note(reason why, phase when) noexcept
@@ -161,6 +150,20 @@ void statement_report::note(reason why, phase when) noexcept
   std::uint32_t none = 0;
   _first.compare_exchange_strong(
     none, (static_cast<std::uint32_t>(why) << 8) | static_cast<std::uint32_t>(when));
+}
+
+void statement_report::watch(std::stop_token stop)
+{
+  if (!stop.stop_possible()) return;
+  std::lock_guard lock(_mutex);
+  _stops.push_back(std::move(stop));
+}
+
+bool statement_report::stop_requested() const noexcept
+{
+  std::lock_guard lock(_mutex);
+  return std::any_of(
+    _stops.begin(), _stops.end(), [](auto const& stop) { return stop.stop_requested(); });
 }
 
 outcome statement_report::result() const noexcept
@@ -210,31 +213,29 @@ std::uint64_t declare_scans(duckdb::ClientContext& context,
   for (auto const* request : requests)
     validate(*request, limits, serves);
   validate_statement(requests, limits);
-  for (auto const* request : requests)
-    check_route(*request);
+
+  // Copies can have different capacities. Charge and bind the exact copies we keep.
+  std::unordered_map<request const*, std::shared_ptr<request const>> copies;
+  copies.reserve(scans.size());
+  for (auto& value : requests) {
+    auto& copy = copies[value];
+    if (!copy) copy = copy_request(*value);
+    value = copy.get();
+  }
+  validate_statement(requests, limits);
+  auto routes = bind_routes(requests, options.stores, options.capabilities, options.observer.get());
 
   std::unordered_set<std::int64_t> ids;
   ids.reserve(scans.size());
+  std::vector<std::shared_ptr<bound_declaration>> prepared;
+  prepared.reserve(scans.size());
   for (auto const& scan : scans) {
     if (!ids.insert(scan.scan_id).second)
       refuse(reason::lake_duplicate_scan,
              "a scan id is repeated, or not above every id declared on this connection");
+    prepared.push_back(std::make_shared<bound_declaration>(bound_declaration{
+      {0, scan.scan_id, copies.at(scan.value.get())}, options.observer, routes, options.stop}));
   }
-
-  std::unordered_map<request const*, std::shared_ptr<request const>> copies;
-  copies.reserve(scans.size());
-  std::vector<request const*> copied_requests;
-  copied_requests.reserve(scans.size());
-  std::vector<std::shared_ptr<bound_declaration>> prepared;
-  prepared.reserve(scans.size());
-  for (auto const& scan : scans) {
-    auto& copy = copies[scan.value.get()];
-    if (!copy) copy = copy_request(*scan.value);
-    copied_requests.push_back(copy.get());
-    prepared.push_back(std::make_shared<bound_declaration>(
-      bound_declaration{{0, scan.scan_id, copy}, options.observer}));
-  }
-  validate_statement(copied_requests, limits);
 
   auto catalog = context.registered_state->GetOrCreate<scan_catalog>(scan_catalog::state_key);
   std::lock_guard lock(catalog->mutex);
@@ -344,6 +345,20 @@ void note_statement_cause(duckdb::ClientContext& context, reason why) noexcept
     if (catalog->report) catalog->report->note(why, phase::execution);
   } catch (...) {
   }
+}
+
+void check_statement_stop(duckdb::ClientContext& context)
+{
+  auto catalog = existing_catalog(context);
+  if (!catalog) return;
+  std::shared_ptr<statement_report> report;
+  {
+    std::lock_guard lock(catalog->mutex);
+    report = catalog->report;
+  }
+  if (!report || !report->stop_requested()) return;
+  report->note(reason::lake_cancelled, phase::execution);
+  throw lake_scan_error(reason::lake_cancelled, phase::execution, "the caller stopped the scan");
 }
 
 void observe_statement(duckdb::ClientContext& context,

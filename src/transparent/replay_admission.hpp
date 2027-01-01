@@ -92,6 +92,8 @@ struct failure_cause {
   std::string detail;
   std::string reason;
 };
+std::optional<late_failure_cause> typed_late_failure_cause(std::exception_ptr error) noexcept;
+std::optional<failure_cause> typed_failure_cause(std::exception_ptr error);
 failure_cause classify_failure(std::exception_ptr error,
                                late_failure_cause fallback = late_failure_cause::other);
 }  // namespace sirius::transparent

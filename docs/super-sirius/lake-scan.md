@@ -4,9 +4,10 @@ A lake scan request is an engine-internal contract for a scan the host has alrea
 It records the files, their byte ranges, the declared columns and, for Iceberg, the delete
 files that apply to each data file. Resolving the table again could select a different snapshot.
 
-The engine can install a batch of requests on a connection and read local Parquet files
-on the GPU by scan ID. No SQL statement can declare a request, and no FFI or public plan API
-accepts one. The SQL marker `sirius_lake_scan(BIGINT)` names an installed scan.
+The engine can install a batch of requests on a connection and read Parquet files on the GPU
+by scan ID. A single request can mix local files and S3 objects. The host supplies the stores
+separately from the request. No SQL statement can declare a request, and no FFI or public
+plan API accepts one. The SQL marker `sirius_lake_scan(BIGINT)` names an installed scan.
 
 ## The request
 
@@ -27,7 +28,7 @@ without files is valid: it declares an empty scan that still has its schema.
 
 ## Checks
 
-Construction and validation open no files. Only execution checks the actual inputs.
+Construction and validation open no data or delete files. Only execution checks the actual inputs.
 
 | Phase | Where | What |
 |---|---|---|
@@ -49,26 +50,49 @@ separate flags. A file with both byte ranges and position deletes also requires
 regardless of the flags. The engine uses the defaults. Passing validation with different
 flags does not enable a reader.
 
+## Store selection
+
+The host passes a checked `lake::store_set` in `declare_options::stores`.
+`lake::make_store_set` copies each store's endpoint, region, credentials, optional session
+token, transport, signing mode, CA bundle path and authorized URI prefix. It checks a
+nonempty CA path for a readable regular file; it does not snapshot the file or contact the
+store. Identical entries for a prefix collapse. Conflicting entries, invalid settings and
+RDMA transport raise `std::invalid_argument` naming the field, not its value.
+
+`lake::bind_routes` assigns each data and delete location to a store or the local backend.
+Binding a delete location does not enable delete execution.
+
+- An absolute path is literal. Only `file:/path` and `file:///path` URIs decode percent
+  escapes. A host, malformed escape, escaped slash or NUL, query or fragment is invalid in
+  those URIs. Local files cannot enforce an object version.
+- An S3 location needs a bucket and a nonempty key. Only the `s3://` scheme is case
+  insensitive. Bucket and key bytes must match literally: no percent decoding or path
+  normalization. A `%` byte or an empty, `.` or `..` key segment prevents a match.
+- The longest matching `s3://bucket/` or `s3://bucket/prefix/` wins. Only an explicit
+  prefixless entry serves the remaining objects. No supplied set (`lake_store_unconfigured`)
+  and no matching entry (`lake_location_out_of_scope`) are both refusals. Neither falls
+  back to SQL secrets, a connection default or another reader.
+- A requested S3 version must be one strong, quoted ETag. The quoted empty tag `""` is
+  valid. Weak or malformed tags and object version IDs are unsupported.
+
 ## Declaring and binding scans
 
 `lake::declare_scans` in `src/op/scan/lake/lake_scan_catalog.hpp` installs the whole batch
 as one generation or leaves the catalog unchanged, keeping an immutable copy of each admitted
-request so replacing a caller's `lake::request` cannot change an installed or bound scan. IDs
-are nonnegative `BIGINT` values. Within a batch they can appear in any order, but must be
-distinct and greater than every ID previously installed on that connection.
+request so replacing a caller's `lake::request` cannot change an installed or bound scan.
+It validates the requests and batch limits, checks the retained copies against the batch
+limits and binds their routes before publishing any ID. This needs no object probe or I/O
+context. IDs are nonnegative `BIGINT` values. Within a batch they can appear in any order,
+but must be distinct and greater than every ID previously installed on that connection.
 `lake::retire_scans` removes a generation from lookup without making its IDs reusable. A
-statement that has already bound an ID keeps its request and schema.
+statement that has already bound an ID keeps its request, schema, routes, store settings and
+caller stop token through execution.
 
 For example, after the engine installs ID 7, `SELECT * FROM sirius_lake_scan(7)` reads that
 assignment on the same connection. A null, negative, unknown or retired ID fails to bind.
 Binding in `PREPARE` mode is unsupported. DuckDB can defer binding until execution: a
 parameterized marker can be refused then, and a deferred batch that binds as ordinary
 statements still needs live IDs.
-
-The reader accepts absolute paths and `file:/path` or `file:///path` URIs without a host.
-Only URI paths decode percent escapes. Malformed escapes, escaped slashes or NULs, queries
-and fragments are not valid in those URIs. A local file cannot enforce an object version.
-Versioned local files, `s3://` locations and other schemes are refused at declaration.
 
 ## Reading the assignment
 
@@ -77,7 +101,17 @@ scans in the plan. Each Parquet split must carry evidence of the footer, physica
 and schema checks for its files. The assignment already belongs to one worker: Sirius does
 not split it across workers, substitute pinned rows or replay the statement on the CPU.
 
-- **File and schema.** The opened size must match the declaration. After any cache repair the
+- **Opened handle.** The reader checks the actual size (`lake_object_size`) and any requested
+  ETag (`lake_object_version`) on the handle it will read, before using a cached footer or
+  bytes from a suffix GET. Opening an object can itself issue a HEAD or a suffix GET.
+  A missing, weak, malformed or different ETag cannot satisfy a requested strong tag.
+- **Subsequent reads.** A strong ETag observed at open conditions subsequent range GETs
+  with `If-Match`, even if the request specified only a size. A 412 or a complete, accepted
+  response without the same strong tag gives `lake_object_changed`. A short transfer alone
+  does not establish a change. Without a declared tag, a same-size replacement before open
+  can pass. Without a strong observed tag there is no validator across opens. Duplicating a
+  datasource shares its opened object; it is not a second version check.
+- **Footer and schema.** After any cache repair the
   footer must belong to the opened object. Each declared name must identify exactly one
   top-level field with the declared decoded type and compatible physical type and annotation.
   A name that also identifies a nested field by its dotted path is ambiguous. The check
@@ -132,8 +166,26 @@ a footer identity mismatch after repair reports
 when the certificate error wins. A throwing observer cannot replace the SQL error or prevent
 other deliveries.
 
+On a declared remote read a typed credential failure gives `lake_credentials`. A store
+refusing the signed open or a REST context failing to start ordinarily gives `lake_io`.
+The backend does not expose every HTTP status as a typed error. An untyped 404 during a
+later data GET gives `lake_executor`, not a diagnosis inferred from the error text.
+Retryable device allocation failures do not establish a terminal host allocation failure.
+
 With no recorded cause, the report defaults to `failed / lake_executor / execution` if a
 declared scan was lowered and `failed / lake_internal / validation` otherwise.
+
+**Cancellation.** When the host's `declare_options::stop` wins, the statement reports
+`cancelled / lake_cancelled / execution`. The reader checks before and after open, during
+interruptible footer waits and around decoding. An in-flight open or data GET can still
+run to completion. The final check after the engine drains covers empty scans and explicit
+GPU execution, before returning rows or finalizing COPY. A later stop cannot undo a published
+result. DuckDB interruption (`INTERRUPT`) and task cancellation are separate signals.
+
+**Diagnostics.** Sirius omits remote object identifiers and raw backend errors from its
+declared-read errors and its own diagnostics. The [I/O backend](scan.md#sirius-wiring)
+can still log bucket names, object paths or endpoints, even on a successful retry. These
+cuCascade records can reach `duckdb_logs` when logging is enabled. Treat logs as sensitive.
 
 ## Canonical identity
 
@@ -146,4 +198,6 @@ built request, and `request::identity_bytes()` gives its size without building i
 
 The marker uses the complete canonical bytes, including embedded zeros, as the provider key
 in its [bound read view](scan-contracts-design.md#matching-the-bound-input). The scan ID,
-generation and plan occurrence are not part of that key.
+generation, plan occurrence and store settings are not part of that key. The same URI can
+name different objects at two stores. Within a query, only scans bound to the same store
+entry share its REST context and metadata cache.

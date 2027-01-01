@@ -19,14 +19,19 @@
 #include "op/scan/lake/lake_scan_limits.hpp"
 #include "op/scan/lake/lake_scan_outcome.hpp"
 #include "op/scan/lake/lake_scan_request.hpp"
+#include "op/scan/lake/lake_store_route.hpp"
 
 #include <atomic>
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
+#include <stop_token>
 #include <string>
+#include <string_view>
+#include <vector>
 
 namespace duckdb {
 class ClientContext;
@@ -49,7 +54,7 @@ struct declared_entry {
 struct scan_observer {
   /// Includes failed opens.
   std::atomic<std::uint64_t> open_attempts{0};
-  /// Probes separate from an open. Local scans issue none.
+  /// One per remote open, not per HTTP request. Local opens issue no probe.
   std::atomic<std::uint64_t> stat_attempts{0};
   /// Cached or freshly parsed footers accepted for the opened object.
   std::atomic<std::uint64_t> footers{0};
@@ -58,19 +63,37 @@ struct scan_observer {
   std::atomic<std::uint64_t> cpu_attempts{0};
   /// Comparisons made by range-ownership lookups. Normalizing the ranges is not counted.
   std::atomic<std::uint64_t> ownership_comparisons{0};
+  /// Counts decisions, including hits and failures. An empty endpoint means local or failed.
+  std::atomic<std::uint64_t> factory_requests{0};
   /// Called once when a statement that reads this generation fails. What it throws is dropped.
   std::function<void(outcome const&)> on_failure;
+  std::function<void(std::string_view backend_endpoint)> on_factory_request;
+  /// May block the opening thread. Reports the actual selection, not the declared endpoint.
+  std::function<void(std::string_view location, std::string_view backend_endpoint)> before_open;
+  /// Once after an issued remote open returns or throws, including allocation failures.
+  /// Also called on local success. Not a verification or a network receipt.
+  std::function<void(std::string_view location)> after_open_issued;
+  std::function<void(std::string_view location, std::uint64_t handle)> after_verified_open;
+  /// Once before reading a verified remote handle with a strong validator, not once per GET.
+  std::function<void(std::string_view location, std::uint64_t handle)> before_conditional_read;
+  /// Reserved for a reopen of the same binding. Duplicating the datasource shares its handle.
+  std::function<void(std::string_view location)> before_reopen;
 };
 
 struct declare_options {
   std::shared_ptr<scan_observer> observer;
+  std::shared_ptr<store_set const> stores;
+  std::stop_token stop;
+  route_capabilities capabilities;
 };
 
 /// A declaration with its observer, as one bind took them. A statement holds it from its bind
 /// on, also after its generation is retired.
 struct bound_declaration {
   declared_entry entry;
-  std::shared_ptr<scan_observer> observer;  ///< May be null.
+  std::shared_ptr<scan_observer> observer;    ///< May be null.
+  std::shared_ptr<route_table const> routes;  ///< Of every location of the declaration's batch.
+  std::stop_token stop;
 };
 
 /// The cause a failing statement reports for the declared scans it reads: the first one noted.
@@ -79,12 +102,16 @@ class statement_report {
  public:
   void note(reason why, phase when) noexcept;
   void mark_lowered() noexcept { _lowered.store(true, std::memory_order_relaxed); }
+  void watch(std::stop_token stop);
+  [[nodiscard]] bool stop_requested() const noexcept;
   /// The first cause; without one, an executor failure after lowering and an internal one before.
   [[nodiscard]] outcome result() const noexcept;
 
  private:
   std::atomic<std::uint32_t> _first{0};  // reason and phase; 0 = none
   std::atomic<bool> _lowered{false};
+  mutable std::mutex _mutex;
+  std::vector<std::stop_token> _stops;
 };
 
 [[nodiscard]] lake_capabilities engine_capabilities() noexcept;
@@ -92,7 +119,7 @@ class statement_report {
 /**
  * @brief Installs a batch as one generation or leaves the catalog unchanged.
  *
- * Checks requests, aggregate limits and routes without opening files, keeping an immutable copy
+ * Checks requests and batch limits without opening files. Routes bind to an immutable copy
  * of each request. IDs may be unordered within a batch, distinct and above the connection's prior
  * maximum. A handle bound after retirement must not resolve an old ID to a different request.
  *
@@ -132,6 +159,9 @@ void on_bind_refusal(duckdb::ClientContext& context, std::function<void(outcome 
 /// Notes @p why, in phase execution, as the cause of the running statement when it reads a
 /// declared scan. For a cause that is known only where the statement's failure is handled.
 void note_statement_cause(duckdb::ClientContext& context, reason why) noexcept;
+
+/// Final caller-stop check after execution, before returning results or finalizing COPY.
+void check_statement_stop(duckdb::ClientContext& context);
 
 /// Has the running statement report its failure to @p observer. Null is ignored, and so is a
 /// call outside a statement: nothing would report.

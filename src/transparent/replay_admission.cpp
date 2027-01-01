@@ -27,6 +27,7 @@
 
 #include <cstdlib>
 #include <new>
+#include <string_view>
 
 namespace sirius::transparent {
 late_failure_trace::~late_failure_trace() noexcept
@@ -95,46 +96,71 @@ replay_admission admit_cpu_replay(duckdb::ClientContext& context,
   return {true, std::nullopt};
 }
 
+std::optional<late_failure_cause> typed_late_failure_cause(std::exception_ptr error) noexcept
+{
+  if (!error) return std::nullopt;
+  try {
+    std::rethrow_exception(error);
+  } catch (op::scan::declared_read_error const& e) {
+    return e.engine_cause;
+  } catch (classified_execution_error const& e) {
+    return e.cause;
+  } catch (arrow_schema_drift_error const&) {
+    return late_failure_cause::physical_input;
+  } catch (op::scan::unsupported_physical_input const&) {
+    return late_failure_cause::physical_input;
+  } catch (op::scan::certificate_incomplete const&) {
+    return late_failure_cause::certificate;
+  } catch (cucascade::io::descriptor_mismatch_error const&) {
+    return late_failure_cause::reader_io;
+  } catch (duckdb::InterruptException const&) {
+    return late_failure_cause::cancelled;
+  } catch (duckdb::IOException const&) {
+    return late_failure_cause::reader_io;
+  } catch (cucascade::io::credential_error const&) {
+    return late_failure_cause::reader_io;
+  } catch (cucascade::io::object_changed_error const&) {
+    return late_failure_cause::object_changed;
+  } catch (...) {
+    return std::nullopt;
+  }
+}
+
+std::optional<failure_cause> typed_failure_cause(std::exception_ptr error)
+{
+  auto const cause = typed_late_failure_cause(error);
+  if (!cause) return std::nullopt;
+  return classify_failure(error, *cause);
+}
+
 failure_cause classify_failure(std::exception_ptr error, late_failure_cause fallback)
 {
   if (!error) return {fallback, {}};
-  try {
-    std::rethrow_exception(error);
-  } catch (classified_execution_error const& e) {
-    return {e.cause, e.what(), e.reason};
-  } catch (arrow_schema_drift_error const& e) {
-    return {late_failure_cause::physical_input, e.what(), kArrowSchemaDrift};
-  } catch (op::scan::unsupported_physical_input const& e) {
-    return {late_failure_cause::physical_input, e.what()};
-  } catch (op::scan::certificate_incomplete const& e) {
-    return {late_failure_cause::certificate, e.what()};
-  } catch (cucascade::io::descriptor_mismatch_error const& e) {
-    return {late_failure_cause::reader_io, e.what()};
-  } catch (duckdb::InterruptException const& e) {
+  auto cause          = typed_late_failure_cause(error).value_or(fallback);
+  auto const describe = [&](std::string_view detail,
+                            std::string_view reason = {}) -> failure_cause {
     try {
-      return {late_failure_cause::cancelled, e.what()};
-    } catch (std::bad_alloc const&) {
-      return {late_failure_cause::cancelled, {}};
-    }
-  } catch (duckdb::IOException const& e) {
-    return {late_failure_cause::reader_io, e.what()};
-  } catch (cucascade::io::credential_error const& e) {
-    return {late_failure_cause::reader_io, e.what()};
-  } catch (cucascade::io::object_changed_error const& e) {
-    return {late_failure_cause::object_changed, e.what()};
-  } catch (std::bad_alloc const& e) {
-    const auto cause = fallback == late_failure_cause::oom_exhausted
-                         ? fallback
-                         : late_failure_cause::allocation_failure;
-    try {
-      return {cause, e.what()};
+      return {cause, std::string(detail), std::string(reason)};
     } catch (std::bad_alloc const&) {
       return {cause, {}};
     }
+  };
+  try {
+    std::rethrow_exception(error);
+  } catch (classified_execution_error const& e) {
+    return describe(e.what(), e.reason);
+  } catch (arrow_schema_drift_error const& e) {
+    return describe(e.what(), kArrowSchemaDrift);
+  } catch (std::bad_alloc const& e) {
+    if (fallback != late_failure_cause::oom_exhausted &&
+        !dynamic_cast<op::scan::remote_allocation const*>(&e)) {
+      cause = late_failure_cause::allocation_failure;
+    }
+    return describe(e.what());
   } catch (std::exception const& e) {
-    return {fallback, e.what()};
+    return describe(e.what());
   } catch (...) {
-    return {fallback, "unknown exception"};
+    return describe("unknown exception");
   }
 }
 }  // namespace sirius::transparent

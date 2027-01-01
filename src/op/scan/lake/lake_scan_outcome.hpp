@@ -71,6 +71,16 @@ enum class reason : std::uint16_t {
   lake_opened_identity,
   lake_executor,
   lake_prepared_statement,
+  lake_location_out_of_scope,
+  lake_location_unmatchable,
+  lake_route_unavailable,
+  lake_version_weak_validator,
+  lake_version_id_unserved,
+  lake_object_version,
+  lake_object_changed,
+  lake_credentials,
+  lake_io,
+  lake_cancelled,
 };
 
 [[nodiscard]] outcome_class class_of(reason) noexcept;

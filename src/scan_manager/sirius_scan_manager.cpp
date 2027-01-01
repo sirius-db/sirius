@@ -157,11 +157,7 @@ prefetch_strategy backend_prefetch_strategy(cucascade::io::io_context_type type)
   return prefetch_strategy::eager;
 }
 
-/// Call after @c initialize_cache on a backend that can use the cache.  cuCascade's
-/// @c ioctx::initialize_cache is @c noexcept and declines silently (its logging is
-/// compiled out) when the cache cannot be constructed or its chunk size differs from
-/// the backend's staging block size; Sirius's own io layer logged those cases.  Say
-/// so here, so a configured cache that did not come up is not invisible.
+/// Cache initialization can decline without failing the context.
 void warn_if_cache_not_built(cucascade::io::ioctx& io_ctx)
 {
   if (io_ctx.cache() != nullptr) { return; }
@@ -1742,8 +1738,7 @@ void sirius_scan_manager::prepare_for_query(
     std::make_unique<exec::scoped_dispatcher>(_thread_pool, _thread_pool.num_threads(), priority);
   state->metadata_processor = std::make_unique<load_balancing_scan_batch_coalescer>();
 
-  // ioctxs are process/query-manager resources and remain alive across query
-  // boundaries. Build this set from the scans in *this* query so a context
+  // Build this set from the scans in *this* query so a manager-owned context
   // created for an earlier query (or for an object-store LIST) cannot lend its
   // budget and strategy to unrelated work. A query may genuinely mix local
   // and object-store scans, so inspect every advertised path and deduplicate
@@ -1751,12 +1746,32 @@ void sirius_scan_manager::prepare_for_query(
   std::vector<std::shared_ptr<cucascade::io::ioctx>> query_io_ctxs;
   std::unordered_set<cucascade::io::ioctx const*> seen_query_io_ctxs;
   auto planned_io_ctxs = std::make_shared<planned_s3_io_ctxs>();
+  // Collection and warm-up precede the split provider. At split time the reader handles
+  // failures from its resolver, including resolvers other than the manager's.
+  auto const prepare_context = [&](ingestible_table_info const& info, std::string_view path) {
+    auto const* parquet  = info.bound_routes_only
+                             ? dynamic_cast<op::scan::parquet_ingestible_table_info const*>(&info)
+                             : nullptr;
+    auto const* declared = parquet ? parquet->declared.get() : nullptr;
+    if (declared) declared->check_stop();
+    std::shared_ptr<cucascade::io::ioctx> io_ctx;
+    try {
+      io_ctx = ioctx_for_scan(info, path, *planned_io_ctxs);
+    } catch (...) {
+      if (!declared) throw;
+      op::scan::rethrow_io_context_failure(
+        *declared, !path.starts_with('/'), std::current_exception());
+    }
+    // Selection can block or call an observer. Recheck before issuing a warm-up.
+    if (declared) declared->check_stop();
+    return io_ctx;
+  };
   for (auto const& scan_op : query.get_scan_operators()) {
     if (scan_op->type != ::sirius::op::SiriusPhysicalOperatorType::GPU_SCAN) { continue; }
     auto const& op   = scan_op->Cast<op::scan::sirius_gpu_scan_operator>();
     auto const& info = op.get_ingestible().table_info();
     for (auto const& path : info.file_paths()) {
-      auto io_ctx = ioctx_for_scan(info, path, *planned_io_ctxs);
+      auto io_ctx = prepare_context(info, path);
       if (io_ctx && seen_query_io_ctxs.insert(io_ctx.get()).second) {
         query_io_ctxs.push_back(std::move(io_ctx));
       }
@@ -1844,9 +1859,7 @@ void sirius_scan_manager::prepare_for_query(
     // question. A no-op for local backends, which have nothing to connect.
     auto const* info = &op->get_ingestible().table_info();
     if (auto const paths = info->file_paths(); !paths.empty()) {
-      if (auto io_ctx = ioctx_for_scan(*info, paths.front(), *planned_io_ctxs)) {
-        io_ctx->warmup(paths.front());
-      }
+      if (auto io_ctx = prepare_context(*info, paths.front())) { io_ctx->warmup(paths.front()); }
     }
     state->metadata_processor->register_pipeline(op, round_robin, state->readahead);
     // On a pinned-cache hit the coalescer serves this operator from a cached
@@ -2550,6 +2563,7 @@ std::shared_ptr<cucascade::io::ioctx> sirius_scan_manager::ioctx_for_path(
 std::shared_ptr<cucascade::io::ioctx> sirius_scan_manager::ioctx_for_scan(
   ingestible_table_info const& info, std::string_view path, planned_s3_io_ctxs& planned)
 {
+  if (info.bound_routes_only) { return ioctx_for_bound_scan(info, path, planned); }
   auto const config = info.s3_configs.find(std::string(path));
   if (config == info.s3_configs.end()) { return ioctx_for_path(path); }
   // Building the context may drop idle ones of other configurations. Declared before the
@@ -2562,6 +2576,77 @@ std::shared_ptr<cucascade::io::ioctx> sirius_scan_manager::ioctx_for_scan(
   auto& io_ctx = planned.by_config[config->second.id];
   if (!io_ctx) { io_ctx = ioctx_for_path(path, &config->second, &retired); }
   return io_ctx;
+}
+
+std::shared_ptr<cucascade::io::ioctx> sirius_scan_manager::ioctx_for_bound_scan(
+  ingestible_table_info const& info, std::string_view path, planned_s3_io_ctxs& planned)
+{
+  // The last owner can join reactors. Keep it outside the query and builder locks on unwind.
+  std::shared_ptr<cucascade::io::ioctx> io_ctx;
+  std::string_view endpoint;
+  try {
+    auto const config = info.s3_configs.find(std::string(path));
+    if (config == info.s3_configs.end()) {
+      if (!path.starts_with('/')) { throw std::logic_error("a bound remote path has no route"); }
+      auto const file_path = normalize_path(std::string(path));
+      if (auto const type = _ioctx_registry.lookup_path(file_path)) {
+        if (*type != cucascade::io::io_context_type::uring &&
+            *type != cucascade::io::io_context_type::cufile) {
+          throw std::logic_error("a bound local path requires a local backend");
+        }
+        io_ctx = ioctx_for_type(*type, file_path);
+      }
+    } else {
+      auto const& entry = config->second.config;
+      if (!entry) { throw std::logic_error("a bound route has no configuration"); }
+      std::lock_guard lk{planned.mtx};
+      if (auto found = planned.by_route.find(entry); found != planned.by_route.end()) {
+        io_ctx = found->second;
+      } else {
+        start_route_ioctx(*entry, io_ctx);
+        planned.by_route.emplace(entry, io_ctx);
+      }
+      endpoint = entry->endpoint;
+    }
+  } catch (...) {
+    if (info.on_io_context_request) {
+      try {
+        info.on_io_context_request(path, {});
+      } catch (...) {
+        // An observer cannot replace a failed lookup or start.
+      }
+    }
+    throw;
+  }
+  if (info.on_io_context_request) { info.on_io_context_request(path, endpoint); }
+  return io_ctx;
+}
+
+void sirius_scan_manager::start_route_ioctx(cucascade::io::object_store_config const& config,
+                                            std::shared_ptr<cucascade::io::ioctx>& io_ctx)
+{
+  auto const type            = cucascade::io::io_context_type::restful;
+  auto const build_and_start = [&] {
+    io_ctx = make_ioctx_or_explain(type, &config, /*explain=*/false).io_ctx;
+    if (!io_ctx) { throw std::runtime_error("no REST backend serves a bound route"); }
+    io_ctx->start();
+  };
+  try {
+    std::lock_guard build_lk{_routed_io_ctxs_build_mtx};
+    // Use the CPU mask the reactor reservation was planned from, not a worker's mask.
+    if (!_config.startup_cpus.empty()) {
+      exec::scoped_startup_affinity affinity(_config.startup_cpus);
+      build_and_start();
+    } else {
+      build_and_start();
+    }
+    init_cache_for(*io_ctx);
+  } catch (...) {
+    log::log_noexcept([] {
+      SIRIUS_LOG_ERROR("[sirius_scan_manager] REST route failed to start or initialize its cache");
+    });
+    throw;
+  }
 }
 
 std::optional<cucascade::io::io_context_type> sirius_scan_manager::planning_io_backend(
@@ -2963,10 +3048,8 @@ void sirius_scan_manager::reset(sirius::query_id_t query_id)
 {
   drain_query(query_id);
   release_checkpoint_keys(query_id);
-  // The scans of a query hold their REST contexts together, so none of them was idle while
-  // the others were built. With the query's state gone they are: give the excess back now,
-  // rather than when the next context is built. After the keys, because tearing a context
-  // down joins its reactors.
+  // The query's private routes can retire in drain_query. Sweep idle SQL contexts only
+  // after releasing the keys: dropping the last owner joins the context's reactors.
   release_idle_rest_contexts();
 }
 
