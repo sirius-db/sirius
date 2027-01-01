@@ -60,6 +60,7 @@ include(cmake/sirius-nvrtc-device-runtime.cmake)
 include(cmake/sirius-substrait.cmake)
 
 include(cmake/sirius-targets.cmake)
+include(cmake/sirius-ducklake-provider.cmake)
 
 include(cmake/sirius-third-party.cmake)
 
