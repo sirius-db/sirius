@@ -14,6 +14,7 @@
 
 #include <nvcomp/version.h>
 
+#include <charconv>
 #include <stdexcept>  // IWYU pragma: keep
 #include <string_view>
 
@@ -76,6 +77,58 @@ OperatorInfo const& op_info(OpId id)
   return operator_registry().front();
 }
 
+namespace {
+
+// Reads an optional `(<key>=<token>)` suffix; false when @p suffix is anything else.
+bool parse_token_suffix(std::string_view suffix,
+                        std::string_view key,
+                        std::optional<std::uint64_t>& token)
+{
+  if (suffix.empty()) return true;
+  if (!suffix.starts_with('(') || !suffix.ends_with(')')) return false;
+  suffix.remove_prefix(1);
+  suffix.remove_suffix(1);
+  if (!suffix.starts_with(key) || !suffix.substr(key.size()).starts_with('=')) return false;
+  suffix.remove_prefix(key.size() + 1);
+  std::uint64_t value     = 0;
+  auto const [end, error] = std::from_chars(suffix.data(), suffix.data() + suffix.size(), value);
+  if (error != std::errc{} || end != suffix.data() + suffix.size()) return false;
+  token = value;
+  return true;
+}
+
+}  // namespace
+
+std::optional<dictionary_name> parse_dictionary_name(std::string_view name)
+{
+  dictionary_name out;
+  if (name.starts_with(kDictionaryLowcardName)) {
+    out.lowcard = true;
+    name.remove_prefix(kDictionaryLowcardName.size());
+  } else if (name.starts_with("dictionary")) {
+    name.remove_prefix(std::string_view("dictionary").size());
+  } else {
+    return std::nullopt;
+  }
+  if (!parse_token_suffix(name, "keys", out.keys)) return std::nullopt;
+  return out;
+}
+
+std::optional<onpair_name> parse_onpair_name(std::string_view name)
+{
+  onpair_name out;
+  if (name.starts_with(kOnPairStringsName)) {
+    out.strings = true;
+    name.remove_prefix(kOnPairStringsName.size());
+  } else if (name.starts_with("onpair")) {
+    name.remove_prefix(std::string_view("onpair").size());
+  } else {
+    return std::nullopt;
+  }
+  if (!parse_token_suffix(name, "dict", out.dictionary)) return std::nullopt;
+  return out;
+}
+
 std::optional<OpId> op_id_from_name(std::string const& name)
 {
   // Parameterised bitextract family: any `bitextract_<spec>` (spec validity is
@@ -87,11 +140,12 @@ std::optional<OpId> op_id_from_name(std::string const& name)
   }
 
   if (name == kBitpackGcdName) return OpId::Bitpack;
+  if (parse_dictionary_name(name)) return OpId::Dictionary;
 
   // Parameterised suffix families sharing a bare-name entry above.
   if (after_prefix(name, "bitcomp")) return OpId::Bitcomp;
   if (after_prefix(name, "nvcomp_cascaded")) return OpId::NvcompCascaded;
-  if (name == "onpair_strings") return OpId::OnPair;
+  if (parse_onpair_name(name)) return OpId::OnPair;
   return std::nullopt;
 }
 
@@ -160,7 +214,10 @@ std::unique_ptr<compressor> make_compressor(std::string const& name)
   switch (*id) {
     case OpId::Unknown: return nullptr;
     case OpId::Identity: return std::make_unique<identity_compressor>();
-    case OpId::Dictionary: return std::make_unique<dictionary_compressor>();
+    case OpId::Dictionary: {
+      auto const dictionary = parse_dictionary_name(name);
+      return std::make_unique<dictionary_compressor>(dictionary->lowcard, dictionary->keys);
+    }
     case OpId::StrSplit: return std::make_unique<str_split_compressor>();
     case OpId::Alp: return std::make_unique<alp_compressor>();
     case OpId::AlpRd: return std::make_unique<alp_rd_compressor>();
@@ -168,7 +225,7 @@ std::unique_ptr<compressor> make_compressor(std::string const& name)
     case OpId::Snappy: return std::make_unique<snappy_compressor>();
     case OpId::OnPair: {
       auto onpair                   = std::make_unique<onpair_compressor>();
-      onpair->config.string_aligned = name == "onpair_strings";
+      onpair->config.string_aligned = parse_onpair_name(name)->strings;
       return onpair;
     }
     case OpId::Lz4: return std::make_unique<lz4_compressor>();

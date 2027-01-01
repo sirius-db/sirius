@@ -162,6 +162,9 @@ inline constexpr std::pair<cudf::type_id, std::uint8_t> kTypeTags[] = {
   {cudf::type_id::DURATION_MICROSECONDS, 22},
   {cudf::type_id::DURATION_NANOSECONDS, 23},
   {cudf::type_id::BOOL8, 24},
+  // A column dtype only: a string dictionary column, compressed by a `dictionary` root and
+  // decoded back to its keys plus INT32 codes.
+  {cudf::type_id::DICTIONARY32, 25},
 };
 
 inline std::uint8_t dtype_to_tag(cudf::data_type dt) noexcept

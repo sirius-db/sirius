@@ -60,6 +60,13 @@ std::optional<PlanTree> plan_tree_from_steps(std::vector<plan_step> const& steps
     if (step.compressor == kBitpackGcdName) {
       node.op                = "bitpack";
       node.attrs.bitpack_gcd = true;
+    } else if (auto const dictionary = parse_dictionary_name(step.compressor)) {
+      node.op                       = "dictionary";
+      node.attrs.dictionary_lowcard = dictionary->lowcard;
+      node.attrs.dictionary_keys    = dictionary->keys;
+    } else if (auto const onpair = parse_onpair_name(step.compressor)) {
+      node.op                      = onpair->strings ? kOnPairStringsName : "onpair";
+      node.attrs.onpair_dictionary = onpair->dictionary;
     }
 
     if (is_bitextract_compressor(step.compressor)) {
@@ -225,7 +232,9 @@ std::string render_plan_tree(PlanTree const& tree)
   for (NodeId nid = 1; nid < tree.nodes.size(); ++nid) {
     PlanNode const& node = tree.nodes[nid];
     plan_step s;
-    s.compressor = node.attrs.bitpack_gcd ? std::string(kBitpackGcdName) : node.op;
+    s.compressor = node.attrs.bitpack_gcd          ? std::string(kBitpackGcdName)
+                   : node.attrs.dictionary_lowcard ? std::string(kDictionaryLowcardName)
+                                                   : node.op;
     if (node.attrs.bitjoin.has_value()) {
       auto const& bj = *node.attrs.bitjoin;
       for (std::size_t j = 0; j < node.input_sources.size(); ++j) {

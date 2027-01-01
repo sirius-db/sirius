@@ -367,9 +367,23 @@ struct dictionary_compressed_representation : standalone_compressed_representati
   OpId kind() const override { return OpId::Dictionary; }
 };
 
-/// Dictionary compressor: STRING column only. Encodes via cudf dictionary encode; stores the
-/// keys buffer + offsets + indices (keys_offsets/keys_chars/indices form).
+/// Dictionary compressor: a STRING column, encoded via cudf dictionary encode, or a DICTIONARY32
+/// column with STRING keys, taken as already encoded. Stores the keys buffer + offsets + indices
+/// (keys_offsets/keys_chars/indices form).
 struct dictionary_compressor : compressor {
+  /// Skip the distinct-count check that rejects high-cardinality STRING input, except on columns
+  /// long enough that a wrong claim would risk a faulting encode.
+  bool assume_low_cardinality = false;
+  /// Encode STRING input against the keys cached under this token, when there are any, and cache
+  /// the keys it is encoded with. A stale or foreign entry costs time, never correctness.
+  std::optional<std::uint64_t> keys_token;
+
+  explicit dictionary_compressor(bool assume_low_cardinality             = false,
+                                 std::optional<std::uint64_t> keys_token = std::nullopt)
+    : assume_low_cardinality(assume_low_cardinality), keys_token(keys_token)
+  {
+  }
+
   std::unique_ptr<compressed_representation> compress(cudf::column_view column_to_compress,
                                                       ::cuda::stream_ref stream,
                                                       ::cuda::mr::device_resource_ref mr) override;
@@ -410,8 +424,8 @@ struct str_split_compressor : compressor {
                                                       ::cuda::mr::device_resource_ref mr) override;
 };
 
-// A STRING column has no single contiguous payload, so it decomposes via
-// str_split; any other type is copied verbatim into an identity leaf.
+// STRING and DICTIONARY32 columns have no single contiguous payload, so they decompose via
+// str_split / dictionary; any other type is copied verbatim into an identity leaf.
 inline std::unique_ptr<compressed_representation> identity_compressor::compress(
   cudf::column_view column_to_compress,
   ::cuda::stream_ref stream,
@@ -419,6 +433,9 @@ inline std::unique_ptr<compressed_representation> identity_compressor::compress(
 {
   if (column_to_compress.type().id() == cudf::type_id::STRING) {
     return str_split_compressor{}.compress(column_to_compress, stream, mr);
+  }
+  if (column_to_compress.type().id() == cudf::type_id::DICTIONARY32) {
+    return dictionary_compressor{}.compress(column_to_compress, stream, mr);
   }
   auto col_copy = std::make_unique<cudf::column>(column_to_compress, stream, mr);
   return std::make_unique<identity_compressed_representation>(std::move(col_copy));

@@ -76,6 +76,15 @@ struct op_attrs {
   // A Bitpack from `bitpack_gcd`: its encoder detects the per-chunk divisor. Encode-only,
   // so it is not persisted; a divisor-free Bitpack decodes the same either way.
   bool bitpack_gcd = false;
+  // A Dictionary from `dictionary_lowcard`: the caller asserts few distinct values, so the
+  // encoder skips its cardinality check. Encode-only, like bitpack_gcd.
+  bool dictionary_lowcard = false;
+  // A Dictionary from `(keys=<token>)`: its STRING encoder starts from the keys cached under the
+  // token and caches the keys it encodes with. Encode-only, like bitpack_gcd.
+  std::optional<std::uint64_t> dictionary_keys;
+  // An OnPair from `(dict=<token>)`: its encoder uses the dictionary cached under the token
+  // as is. Encode-only, like bitpack_gcd.
+  std::optional<std::uint64_t> onpair_dictionary;
 };
 
 struct PlanNode {
@@ -138,6 +147,10 @@ struct PlanNode {
   // compress walk (plan/compress.cpp) before the tree is published and never serialized, so a
   // deserialized tree leaves it unknown. Consumed by probe_column.
   std::int64_t dictionary_keys_bytes = -1;
+
+  // Keys of a `dictionary` node, -1 when unknown. Recorded and consumed like
+  // dictionary_keys_bytes.
+  std::int64_t dictionary_key_count = -1;
 };
 
 struct PlanTree {

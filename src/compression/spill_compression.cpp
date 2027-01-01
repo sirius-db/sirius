@@ -25,6 +25,7 @@
 
 #include <cudf/aggregation.hpp>
 #include <cudf/copying.hpp>
+#include <cudf/dictionary/dictionary_column_view.hpp>
 #include <cudf/null_mask.hpp>
 #include <cudf/reduction.hpp>
 #include <cudf/reduction/distinct_count.hpp>
@@ -52,6 +53,8 @@
 #include <cucascade/memory/reservation_aware_resource_adaptor.hpp>
 #include <log/logging.hpp>
 #include <memory/sirius_memory_reservation_manager.hpp>
+#include <operators/dictionary_keys_cache.hpp>
+#include <operators/onpair_representation.hpp>
 
 #include <algorithm>
 #include <atomic>
@@ -59,6 +62,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <exception>
 #include <filesystem>
 #include <functional>
@@ -73,7 +77,11 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
+#include <tuple>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -86,90 +94,386 @@ spill_compression_settings g_settings;
 // Read on every spill; the struct behind it changes only on (re)configuration.
 std::atomic<bool> g_enabled{false};
 
+thread_local std::optional<spill_source> t_spill_source;
+
 /// Batches whose column plans may reuse one chosen on an earlier batch's sample.
 constexpr std::size_t kPlanReuseBatches = 16;
 /// A reused plan whose column compresses to more than this times the bytes per input byte
 /// of the column it was chosen on, plus kPlanReuseRatioSlack, is chosen afresh next batch.
+/// A column's OnPair dictionary is dropped, and trained anew, on the same terms against the
+/// first batch it encoded.
 constexpr double kMaxPlanReuseRatioGrowth = 1.25;
 constexpr double kPlanReuseRatioSlack     = 0.01;
+/// A column keeps its OnPair dictionary only if the first batch the dictionary encodes compresses
+/// to at most this fraction of the ratio its ans plan reached. High-entropy strings (addresses,
+/// phone numbers, hashes) compress worse with OnPair than with ans, and its encode is several
+/// times slower.
+constexpr double kMinOnPairGain = 0.9;
+/// The stage of a string plan that codes its characters with ans.
+constexpr std::string_view kAnsCharsStage = "str_split.chars -> ans\n";
 /// Columns whose plans the cache holds before it starts over.
 constexpr std::size_t kMaxCachedPlans = 4096;
 
-/// Plans recently chosen for spilled columns, by the column types of their batch and their
-/// position in it. The batches an operator spills share a schema and, mostly, their columns'
-/// value distributions, so the plan chosen on a sample of one batch's column serves the
-/// same column of the next kPlanReuseBatches batches, which skip the sampling, unless one
-/// compresses much worse than the column the plan was chosen on.
-class spill_plan_cache {
+/// The state spilled columns keep across batches, by their batch's query-graph edge when it is
+/// known and otherwise by its column types, and by their position in it.
+struct column_key {
+  std::uint32_t query{0};
+  void const* repository{nullptr};
+  std::string schema;
+  std::size_t column{0};
+
+  friend bool operator<(column_key const& a, column_key const& b)
+  {
+    return std::tie(a.query, a.repository, a.schema, a.column) <
+           std::tie(b.query, b.repository, b.schema, b.column);
+  }
+};
+
+/**
+ * @brief What spilled columns carry from one batch to the next.
+ *
+ * The batches an operator spills share a schema and, mostly, their columns' value
+ * distributions, so the plan chosen on a sample of one batch's column serves the same column
+ * of the next kPlanReuseBatches batches, which skip the sampling, unless one compresses much
+ * worse than the column the plan was chosen on.
+ *
+ * A string column of a batch with a known edge that takes the ans plan also hands a sample of
+ * its characters to a training thread; once its OnPair dictionary is trained, the column's
+ * later batches encode with it, unless its plan is a dictionary of few keys. A first OnPair
+ * batch that compresses no better than kMinOnPairGain of the column's ans ratio drops the
+ * dictionary for good. A later batch that compresses much worse than that first one drops it,
+ * so the next trains anew. A query's columns are dropped when it ends (erase_query()).
+ */
+class spill_column_cache {
  public:
-  /// The plan to reuse for column @p column of a batch of @p schema, if any.
-  std::optional<std::string> find(std::string const& schema, std::size_t column)
+  ~spill_column_cache()
+  {
+    {
+      std::lock_guard lock(_mutex);
+      _stop = true;
+    }
+    _wake.notify_all();
+    if (_worker.joinable()) { _worker.join(); }
+  }
+
+  struct lookup_result {
+    std::optional<std::string> plan;
+    std::uint64_t onpair{0};
+  };
+
+  /// What @p key reuses: a cached dictionary plan, a leased OnPair dictionary token (when
+  /// @p allow_onpair), or another cached plan. A nonzero onpair token must be returned via
+  /// onpair_encoded() or release_onpair_token().
+  lookup_result lookup(column_key const& key, bool allow_onpair)
   {
     std::lock_guard lock(_mutex);
-    auto const it = _entries.find({schema, column});
-    if (it == _entries.end() || it->second.uses >= kPlanReuseBatches) { return std::nullopt; }
-    ++it->second.uses;
-    return it->second.plan;
+    auto const plan_it  = _plans.find(key);
+    bool const has_plan = plan_it != _plans.end() && plan_it->second.uses < kPlanReuseBatches;
+    // A dictionary of few keys beats OnPair on both ratio and speed.
+    if (has_plan && plan_it->second.plan.starts_with("input -> dictionary")) {
+      ++plan_it->second.uses;
+      return {plan_it->second.plan, 0};
+    }
+    if (allow_onpair) {
+      if (auto const onpair_it = _onpair.find(key);
+          onpair_it != _onpair.end() && onpair_it->second.token != 0) {
+        auto const token = onpair_it->second.token;
+        ++_in_flight_tokens[token];
+        return {std::nullopt, token};
+      }
+    }
+    if (has_plan) {
+      ++plan_it->second.uses;
+      return {plan_it->second.plan, 0};
+    }
+    return {};
   }
 
   /// @p plan, chosen on a sample of the column, compressed it to @p ratio of its bytes.
-  void chosen(std::string const& schema, std::size_t column, std::string plan, double ratio)
+  void chosen(column_key const& key, std::string plan, double ratio)
   {
     std::lock_guard lock(_mutex);
-    if (_entries.size() >= kMaxCachedPlans) { _entries.clear(); }
-    _entries.insert_or_assign({schema, column}, entry{std::move(plan), ratio, 0});
+    bool const is_ans = plan.find(kAnsCharsStage) != std::string::npos;
+    if (_plans.size() >= kMaxCachedPlans) { _plans.clear(); }
+    _plans.insert_or_assign(key, plan_entry{std::move(plan), ratio, 0});
+    if (is_ans) {
+      if (auto const it = _onpair.find(key); it != _onpair.end() && !it->second.ans_ratio) {
+        it->second.ans_ratio = ratio;
+      }
+    }
   }
 
   /// The cached plan compressed the column to @p ratio of its bytes, or failed without one.
-  void reused(std::string const& schema, std::size_t column, std::optional<double> ratio)
+  void reused(column_key const& key, std::optional<double> ratio)
   {
     std::lock_guard lock(_mutex);
-    auto const it = _entries.find({schema, column});
-    if (it == _entries.end()) { return; }
-    if (!ratio.has_value() ||
-        *ratio > it->second.ratio * kMaxPlanReuseRatioGrowth + kPlanReuseRatioSlack) {
-      _entries.erase(it);
+    auto const it = _plans.find(key);
+    if (it == _plans.end()) { return; }
+    if (ratio.has_value() && it->second.plan.find(kAnsCharsStage) != std::string::npos) {
+      if (auto const oit = _onpair.find(key); oit != _onpair.end() && !oit->second.ans_ratio) {
+        oit->second.ans_ratio = ratio;
+      }
     }
+    if (!ratio.has_value() || worse(*ratio, it->second.ratio)) { _plans.erase(it); }
+  }
+
+  /// Whether @p key has no OnPair dictionary and none is training.
+  bool needs_onpair_training(column_key const& key)
+  {
+    std::lock_guard lock(_mutex);
+    return !_stop && !_onpair.contains(key);
+  }
+
+  /// Train an OnPair dictionary for @p key on @p sample in the background, unless it has one.
+  void train_onpair(column_key const& key, simpatico::onpair_training_sample sample)
+  {
+    {
+      std::lock_guard lock(_mutex);
+      if (_stop || _onpair.contains(key)) { return; }
+      std::optional<double> ans_ratio;
+      if (auto const plan = _plans.find(key);
+          plan != _plans.end() && plan->second.plan.find(kAnsCharsStage) != std::string::npos) {
+        ans_ratio = plan->second.ratio;
+      }
+      auto const generation = _next_generation++;
+      _onpair.emplace(key, onpair_entry{.generation = generation, .ans_ratio = ans_ratio});
+      _jobs.push_back(training_job{key, generation, std::move(sample)});
+      if (!_worker.joinable()) {
+        _worker = std::thread([this] { train(); });
+      }
+    }
+    _wake.notify_one();
+  }
+
+  /// Release a token lease acquired by lookup() without recording an encode outcome.
+  void release_onpair_token(std::uint64_t token)
+  {
+    if (token == 0) { return; }
+    std::lock_guard lock(_mutex);
+    release_token_locked(token);
+  }
+
+  /// The dictionary under @p token compressed @p key's column to @p ratio of its bytes, or
+  /// failed to. Releases the caller's lease on @p token.
+  void onpair_encoded(column_key const& key, std::uint64_t token, std::optional<double> ratio)
+  {
+    std::lock_guard lock(_mutex);
+    absl::Cleanup const release = [&] { release_token_locked(token); };
+    auto const it               = _onpair.find(key);
+    if (it == _onpair.end() || it->second.token != token) { return; }
+    if (ratio.has_value() && !it->second.baseline.has_value()) {
+      std::optional<double> ans_ratio = it->second.ans_ratio;
+      if (auto const plan = _plans.find(key);
+          plan != _plans.end() && plan->second.plan.find(kAnsCharsStage) != std::string::npos) {
+        ans_ratio = plan->second.ratio;
+      }
+      if (ans_ratio.has_value() && *ratio > kMinOnPairGain * *ans_ratio) {
+        SIRIUS_LOG_DEBUG(
+          "[spill_compression] column {} compresses to {:.3f} with OnPair, {:.3f} with ans; "
+          "keeping ans",
+          key.column,
+          *ratio,
+          *ans_ratio);
+        retire_token_locked(token);
+        // A token of 0 and no training queued: the column takes its plan and trains no more.
+        it->second.token = 0;
+        return;
+      }
+      it->second.baseline = ratio;
+      return;
+    }
+    if (ratio.has_value() && !worse(*ratio, *it->second.baseline)) { return; }
+    SIRIUS_LOG_DEBUG("[spill_compression] column {} outgrew its OnPair dictionary; retraining",
+                     key.column);
+    retire_token_locked(token);
+    _onpair.erase(it);
+  }
+
+  /// Drop every column of @p query, including training still queued for it.
+  void erase_query(std::uint32_t query)
+  {
+    std::lock_guard lock(_mutex);
+    auto const of_query = [&](column_key const& key) {
+      return key.repository != nullptr && key.query == query;
+    };
+    std::erase_if(_plans, [&](auto const& kv) { return of_query(kv.first); });
+    std::erase_if(_onpair, [&](auto const& kv) {
+      if (!of_query(kv.first)) { return false; }
+      retire_token_locked(kv.second.token);
+      return true;
+    });
+    std::erase_if(_jobs, [&](training_job const& job) { return of_query(job.key); });
+    if (_jobs.empty() && !_training) { _idle.notify_all(); }
   }
 
   void clear()
   {
     std::lock_guard lock(_mutex);
-    _entries.clear();
+    _plans.clear();
+    for (auto const& [key, entry] : _onpair) {
+      retire_token_locked(entry.token);
+    }
+    _onpair.clear();
+    _jobs.clear();
+    if (!_training) { _idle.notify_all(); }
+  }
+
+  /// Block until no training is queued or running.
+  void wait_idle()
+  {
+    std::unique_lock lock(_mutex);
+    _idle.wait(lock, [&] { return _jobs.empty() && !_training; });
+  }
+
+  /// OnPair dictionaries trained and still held.
+  std::size_t onpair_dictionaries()
+  {
+    std::lock_guard lock(_mutex);
+    return static_cast<std::size_t>(std::count_if(
+      _onpair.begin(), _onpair.end(), [](auto const& kv) { return kv.second.token != 0; }));
   }
 
  private:
-  struct entry {
+  struct plan_entry {
     std::string plan;
     double ratio;
     std::size_t uses;
   };
+  struct onpair_entry {
+    std::uint64_t generation{0};
+    std::uint64_t token{0};  ///< 0 while training, and after training failed.
+    std::optional<double> baseline;
+    std::optional<double> ans_ratio;
+  };
+  struct training_job {
+    column_key key;
+    std::uint64_t generation;
+    simpatico::onpair_training_sample sample;
+  };
+
+  static bool worse(double ratio, double baseline)
+  {
+    return ratio > baseline * kMaxPlanReuseRatioGrowth + kPlanReuseRatioSlack;
+  }
+
+  void retire_token_locked(std::uint64_t token)
+  {
+    if (token == 0) { return; }
+    if (_in_flight_tokens.contains(token)) {
+      _retired_tokens.insert(token);
+    } else {
+      simpatico::erase_onpair_dictionary(token);
+    }
+  }
+
+  void release_token_locked(std::uint64_t token)
+  {
+    auto const it = _in_flight_tokens.find(token);
+    if (it == _in_flight_tokens.end()) { return; }
+    if (--it->second > 0) { return; }
+    _in_flight_tokens.erase(it);
+    if (_retired_tokens.erase(token) > 0) { simpatico::erase_onpair_dictionary(token); }
+  }
+
+  void train()
+  {
+    std::unique_lock lock(_mutex);
+    while (true) {
+      _wake.wait(lock, [&] { return _stop || !_jobs.empty(); });
+      if (_stop) { return; }
+      auto job = std::move(_jobs.front());
+      _jobs.pop_front();
+      _training = true;
+      lock.unlock();
+
+      std::shared_ptr<simpatico::onpair_dictionary const> dict;
+      try {
+        nvtx_scoped_range nvtx_range{"sirius::compression::train_onpair_dictionary"};
+        dict = simpatico::train_onpair_dictionary(job.sample, simpatico::onpair_encoder_config{});
+      } catch (std::exception const& e) {
+        SIRIUS_LOG_DEBUG("[spill_compression] training an OnPair dictionary failed: {}", e.what());
+      }
+
+      lock.lock();
+      _training = false;
+      // The column may have been dropped, or dropped and queued again, while this trained.
+      if (auto const it = _onpair.find(job.key);
+          dict && it != _onpair.end() && it->second.generation == job.generation) {
+        it->second.token = _next_generation++;
+        simpatico::cache_onpair_dictionary(it->second.token, std::move(dict));
+      }
+      if (_jobs.empty()) { _idle.notify_all(); }
+    }
+  }
+
   std::mutex _mutex;
-  std::map<std::pair<std::string, std::size_t>, entry> _entries;
+  std::condition_variable _wake;
+  std::condition_variable _idle;
+  std::map<column_key, plan_entry> _plans;
+  std::map<column_key, onpair_entry> _onpair;
+  std::unordered_map<std::uint64_t, std::size_t> _in_flight_tokens;
+  std::unordered_set<std::uint64_t> _retired_tokens;
+  std::deque<training_job> _jobs;
+  bool _training{false};
+  bool _stop{false};
+  /// Training generations and dictionary tokens, both unique.
+  std::uint64_t _next_generation{1};
+  std::thread _worker;
 };
 
-spill_plan_cache& plan_cache()
+spill_column_cache& column_cache()
 {
-  static spill_plan_cache cache;
+  static spill_column_cache cache;
   return cache;
 }
 
-/// The key of @p view's schema in the plan cache.
-std::string plan_cache_schema(cudf::table_view const& view)
-{
-  std::string schema;
-  for (auto const& column : view) {
-    schema += std::to_string(static_cast<int>(column.type().id())) + ':' +
-              std::to_string(column.type().scale()) + ',';
+/// A spilled batch, as the column cache keys its columns.
+struct column_scope {
+  std::string schema;  ///< Its column types.
+  std::optional<spill_source> source;
+  bool onpair{false};  ///< Whether its string columns may encode with OnPair dictionaries.
+
+  [[nodiscard]] column_key key(std::size_t column) const
+  {
+    if (!source) { return {0, nullptr, schema, column}; }
+    return {value_of(source->query), source->repository, schema, column};
   }
-  return schema;
+};
+
+/// @p view, spilled from @p source, as the column cache keys its columns.
+column_scope make_column_scope(cudf::table_view const& view,
+                               std::optional<spill_source> source,
+                               bool onpair_strings)
+{
+  column_scope scope{.source = source, .onpair = onpair_strings && source.has_value()};
+  for (auto const& column : view) {
+    scope.schema += std::to_string(static_cast<int>(column.type().id())) + ':' +
+                    std::to_string(column.type().scale()) + ',';
+  }
+  return scope;
 }
 
 }  // namespace
 
+std::optional<spill_source> current_spill_source() noexcept { return t_spill_source; }
+
+scoped_spill_source::scoped_spill_source(std::optional<spill_source> source) noexcept
+  : _previous(t_spill_source)
+{
+  t_spill_source = source;
+}
+
+scoped_spill_source::~scoped_spill_source() { t_spill_source = _previous; }
+
+void erase_spill_query_state(query_id_t query) { column_cache().erase_query(value_of(query)); }
+
+void detail::wait_for_spill_onpair_training() { column_cache().wait_idle(); }
+
+std::size_t detail::spill_onpair_dictionaries() { return column_cache().onpair_dictionaries(); }
+
 void set_spill_compression_settings(spill_compression_settings const& settings)
 {
-  plan_cache().clear();
+  column_cache().clear();
   std::lock_guard lock(g_settings_mutex);
   g_settings = settings;
   g_enabled.store(settings.enabled, std::memory_order_release);
@@ -182,6 +486,7 @@ void apply_spill_compression_config(compression_config const& config)
     .min_batch_bytes         = config.spill_min_batch_bytes,
     .max_compressed_fraction = config.spill_max_compressed_fraction,
     .encode_reserve_fraction = config.spill_encode_reserve_fraction,
+    .onpair_strings          = config.spill_onpair_strings,
   });
 }
 
@@ -204,9 +509,20 @@ constexpr char const* kBitpackPlan =
 constexpr char const* kDictionaryPlan =
   "input -> dictionary -> keys_offsets, keys_chars, indices\n"
   "dictionary.indices -> bitpack -> chunk_min, chunk_count, chunk_bits, packed\n";
+/// kDictionaryPlan for a column known to hold few distinct values, whose encode skips the
+/// distinct-count check that guards a dictionary against high-cardinality input.
+constexpr char const* kDictionaryLowcardPlan =
+  "input -> dictionary_lowcard -> keys_offsets, keys_chars, indices\n"
+  "dictionary.indices -> bitpack -> chunk_min, chunk_count, chunk_bits, packed\n";
 constexpr char const* kStringSplitPlan =
   "input -> str_split -> offsets, chars\n"
   "str_split.chars -> ans\n"
+  "str_split.offsets -> delta -> differences\n"
+  "str_split.offsets.differences -> bitpack -> chunk_min, chunk_count, chunk_bits, packed\n";
+/// kStringSplitPlan with OnPair chars, each string parsed on its own; see with_onpair_dictionary.
+constexpr char const* kOnPairStringPlan =
+  "input -> str_split -> offsets, chars\n"
+  "str_split.chars -> onpair_strings\n"
   "str_split.offsets -> delta -> differences\n"
   "str_split.offsets.differences -> bitpack -> chunk_min, chunk_count, chunk_bits, packed\n";
 constexpr char const* kStringSplitRawCharsPlan =
@@ -428,10 +744,13 @@ std::string integer_plan(cudf::column_view const& column, ::cuda::stream_ref str
 }
 
 /// Bytes of characters strings @p column spans. Synchronizes @p stream.
-std::int64_t string_bytes(cudf::column_view const& column, ::cuda::stream_ref stream)
+/// Where @p column's rows' characters start in its chars, and how many there are.
+/// Synchronizes @p stream.
+std::pair<std::int64_t, std::int64_t> string_char_range(cudf::column_view const& column,
+                                                        ::cuda::stream_ref stream)
 {
   cudf::strings_column_view const strings(column);
-  if (strings.size() == 0) { return 0; }
+  if (strings.size() == 0) { return {0, 0}; }
   auto const offsets = strings.offsets();
   auto const first   = static_cast<std::size_t>(strings.offset());
   auto const last    = first + static_cast<std::size_t>(strings.size());
@@ -449,16 +768,30 @@ std::int64_t string_bytes(cudf::column_view const& column, ::cuda::stream_ref st
       throw;
     }
     stream.sync();
-    return static_cast<std::int64_t>(ends[1] - ends[0]);
+    return std::pair{static_cast<std::int64_t>(ends[0]),
+                     static_cast<std::int64_t>(ends[1] - ends[0])};
   };
   return offsets.type().id() == cudf::type_id::INT64 ? span(offsets.data<std::int64_t>())
                                                      : span(offsets.data<std::int32_t>());
+}
+
+std::int64_t string_bytes(cudf::column_view const& column, ::cuda::stream_ref stream)
+{
+  return string_char_range(column, stream).second;
+}
+
+/// Whether @p column is dictionary-encoded strings, which a dictionary plan takes as they are.
+bool is_string_dictionary(cudf::column_view const& column)
+{
+  return column.type().id() == cudf::type_id::DICTIONARY32 &&
+         cudf::dictionary_column_view(column).keys().type().id() == cudf::type_id::STRING;
 }
 
 /// Whether default_plan stores @p column as is, which its type and size alone decide.
 bool always_stored(cudf::column_view const& column)
 {
   if (column.type().id() == cudf::type_id::STRING) { return column.size() < kMinDictionaryRows; }
+  if (is_string_dictionary(column)) { return false; }
   return !cudf::is_fixed_width(column.type()) ||
          static_cast<std::size_t>(column.size()) * cudf::size_of(column.type()) >
            kMaxBitpackColumnBytes;
@@ -488,6 +821,7 @@ bool short_strings(cudf::column_view const& column, ::cuda::stream_ref stream)
 std::string default_plan(cudf::column_view const& column, ::cuda::stream_ref stream, plan_use use)
 {
   if (always_stored(column)) { return kStoredPlan; }
+  if (is_string_dictionary(column)) { return kDictionaryPlan; }
   if (column.type().id() == cudf::type_id::STRING) {
     // The dictionary encode's scratch is a spill's concern; a pinned column keeps the
     // dictionary that equality filters read the keys of.
@@ -510,6 +844,72 @@ std::string default_plan(cudf::column_view const& column, ::cuda::stream_ref str
   return kBitpackPlan;
 }
 
+/// A token naming the dictionary keys simpatico caches for one entry of the plan cache.
+std::uint64_t next_dictionary_keys_token()
+{
+  static std::atomic<std::uint64_t> next{1};
+  return next.fetch_add(1, std::memory_order_relaxed);
+}
+
+/// Dictionary plan @p plan keyed by @p token: its encode caches the keys it encodes with under
+/// the token, and later encodes of the same plan start from them.
+std::string with_dictionary_keys(std::string plan, std::uint64_t token)
+{
+  plan.insert(plan.find(" -> keys_offsets"), "(keys=" + std::to_string(token) + ")");
+  return plan;
+}
+
+/// kOnPairStringPlan encoding with the OnPair dictionary simpatico caches under @p token.
+std::string with_onpair_dictionary(std::uint64_t token)
+{
+  std::string plan = kOnPairStringPlan;
+  plan.insert(plan.find("onpair_strings") + std::string_view("onpair_strings").size(),
+              "(dict=" + std::to_string(token) + ")");
+  return plan;
+}
+
+/// Whether @p column could encode with an OnPair dictionary instead of @p plan: its plan is
+/// ans and its strings average more than a byte. Synchronizes @p stream.
+bool onpair_candidate(cudf::column_view const& column,
+                      std::string const& plan,
+                      ::cuda::stream_ref stream)
+{
+  if (plan != kStringSplitPlan || column.type().id() != cudf::type_id::STRING) { return false; }
+  auto const rows = column.size() - column.null_count();
+  if (rows == 0) { return false; }
+  return static_cast<double>(string_bytes(column, stream)) > kMaxAnsOnlyAverageBytes * rows;
+}
+
+/// A host sample of @p column's characters to train an OnPair dictionary on. Synchronizes
+/// @p stream.
+simpatico::onpair_training_sample onpair_training_sample(cudf::column_view const& column,
+                                                         ::cuda::stream_ref stream)
+{
+  auto const [first, bytes] = string_char_range(column, stream);
+  auto const* chars =
+    reinterpret_cast<std::uint8_t const*>(cudf::strings_column_view(column).chars_begin(stream));
+  return simpatico::sample_onpair_training_data(
+    chars + first, static_cast<std::size_t>(bytes), simpatico::onpair_encoder_config{}, stream);
+}
+
+/// The plan the cache keeps for a column @p plan, keyed by @p keys when nonzero, encoded to
+/// @p encoded.
+std::string plan_to_reuse(std::string const& plan,
+                          std::uint64_t keys,
+                          simpatico::compressed_column const& encoded)
+{
+  if (plan != kDictionaryPlan || encoded.plan_tree == nullptr) { return plan; }
+  // The keys are exact where the plan's sample was not, so they decide whether the same
+  // column of the next batches may skip the dictionary's distinct-count check.
+  auto const count = simpatico::probe_column(*encoded.plan_tree).dictionary_key_count;
+  if (!count.has_value() || static_cast<double>(*count) > kMaxDictionaryDistinctFraction *
+                                                            static_cast<double>(encoded.num_rows)) {
+    return plan;
+  }
+  return keys != 0 && simpatico::find_cached_dictionary_keys(keys) != nullptr
+           ? with_dictionary_keys(kDictionaryLowcardPlan, keys)
+           : kDictionaryLowcardPlan;
+}
 }  // namespace
 
 namespace {
@@ -537,17 +937,33 @@ std::string default_pin_plan(cudf::column_view const& column, ::cuda::stream_ref
   return default_plan(column, stream, plan_use::pin);
 }
 
-// A column that encodes larger than it is stored as is, in at most three buffers (null mask,
-// offsets and chars) that each start at a multiple of the payload alignment, so it takes at most
-// that padding more than its bytes.
+// A column that encodes larger than it is stored as is, in at most four buffers (null mask,
+// keys offsets, keys chars and indices for DICTIONARY32) that each start at a multiple of the
+// payload alignment; narrow DICTIONARY32 indices widen to INT32 when stored.
 std::size_t spill_staging_bytes(std::vector<std::size_t> const& column_bytes)
 {
-  constexpr std::size_t kStoredPadding = 3 * (simpatico::payload_buffer_alignment - 1);
-  return std::accumulate(
-    column_bytes.begin(),
-    column_bytes.end(),
-    std::size_t{0},
-    [](std::size_t total, std::size_t bytes) { return total + bytes + kStoredPadding; });
+  constexpr std::size_t kStoredPadding = 4 * (simpatico::payload_buffer_alignment - 1);
+  std::size_t total                    = 0;
+  for (std::size_t const bytes : column_bytes) {
+    total += bytes + kStoredPadding;
+  }
+  return total;
+}
+
+std::size_t spill_staging_bytes(cudf::table_view const& view,
+                                std::vector<std::size_t> const& column_bytes)
+{
+  std::size_t total = spill_staging_bytes(column_bytes);
+  for (std::size_t i = 0; i < column_bytes.size(); ++i) {
+    auto const col = view.column(static_cast<cudf::size_type>(i));
+    if (col.type().id() == cudf::type_id::DICTIONARY32 && col.size() > 0) {
+      auto const index_bytes = cudf::size_of(cudf::dictionary_column_view(col).indices().type());
+      if (index_bytes < sizeof(std::int32_t)) {
+        total += static_cast<std::size_t>(col.size()) * (sizeof(std::int32_t) - index_bytes);
+      }
+    }
+  }
+  return total;
 }
 
 }  // namespace sirius::compression
@@ -634,7 +1050,7 @@ std::optional<std::size_t> scaled_bytes(double fraction, std::size_t bytes)
   return static_cast<std::size_t>(scaled);
 }
 
-/// Device bytes @p column holds. Synchronizes @p stream for a string column.
+/// Device bytes @p column holds. Synchronizes @p stream for a column of strings.
 std::size_t column_device_bytes(cudf::column_view const& column, ::cuda::stream_ref stream)
 {
   auto const rows = static_cast<std::size_t>(column.size());
@@ -647,6 +1063,11 @@ std::size_t column_device_bytes(cudf::column_view const& column, ::cuda::stream_
            static_cast<std::size_t>(compression::string_bytes(column, stream));
   }
   if (cudf::is_fixed_width(column.type())) { return bytes + rows * cudf::size_of(column.type()); }
+  if (column.type().id() == cudf::type_id::DICTIONARY32) {
+    cudf::dictionary_column_view const dictionary(column);
+    return bytes + rows * cudf::size_of(dictionary.indices().type()) +
+           column_device_bytes(dictionary.keys(), stream);
+  }
   return bytes;
 }
 
@@ -732,13 +1153,13 @@ using column_reserve_fn =
 
 /// Encodes each column of @p view with its plan on the encode workers, on GPU @p device, in
 /// @p order, column i under @p reservations[i] when it holds one. A worker chooses the default
-/// spill plan of a column whose entry in @p plans is empty, or reuses the cached one for its
-/// position in a batch of @p schema when @p schema is set. With @p release, column i is freed
-/// as soon as it encodes, a column whose encode fails is stored as is, and the first failure
-/// is returned, leaving a column that did not encode in @p release; otherwise it is rethrown
-/// once every column has finished. With @p reserve, column i starts under the reservation it
-/// makes for it, once it can make one or no other column is encoding, and a column that gets
-/// none is stored as is. With a nonzero @p budget, a column starts only once the
+/// spill plan of a column whose entry in @p plans is empty or, with @p scope, the plan or
+/// OnPair dictionary the column cache holds for it (see spill_column_cache). With @p release,
+/// column i is freed as soon as it encodes, a column whose encode fails is stored as is, and the
+/// first failure is returned, leaving a column that did not encode in @p release; otherwise it is
+/// rethrown once every column has finished. With @p reserve, column i starts under the
+/// reservation it makes for it, once it can make one or no other column is encoding, and a
+/// column that gets none is stored as is. With a nonzero @p budget, a column starts only once the
 /// @p column_bytes of those still encoding leave room for its own, or none is. Column i's
 /// header record goes to @p records[i]. With @p stage, the column goes to @p stage too, and
 /// the encoded column is dropped, leaving its entry empty.
@@ -754,7 +1175,7 @@ column_encodes encode_columns_on_workers(
   cucascade::memory::reservation_aware_resource_adaptor& gpu_mr,
   std::vector<std::unique_ptr<cudf::column>>* release,
   std::vector<simpatico::compressed_column_record>& records,
-  std::string const* schema,
+  compression::column_scope const* scope,
   column_stager const* stage)
 {
   auto const n = static_cast<std::size_t>(view.num_columns());
@@ -806,6 +1227,16 @@ column_encodes encode_columns_on_workers(
       auto const column          = cudf::table_view{{view.column(static_cast<cudf::size_type>(i))}};
       // Whether the column's plan came from the cache, or was chosen here and may go to it.
       bool reused = false, chosen = false;
+      // The token of the keys a chosen dictionary plan caches for the batches that reuse it.
+      std::uint64_t keys = 0;
+      // The token of the OnPair dictionary the column encodes with (leased from cache).
+      std::uint64_t onpair            = 0;
+      auto& cache                     = compression::column_cache();
+      absl::Cleanup const drop_onpair = [&] {
+        if (onpair != 0) { cache.release_onpair_token(onpair); }
+      };
+      std::optional<compression::column_key> key;
+      if (scope != nullptr) { key = scope->key(i); }
       try {
         if (reservations[i] != nullptr) {
           reserved_bytes = reservations[i]->size();
@@ -827,21 +1258,40 @@ column_encodes encode_columns_on_workers(
           bool const short_values = values.type().id() == cudf::type_id::STRING &&
                                     !compression::always_stored(values) &&
                                     compression::short_strings(values, stream);
-          if (schema != nullptr && !short_values && !compression::always_stored(values)) {
-            if (auto plan = compression::plan_cache().find(*schema, i)) {
+          if (key && !short_values && !compression::always_stored(values)) {
+            auto [plan, token] = cache.lookup(*key, scope->onpair);
+            if (token != 0) {
+              onpair   = token;
+              plans[i] = compression::with_onpair_dictionary(onpair);
+            } else if (plan) {
               plans[i] = std::move(*plan);
               reused   = true;
             }
           }
-          if (!reused) {
+          if (plans[i].empty()) {
             plans[i] = compression::default_spill_plan(values, stream);
-            chosen   = schema != nullptr && !short_values && plans[i] != compression::kStoredPlan;
+            chosen   = key && !short_values && plans[i] != compression::kStoredPlan;
+            if (chosen && plans[i] == compression::kDictionaryPlan &&
+                values.type().id() == cudf::type_id::STRING) {
+              keys = compression::next_dictionary_keys_token();
+            }
+          }
+          if (onpair == 0 && key && scope->onpair && cache.needs_onpair_training(*key) &&
+              compression::onpair_candidate(values, plans[i], stream)) {
+            cache.train_onpair(*key, compression::onpair_training_sample(values, stream));
           }
         }
-        encoded[i] = std::move(
-          simpatico::compress_with_plan(column, plans[i], stream, mr, {}).columns.front());
+        encoded[i] =
+          std::move(simpatico::compress_with_plan(
+                      column,
+                      keys != 0 ? compression::with_dictionary_keys(plans[i], keys) : plans[i],
+                      stream,
+                      mr,
+                      {})
+                      .columns.front());
       } catch (std::exception const& e) {
-        if (reused) { compression::plan_cache().reused(*schema, i, std::nullopt); }
+        if (reused) { cache.reused(*key, std::nullopt); }
+        if (onpair != 0) { cache.onpair_encoded(*key, std::exchange(onpair, 0), std::nullopt); }
         reused = chosen = false;
         if (release == nullptr) { throw; }
         SIRIUS_LOG_DEBUG("[spill_compression] storing column {} as is: {}", i, e.what());
@@ -857,13 +1307,15 @@ column_encodes encode_columns_on_workers(
         }
       };
       record();
-      if (reused || chosen) {
+      if (reused || chosen || onpair != 0) {
         auto const ratio = static_cast<double>(records[i].payload_bytes) /
                            static_cast<double>(std::max<std::size_t>(1, column_bytes[i]));
-        if (reused) {
-          compression::plan_cache().reused(*schema, i, ratio);
+        if (onpair != 0) {
+          cache.onpair_encoded(*key, std::exchange(onpair, 0), ratio);
+        } else if (reused) {
+          cache.reused(*key, ratio);
         } else {
-          compression::plan_cache().chosen(*schema, i, plans[i], ratio);
+          cache.chosen(*key, compression::plan_to_reuse(plans[i], keys, encoded[i]), ratio);
         }
       }
       if (release != nullptr && (*release)[i] && records[i].payload_bytes > column_bytes[i]) {
@@ -1038,7 +1490,13 @@ encoded_batch encode_for_spill(cucascade::gpu_table_representation& source,
 
   for (cudf::size_type i = 0; i < view.num_columns(); ++i) {
     auto const type = view.column(i).type();
-    if (!simpatico::has_serialization_tag(type)) {
+    auto const col  = view.column(i);
+    bool const unsupported_dict =
+      type.id() == cudf::type_id::DICTIONARY32 &&
+      (!compression::is_string_dictionary(col) ||
+       cudf::dictionary_column_view(col).keys().null_count() > 0 ||
+       (col.size() > 0 && cudf::dictionary_column_view(col).keys().size() == 0));
+    if (!simpatico::has_serialization_tag(type) || unsupported_dict) {
       throw spill_compression_declined("column " + std::to_string(i) + " has type " +
                                          std::to_string(static_cast<int>(type.id())) +
                                          ", which the spill format cannot record",
@@ -1095,7 +1553,8 @@ encoded_batch encode_for_spill(cucascade::gpu_table_representation& source,
   auto const mr = ::cuda::mr::device_resource_ref{*gpu_mr};
   // Under per-thread tracking, filled in by the encode workers.
   std::vector<simpatico::compressed_column_record> records(num_columns);
-  auto const schema = compression::plan_cache_schema(view);
+  auto const scope = compression::make_column_scope(
+    view, compression::current_spill_source(), settings.onpair_strings);
 
   std::vector<std::unique_ptr<cucascade::memory::reservation>> reservations(num_columns);
   std::vector<std::size_t> column_bytes(num_columns);
@@ -1144,7 +1603,7 @@ encoded_batch encode_for_spill(cucascade::gpu_table_representation& source,
         return bytes ? space.make_reservation_or_null(*bytes) : nullptr;
       };
     }
-    if (stage != nullptr) { stage->reserve(compression::spill_staging_bytes(column_bytes)); }
+    if (stage != nullptr) { stage->reserve(compression::spill_staging_bytes(view, column_bytes)); }
     // The workers' streams are not ordered after `stream`, which the batch and the plan
     // sampling ran on.
     {
@@ -1186,7 +1645,7 @@ encoded_batch encode_for_spill(cucascade::gpu_table_representation& source,
                                           *gpu_mr,
                                           &columns,
                                           records,
-                                          &schema,
+                                          &scope,
                                           stage);
     } catch (...) {
       encodes.error = std::current_exception();
@@ -1222,7 +1681,7 @@ encoded_batch encode_for_spill(cucascade::gpu_table_representation& source,
                                                   *gpu_mr,
                                                   nullptr,
                                                   records,
-                                                  &schema,
+                                                  &scope,
                                                   nullptr)
                           .encoded;
   } else {

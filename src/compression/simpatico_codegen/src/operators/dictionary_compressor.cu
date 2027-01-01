@@ -8,6 +8,7 @@
 #include "codegen/util/nvtx.hpp"
 #include "constant_width_offsets.hpp"
 #include "decode/decode_session.hpp"
+#include "operators/dictionary_keys_cache.hpp"
 #include "util/host_observation.hpp"
 
 #include <cudf/column/column.hpp>
@@ -23,6 +24,7 @@
 #include <cudf/strings/strings_column_view.hpp>
 #include <cudf/table/table_view.hpp>
 #include <cudf/types.hpp>
+#include <cudf/unary.hpp>
 #include <cudf/utilities/default_stream.hpp>
 
 #include <rmm/device_buffer.hpp>
@@ -85,6 +87,9 @@ constexpr size_t MAX_INDICES = static_cast<size_t>(std::numeric_limits<cudf::siz
 // fraction in one pass without materializing the keys column that faults.
 constexpr size_t kDictCardCheckMinRows = 1 << 20;
 constexpr double kDictMaxCardFraction  = 0.5;
+// A `dictionary_lowcard` caller vouches for the cardinality, but a wrong claim on a column this
+// long would risk the faulting encode rather than only a poor ratio, so it is checked anyway.
+constexpr size_t kDictLowcardCheckMinRows = 1 << 26;
 
 struct matching_key_width {
   cudf::detail::input_offsetalator offsets;
@@ -700,9 +705,61 @@ std::unique_ptr<cudf::column> try_decode_small_dictionary(cudf::strings_column_v
     cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr));
 }
 
-std::unique_ptr<dictionary_compressed_representation> dictionary_compress_impl(
+// An already-encoded column: copy its keys and its codes, as INT32, into an owned dictionary column
+// without re-encoding. A parent mask is not carried; plan compression has detached it already.
+std::unique_ptr<dictionary_compressed_representation> wrap_dictionary_column(
   cudf::column_view const& col, ::cuda::stream_ref stream, ::cuda::mr::device_resource_ref mr)
 {
+  cudf::dictionary_column_view const dv(col);
+  if (dv.keys().type().id() != cudf::type_id::STRING) {
+    throw std::runtime_error("dictionary_compressor: dictionary keys must be STRING, got '" +
+                             type_id_to_name(dv.keys().type()) + "'");
+  }
+  if (dv.keys().null_count() > 0) {
+    throw std::runtime_error("dictionary_compressor: dictionary keys must be null-free");
+  }
+  if (col.size() == 0) {
+    return dictionary_compressed_representation::from_encoded_column(
+      cudf::make_empty_column(cudf::data_type(cudf::type_id::DICTIONARY32)), stream, mr);
+  }
+  if (dv.keys().size() == 0) {
+    throw std::runtime_error("dictionary_compressor: dictionary column has no keys");
+  }
+  auto const int32   = cudf::data_type{cudf::type_id::INT32};
+  auto const indices = dv.get_indices_annotated();
+  std::unique_ptr<cudf::column> cast_indices;
+  if (indices.type() != int32) cast_indices = cudf::cast(indices, int32, stream, mr);
+  auto const source = cast_indices ? cast_indices->view() : indices;
+  // The code under a null row is unspecified, and the decode gathers index the keys without a
+  // bounds check, so clamp every code into the key range.
+  auto codes =
+    cudf::make_fixed_width_column(int32, col.size(), cudf::mask_state::UNALLOCATED, stream, mr);
+  auto const n_keys = dv.keys().size();
+  thrust::transform(
+    rmm::exec_policy_nosync(stream, mr),
+    source.begin<std::int32_t>(),
+    source.end<std::int32_t>(),
+    codes->mutable_view().begin<std::int32_t>(),
+    [n_keys] __device__(std::int32_t code) { return code >= 0 && code < n_keys ? code : 0; });
+  auto keys = std::make_unique<cudf::column>(dv.keys(), stream, mr);
+  auto dict = cudf::make_dictionary_column(
+    std::move(keys),
+    std::move(codes),
+    cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr),
+    0);
+  return dictionary_compressed_representation::from_encoded_column(std::move(dict), stream, mr);
+}
+
+std::unique_ptr<dictionary_compressed_representation> dictionary_compress_impl(
+  cudf::column_view const& col,
+  bool assume_low_cardinality,
+  std::optional<std::uint64_t> keys_token,
+  ::cuda::stream_ref stream,
+  ::cuda::mr::device_resource_ref mr)
+{
+  if (col.type().id() == cudf::type_id::DICTIONARY32) {
+    return wrap_dictionary_column(col, stream, mr);
+  }
   if (col.type().id() != cudf::type_id::STRING) {
     throw std::runtime_error("dictionary_compressor: column must be STRING, got '" +
                              type_id_to_name(col.type()) + "'");
@@ -718,7 +775,19 @@ std::unique_ptr<dictionary_compressed_representation> dictionary_compress_impl(
       std::move(empty_dict), stream, mr);
   }
 
-  if (static_cast<size_t>(n) > kDictCardCheckMinRows) {
+  // A seed with more keys than this column may hold came from a longer batch, and stays cached.
+  if (keys_token) {
+    auto const seed = find_cached_dictionary_keys(*keys_token);
+    if (seed && seed->size() <= max_cached_dictionary_keys(static_cast<std::size_t>(n))) {
+      if (auto encoded = encode_with_cached_dictionary_keys(col, *keys_token, *seed, stream, mr)) {
+        return encoded;
+      }
+      erase_cached_dictionary_keys(*keys_token);
+    }
+  }
+
+  if (static_cast<size_t>(n) >
+      (assume_low_cardinality ? kDictLowcardCheckMinRows : kDictCardCheckMinRows)) {
     cudf::approx_distinct_count sketch(cudf::table_view{{col}},
                                        12,  // precision -> ~1.6% standard error
                                        cudf::null_policy::INCLUDE,
@@ -731,7 +800,10 @@ std::unique_ptr<dictionary_compressed_representation> dictionary_compress_impl(
   }
 
   auto dict_col = cudf::dictionary::encode(col, cudf::data_type(cudf::type_id::INT32), stream, mr);
-  return dictionary_compressed_representation::from_encoded_column(std::move(dict_col), stream, mr);
+  auto encoded =
+    dictionary_compressed_representation::from_encoded_column(std::move(dict_col), stream, mr);
+  if (keys_token) cache_dictionary_keys_of(*keys_token, *encoded->dict_column, stream);
+  return encoded;
 }
 
 }  // namespace
@@ -937,7 +1009,8 @@ std::unique_ptr<compressed_representation> dictionary_compressor::compress(
   ::cuda::stream_ref stream,
   ::cuda::mr::device_resource_ref mr)
 {
-  return dictionary_compress_impl(column_to_compress, stream, mr);
+  return dictionary_compress_impl(
+    column_to_compress, assume_low_cardinality, keys_token, stream, mr);
 }
 
 }  // namespace simpatico

@@ -536,7 +536,10 @@ static std::unique_ptr<compressed_representation> rep_from_leaf_desc(
 //     Bitpack leaf may carry a trailing `word_offsets` buffer, its chunks' word offsets. Every
 //     payload buffer starts at a multiple of payload_buffer_alignment, so a reader can use the
 //     payload in place.
-static constexpr std::uint8_t kVersion = 18;
+//
+// 19: a column dtype may be DICTIONARY32 (type tag 25), a dictionary-encoded string
+//     column whose plan is rooted at `dictionary`; it decodes back to DICTIONARY32.
+static constexpr std::uint8_t kVersion = 19;
 
 // Per-column validity record, written right after num_rows:
 //
