@@ -130,7 +130,8 @@ worker:
 
 1. registers both rings with the UCX backend;
 2. fetches every peer's metadata;
-3. sends each peer a hello naming its receive ring's address, size and device.
+3. sends each peer a hello naming its receive ring's address, size and device, and the version of
+   the exchange protocol. A worker refuses a peer of another version.
 
 It returns once every peer's metadata covers that ring. The listener serves metadata before the
 rings are registered, so a peer fetched too early is fetched again. After the hello, everything
@@ -221,8 +222,10 @@ other peer gets the path described above (TCP lanes to another host). `require` 
 
 UCX picks its transport per endpoint and says nothing when `cuda_ipc` cannot map a peer's memory.
 So after connecting, a worker times up to 8 writes, as large as the transport's largest, to each
-peer on the fabric path, into its own credit frames there, and logs the best rate: other workers
-still connecting can stall a write. Below 150 GB/s it warns
+peer on the fabric path, into the start of that peer's receive ring, and logs the best rate: other
+workers still connecting can stall a write. No worker starts its transport before every peer has
+said that its timed writes are over, so none can land in a frame that is in use. In `auto`, a
+worker starts no further probe after 60 seconds. Below 150 GB/s it warns
 (`require`: fails) that UCX did not take `cuda_ipc`. A write that takes over ten seconds is not
 tried again, and one that is not done after two minutes fails the connect in every mode: its
 bytes could still land in the peer's frames once the transport uses them. `UCX_PROTO_INFO=y`

@@ -73,18 +73,23 @@ constexpr std::uint32_t host_lanes = 16;
 
 // The main agent's metadata, for the peer's writer: kind | the metadata.
 constexpr char metadata_kind = '\x7c';
+// The sender's timed writes are over: kind | nothing, or why its start-up failed.
+constexpr char probes_done_kind = '\x7b';
 // timed_write() gives a write this long to end: 24 GB at the 0.2 GB/s of a put that UCX emulates
 // over TCP, where a probe is 32 MiB at the default sizes.
 constexpr std::chrono::seconds timed_write_limit{120};
+// A worker whose start-up failed polls this long, so that its peers hear of it.
+constexpr std::chrono::milliseconds fail_notice_time{200};
 // A lane that stops, or that failed, gives the writes it has posted this long to end.
 constexpr std::chrono::seconds lane_give_up{10};
 
-// kind | u32 worker | u32 device | u64 receive ring base | u64 receive ring bytes | u64 frame
-// bytes | u32 pid | PCI bus id of the GPU, NUL-padded (names the receive mirror and decides host
-// staging) | u32 receive ring in fabric memory | u32 NVLink clique id | 16-byte NVLink cluster UUID
-// (all zero: no NVLink domain) | the host's boot id, NUL-padded (tells workers on other hosts
-// apart)
+// kind | u64 protocol version | u32 worker | u32 device | u64 receive ring base | u64 receive ring
+// bytes | u64 frame bytes | u32 pid | PCI bus id of the GPU, NUL-padded (names the receive mirror
+// and decides host staging) | u32 receive ring in fabric memory | u32 NVLink clique id | 16-byte
+// NVLink cluster UUID (all zero: no NVLink domain) | the host's boot id, NUL-padded (tells workers
+// on other hosts apart)
 struct hello {
+  std::uint64_t protocol;
   worker_t worker;
   std::uint32_t device;
   std::uint64_t base;
@@ -630,7 +635,13 @@ struct nixl_fabric::lane {
 };
 
 nixl_fabric::nixl_fabric(config cfg, frame_ring& send, frame_ring& recv)
-  : _worker(cfg.worker), _send(send), _recv(recv), _staging(cfg.staging), _mnnvl(cfg.mnnvl)
+  : _worker(cfg.worker),
+    _protocol(cfg.protocol),
+    _connect_timeout(cfg.connect_timeout),
+    _send(send),
+    _recv(recv),
+    _staging(cfg.staging),
+    _mnnvl(cfg.mnnvl)
 {
   if (cfg.peers.empty() || cfg.worker >= cfg.peers.size()) {
     throw sirius::invalid_input_exception(
@@ -736,7 +747,8 @@ nixl_fabric::nixl_fabric(config cfg, frame_ring& send, frame_ring& recv)
   // from the agent's start, before its rings are registered, so a peer is ready only once the
   // metadata loaded here covers the receive ring its hello names; until then it is fetched again.
   auto const deadline = std::chrono::steady_clock::now() + cfg.connect_timeout;
-  hello mine{_worker,
+  hello mine{_protocol,
+             _worker,
              static_cast<std::uint32_t>(_device),
              reinterpret_cast<std::uint64_t>(_recv.base()),
              _recv.bytes(),
@@ -1112,10 +1124,14 @@ void nixl_fabric::take(worker_t from, std::string const& agent, std::string body
 {
   if (!body.empty() && body.front() == hello_kind) {
     hello h{};
-    if (body.size() != 1 + sizeof(h)) {
-      throw sirius::invalid_input_exception("exchange NIXL: a malformed hello from {}", agent);
+    // A hello of another size is another version's too, and leaves h.protocol 0.
+    if (body.size() == 1 + sizeof(h)) { std::memcpy(&h, body.data() + 1, sizeof(h)); }
+    if (h.protocol != _protocol) {
+      throw sirius::invalid_input_exception(
+        "exchange NIXL: {} speaks another version of the exchange protocol; run the same Sirius "
+        "build on every worker",
+        agent);
     }
-    std::memcpy(&h, body.data() + 1, sizeof(h));
     auto& p = _peers[from];
     if (h.worker != from || h.bytes != _recv.bytes() || h.frame_bytes != _recv.frame_bytes()) {
       throw sirius::invalid_input_exception(
@@ -1156,6 +1172,12 @@ void nixl_fabric::take(worker_t from, std::string const& agent, std::string body
     }
     check(_writer->makeConnection(p.agent), "makeConnection(writer)");
     p.writer_ready = true;
+    return;
+  }
+  if (!body.empty() && body.front() == probes_done_kind) {
+    // Not thrown here: this worker may be inside its own timed_write(), whose write still runs.
+    _peers[from].probe_error = body.substr(1);
+    _peers[from].probes_done = true;
     return;
   }
   if (!body.empty() && body.front() == lane_kind) {
@@ -1312,6 +1334,63 @@ double nixl_fabric::timed_write(worker_t peer, std::size_t dst, std::size_t byte
   }
   check(s, "timed write");
   return seconds;
+}
+
+void nixl_fabric::finish_probes()
+{
+  for (worker_t r = 0; r < _peers.size(); ++r) {
+    if (r != _worker) { notify(r, std::string(1, probes_done_kind)); }
+  }
+  // A peer may have begun its last write just before this worker was done.
+  auto const limit    = _connect_timeout + timed_write_limit;
+  auto const deadline = std::chrono::steady_clock::now() + limit;
+  while (true) {
+    std::size_t heard = 0;
+    for (worker_t r = 0; r < _peers.size(); ++r) {
+      if (!_peers[r].probe_error.empty()) {
+        throw sirius::internal_exception(
+          "exchange NIXL: worker {} failed to start: {}", r, _peers[r].probe_error);
+      }
+      heard += _peers[r].probes_done ? 1 : 0;
+    }
+    if (heard == _peers.size() - 1) { return; }
+    if (std::chrono::steady_clock::now() > deadline) {
+      // The gateway takes a message of this form for a symptom (waited_for_peers()).
+      throw sirius::internal_exception(
+        "exchange NIXL: worker {} heard from {} of {} peers in {} ms that their start-up probes "
+        "are "
+        "over",
+        _worker,
+        heard,
+        _peers.size() - 1,
+        std::chrono::duration_cast<std::chrono::milliseconds>(limit).count());
+    }
+    // As often as a busy transport polls: peers may still time writes into this worker.
+    std::this_thread::sleep_for(std::chrono::microseconds{20});
+    receive();
+  }
+}
+
+void nixl_fabric::fail_probes(std::string const& what) noexcept
+{
+  for (worker_t r = 0; r < _peers.size(); ++r) {
+    if (r == _worker) { continue; }
+    try {
+      notify(r, probes_done_kind + what);
+    } catch (std::exception const& e) {
+      SIRIUS_LOG_WARN("exchange: could not tell worker {} of the failed start: {}", r, e.what());
+    }
+  }
+  // NIXL sends a queued notification only as the agent is polled, and the caller now tears it down.
+  auto const deadline = std::chrono::steady_clock::now() + fail_notice_time;
+  try {
+    while (std::chrono::steady_clock::now() < deadline) {
+      receive();
+      std::this_thread::sleep_for(std::chrono::microseconds{20});
+    }
+  } catch (std::exception const& e) {
+    SIRIUS_LOG_WARN("exchange: polling after a failed start: {}", e.what());
+  }
 }
 
 fabric::write_status nixl_fabric::status(std::uint64_t id)

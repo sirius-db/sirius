@@ -35,6 +35,11 @@ struct CUevent_st;
 
 namespace sirius::exchange {
 
+/// The version of what workers send each other: the hello, the notifications and the transport's
+/// messages. Raise it with every change to one of them or to its meaning: a worker refuses a peer
+/// of another version at connect.
+constexpr std::uint64_t protocol_version = 1;
+
 /**
  * @brief The fabric over NIXL's UCX backend.
  *
@@ -98,6 +103,8 @@ class nixl_fabric : public fabric {
     std::uint32_t lanes{0};
     /// Pinned send slots of a frame each, per lane.
     std::uint32_t slots_per_lane{2};
+    /// The version this worker's hello gives; only tests give another.
+    std::uint64_t protocol{protocol_version};
   };
 
   /// Blocks until every peer is reached or @p cfg.connect_timeout passes. @p send and @p recv must
@@ -148,6 +155,16 @@ class nixl_fabric : public fabric {
   ///         its bytes could still land, so the rings must not be used.
   [[nodiscard]] double timed_write(worker_t peer, std::size_t dst, std::size_t bytes);
 
+  /// Tells every peer that this worker's timed writes are over, and waits until every peer has said
+  /// so: from then on only transports write the receive rings. Call it once, before the transport
+  /// starts, which sends what is still queued for the peers.
+  /// @throws sirius::internal_exception when a peer failed to start (fail_probes()), or has not
+  ///         finished within the connect timeout and the two minutes a timed write may take.
+  void finish_probes();
+  /// Tells every peer that this worker's start-up failed with @p what, in place of
+  /// finish_probes(), so that they do not wait out its limit. Polls for 200 ms to send it.
+  void fail_probes(std::string const& what) noexcept;
+
  private:
   struct lane;
 
@@ -166,6 +183,9 @@ class nixl_fabric : public fabric {
     nvlink_domain domain;
     std::string boot_id;
     bool hello{false};
+    /// The peer's timed writes are over, or its start-up failed with probe_error.
+    bool probes_done{false};
+    std::string probe_error;
     path route{path::nixl};
     /// shared_memory: the peer's receive mirror, mapped here.
     std::byte* mirror{nullptr};
@@ -232,6 +252,8 @@ class nixl_fabric : public fabric {
   void take(worker_t from, std::string const& sender, std::string body);
 
   worker_t _worker;
+  std::uint64_t _protocol;
+  std::chrono::milliseconds _connect_timeout;
   frame_ring& _send;
   frame_ring& _recv;
   int _device{0};

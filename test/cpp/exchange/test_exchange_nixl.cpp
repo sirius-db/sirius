@@ -437,6 +437,69 @@ TEST_CASE("a NIXL fabric refuses a peer whose frames are another size", "[exchan
   CHECK_THAT(mine + theirs, Catch::Matchers::ContainsSubstring("-byte frames"));
 }
 
+TEST_CASE("a NIXL fabric refuses a peer that speaks another protocol version", "[exchange][nixl]")
+{
+  launcher_ucx_env const ucx;
+  auto const peers   = two_free_peers();
+  auto const connect = [&](worker_t worker, std::uint64_t protocol) {
+    nixl_fabric::config cfg{worker, peers};
+    cfg.connect_timeout = std::chrono::seconds{3};
+    cfg.protocol        = protocol;
+    frame_ring send(4, 64 * KiB);
+    frame_ring recv(4, 64 * KiB);
+    try {
+      nixl_fabric fab(std::move(cfg), send, recv);
+    } catch (std::exception const& e) {
+      return std::string{e.what()};
+    }
+    return std::string{};
+  };
+  // As above, the first worker to take the other's hello refuses it, and the other may time out.
+  auto other = std::async(std::launch::async, connect, 0, sirius::exchange::protocol_version + 1);
+  auto const mine   = connect(1, sirius::exchange::protocol_version);
+  auto const theirs = other.get();
+  CHECK_FALSE(mine.empty());
+  CHECK_FALSE(theirs.empty());
+  CHECK_THAT(mine + theirs,
+             Catch::Matchers::ContainsSubstring("another version of the exchange protocol"));
+}
+
+TEST_CASE("finish_probes() waits for every peer's probes, and hears of one that failed",
+          "[exchange][nixl]")
+{
+  launcher_ucx_env const ucx;
+  auto [r0, r1]    = two_workers(nixl_fabric::host_staging::never);
+  auto const ready = [](std::future<void> const& f, std::chrono::milliseconds limit = {}) {
+    return f.wait_for(limit) == std::future_status::ready;
+  };
+  auto r0_up = std::async(std::launch::async, [&] { r0->fab->finish_probes(); });
+  CHECK_FALSE(ready(r0_up, std::chrono::milliseconds{300}));
+  SECTION("the peer finishes")
+  {
+    auto r1_up = std::async(std::launch::async, [&] { r1->fab->finish_probes(); });
+    // A worker that is up polls on, as its transport would: its notice may still be queued.
+    std::vector<sirius::exchange::fabric_notification> none;
+    auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds{30};
+    while (!(ready(r0_up) && ready(r1_up)) && std::chrono::steady_clock::now() < deadline) {
+      if (ready(r0_up)) { r0->fab->poll(none); }
+      if (ready(r1_up)) { r1->fab->poll(none); }
+      std::this_thread::sleep_for(std::chrono::milliseconds{1});
+    }
+    REQUIRE(ready(r0_up));
+    REQUIRE(ready(r1_up));
+    CHECK_NOTHROW(r0_up.get());
+    CHECK_NOTHROW(r1_up.get());
+  }
+  SECTION("the peer fails")
+  {
+    r1->fab->fail_probes("a slow write");
+    // As in make_nixl_exchange(), nothing polls worker 1 after this.
+    REQUIRE(ready(r0_up, std::chrono::seconds{30}));
+    CHECK_THROWS_WITH(r0_up.get(),
+                      Catch::Matchers::ContainsSubstring("worker 1 failed to start: a slow write"));
+  }
+}
+
 TEST_CASE("two workers connect through make_nixl_exchange and exchange a batch", "[exchange][nixl]")
 {
   launcher_ucx_env const ucx;
