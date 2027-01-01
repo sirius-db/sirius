@@ -114,6 +114,7 @@ std::unique_ptr<cudf::table> evaluate_ranking_window(
   ::cuda::mr::device_resource_ref mr)
 {
   validate(input, partition_columns, order, functions);
+  check_scatter_rows(input.num_rows(), "Ranking");
   if (input.num_rows() == 0) {
     std::vector<std::unique_ptr<cudf::column>> empty;
     for (std::size_t i = 0; i < functions.size(); ++i) {

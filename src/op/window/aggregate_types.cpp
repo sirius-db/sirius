@@ -23,6 +23,7 @@
 
 #include <cuda/memory_resource>
 
+#include <format>
 #include <stdexcept>
 
 namespace sirius::op {
@@ -74,6 +75,17 @@ aggregate_id normalize_window_aggregate(aggregate_id function)
     case aggregate_id::min:
     case aggregate_id::max: return function;
     default: throw std::invalid_argument("Unsupported window function");
+  }
+}
+
+void check_scatter_rows(cudf::size_type rows, std::string_view window)
+{
+  if (rows > max_scatter_rows) {
+    throw std::overflow_error(
+      std::format("{} window input has {} rows in one batch, above the limit of {} rows",
+                  window,
+                  rows,
+                  max_scatter_rows));
   }
 }
 

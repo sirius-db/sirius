@@ -41,11 +41,11 @@ namespace sirius::op {
  * gets its own result. The sort is stable, so equal rows keep their input order.
  *
  * The input is one complete hash bucket, which can hold several `PARTITION BY` groups. It is
- * evaluated as one cuDF table, so it must fit in GPU memory and hold fewer than 2^31 rows. A
- * partition is never split across calls. Rows with equal partition column values form one
- * partition, and NULL partition values are equal to each other. The result columns are scattered
- * back to the row order of @p input, so the input columns are neither copied nor reordered and the
- * caller appends the result columns to them.
+ * evaluated as one cuDF table, so it must fit in GPU memory and hold at most `max_scatter_rows`
+ * (2^30) rows. A partition is never split across calls. Rows with equal partition column values
+ * form one partition, and NULL partition values are equal to each other. The result columns are
+ * scattered back to the row order of @p input, so the input columns are neither copied nor
+ * reordered and the caller appends the result columns to them.
  *
  * Partition columns and order keys can be in an exact narrower carrier of their logical type.
  * Aggregate arguments must have their logical types, including decimal scales.
@@ -77,7 +77,8 @@ namespace sirius::op {
  *
  * @throws std::invalid_argument if @p aggregates or `order.columns` is empty, a column index is
  * outside @p input, or an aggregate id or argument type is unsupported.
- * @throws std::overflow_error if a `sum` over a DECIMAL128 argument reaches 10^38 in magnitude.
+ * @throws std::overflow_error if @p input has more than `max_scatter_rows` rows, or a `sum` over a
+ * DECIMAL128 argument reaches 10^38 in magnitude.
  */
 std::unique_ptr<cudf::table> evaluate_cumulative_window(
   cudf::table_view input,

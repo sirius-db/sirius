@@ -440,6 +440,30 @@ TEST_CASE("ranking evaluator handles empty input and rejects invalid requests",
   }
 }
 
+TEST_CASE("ranking evaluator refuses more rows than cudf::scatter can write",
+          "[window_evaluator][window_ranking][gpu]")
+{
+  CHECK_NOTHROW(sirius::op::check_scatter_rows(1 << 30, "Ranking"));
+
+  rmm::cuda_stream owning_stream;
+  ::cuda::stream_ref stream = owning_stream;
+  auto mr                   = cudf::get_current_device_resource_ref();
+  auto const spec           = make_order(
+    {0}, {{"ASC NULLS FIRST", duckdb::OrderType::ASCENDING, duckdb::OrderByNullType::NULLS_FIRST}});
+  // No memory backs this column. The evaluator has to refuse it before it reads any row.
+  cudf::column_view const oversized(cudf::data_type{cudf::type_id::INT8},
+                                    sirius::op::max_scatter_rows + 1,
+                                    reinterpret_cast<void const*>(0x1000),
+                                    nullptr,
+                                    0);
+  CHECK_THROWS_MATCHES(
+    evaluate_ranking_window(
+      cudf::table_view{{oversized}}, {}, spec, {ranking_function::row_number}, stream, mr),
+    std::overflow_error,
+    Catch::Matchers::Message("Ranking window input has 1073741825 rows in one batch, above the "
+                             "limit of 1073741824 rows"));
+}
+
 TEST_CASE("ranking evaluator ranks a window without partition columns",
           "[window_evaluator][window_ranking][gpu]")
 {

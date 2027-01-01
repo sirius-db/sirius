@@ -622,3 +622,26 @@ TEST_CASE("cumulative evaluator rejects invalid requests",
   CHECK_THROWS_AS(call({}, order, {{function::avg, 1}}), std::invalid_argument);
   CHECK_NOTHROW(call({}, order, {{function::min, 1}, {function::max, 1}}));
 }
+
+TEST_CASE("cumulative evaluator refuses more rows than cudf::scatter can write",
+          "[window_evaluator][window_cumulative][gpu]")
+{
+  rmm::cuda_stream owning_stream;
+  auto stream = static_cast<::cuda::stream_ref>(owning_stream);
+  auto mr     = cudf::get_current_device_resource_ref();
+  // No memory backs this column. The evaluator has to refuse it before it reads any row.
+  cudf::column_view const oversized(cudf::data_type{cudf::type_id::INT8},
+                                    sirius::op::max_scatter_rows + 1,
+                                    reinterpret_cast<void const*>(0x1000),
+                                    nullptr,
+                                    0);
+  CHECK_THROWS_MATCHES(evaluate_cumulative_window(cudf::table_view{{oversized}},
+                                                  {},
+                                                  make_order({0}, ascending_nulls_last),
+                                                  {{function::count_star, 0}},
+                                                  stream,
+                                                  mr),
+                       std::overflow_error,
+                       Catch::Matchers::Message("Running window input has 1073741825 rows in one "
+                                                "batch, above the limit of 1073741824 rows"));
+}

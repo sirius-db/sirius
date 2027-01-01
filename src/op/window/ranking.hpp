@@ -50,9 +50,9 @@ enum class ranking_function {
  * partition column values form one partition, and NULL partition values are equal to each other.
  * The input is one complete hash bucket, which can hold several `PARTITION BY` groups, or the whole
  * input when the window has no `PARTITION BY`. It is evaluated as one cuDF table, so it must fit in
- * GPU memory and hold fewer than 2^31 rows. A partition is never split across calls. The result
- * columns are scattered back to the row order of @p input, so the input columns are neither copied
- * nor reordered and the caller appends the result columns to them.
+ * GPU memory and hold at most `max_scatter_rows` (2^30) rows. A partition is never split across
+ * calls. The result columns are scattered back to the row order of @p input, so the input columns
+ * are neither copied nor reordered and the caller appends the result columns to them.
  *
  * Partition columns and order keys refer to columns of @p input. A key may be in an exact
  * narrower carrier of its logical type, which sorts and compares like the type itself. Decimal
@@ -74,6 +74,7 @@ enum class ranking_function {
  *
  * @throws std::invalid_argument if @p functions or `order.columns` is empty or a column index is
  * outside @p input.
+ * @throws std::overflow_error if @p input has more than `max_scatter_rows` rows.
  */
 std::unique_ptr<cudf::table> evaluate_ranking_window(
   cudf::table_view input,
