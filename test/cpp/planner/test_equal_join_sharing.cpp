@@ -53,7 +53,7 @@ using T = sirius::op::SiriusPhysicalOperatorType;
 
 namespace {
 
-/// What `share_equal_joins` did to one query's optimized plan.
+/// What a sharing rule did to one query's optimized plan.
 struct sharing_result {
   std::size_t removed = 0;
   std::string before;  ///< The plan before the rule, as `LogicalOperator::ToString` prints it
@@ -69,7 +69,7 @@ bool is_shared_cte(LogicalOperator const& op)
 {
   return op.type == LogicalOperatorType::LOGICAL_MATERIALIZED_CTE &&
          op.Cast<LogicalMaterializedCTE>().ctename.GetIdentifierName().starts_with(
-           "__sirius_shared_join_");
+           "__sirius_shared_");
 }
 
 /// Count, in @p op and below, what @p result records. @p shared holds the indexes of the shared
@@ -198,14 +198,16 @@ struct equal_join_fixture {
     }
   }
 
-  /// Apply the rule to @p query's optimized plan and check that the result still resolves.
-  sharing_result share(std::string const& query)
+  /// Apply @p rule to @p query's optimized plan and check that the result still resolves.
+  sharing_result share(
+    std::string const& query,
+    decltype(&sirius::planner::share_equal_joins) rule = sirius::planner::share_equal_joins)
   {
     INFO(query);
     sharing_result result;
     with_optimized_plan(*con, query, [&](ClientContext& context, Binder& binder, auto& plan) {
       result.before  = plan->ToString();
-      result.removed = sirius::planner::share_equal_joins(context, binder, plan);
+      result.removed = rule(context, binder, plan);
       result.after   = plan->ToString();
       std::vector<idx_t> shared;
       inspect(*plan, shared, result);
@@ -235,6 +237,11 @@ struct equal_join_fixture {
     INFO(query);
     CHECK(result.removed == 0);
     CHECK(result.after == result.before);
+  }
+
+  sharing_result share_aggregates(std::string const& query)
+  {
+    return share(query, sirius::planner::share_equal_aggregates);
   }
 
   sirius::test::scratch_dir dir{"equal_join_sharing"};
@@ -818,6 +825,162 @@ TEST_CASE_METHOD(equal_join_fixture,
   {
     CHECK(share(both_sides("TRY_CAST(n_name AS INTEGER)")).removed == 1);
   }
+}
+
+TEST_CASE_METHOD(equal_join_fixture,
+                 "equal aggregate sharing computes a GROUP BY that a query writes twice once",
+                 "[planner][equal_join_sharing][equal_aggregate_sharing]")
+{
+  // The shape of TPC-DS q65: one reader aggregates the shared rows again.
+  std::string const revenue =
+    "(SELECT ps_suppkey, ps_partkey, sum(ps_supplycost) AS revenue FROM partsupp, supplier WHERE "
+    "ps_suppkey = s_suppkey GROUP BY ps_suppkey, ps_partkey)";
+  auto const q65 = share_aggregates(
+    "SELECT o.s_acctbal, sc.revenue FROM supplier o, (SELECT ps_suppkey, avg(revenue) AS ave "
+    "FROM " +
+    revenue + " sa GROUP BY ps_suppkey) sb, " + revenue +
+    " sc WHERE sb.ps_suppkey = sc.ps_suppkey AND sc.revenue <= 0.9 * sb.ave AND o.s_suppkey = "
+    "sc.ps_suppkey");
+  CHECK(q65.removed == 1);
+  CHECK(q65.shared_ctes == 1);
+  CHECK(q65.cte_reads == 2);
+  CHECK(q65.scans == 3);
+
+  // The shape of TPC-DS q44: each half filters its GROUP BY by a scalar subquery, and both are
+  // written twice.
+  auto const ranked = [](std::string const& order) {
+    return "(SELECT * FROM (SELECT part, rank() OVER (ORDER BY cost " + order +
+           ") AS rnk FROM (SELECT ps_partkey AS part, avg(ps_availqty) AS cost FROM partsupp WHERE "
+           "ps_suppkey = 4 GROUP BY ps_partkey HAVING avg(ps_availqty) > 0.9 * (SELECT "
+           "avg(ps_availqty) FROM partsupp WHERE ps_suppkey = 4 AND ps_supplycost > 9 GROUP BY "
+           "ps_suppkey)) v) w WHERE rnk < 11)";
+  };
+  auto const q44 = share_aggregates("SELECT a.rnk, a.part, d.part FROM " + ranked("ASC") + " a, " +
+                                    ranked("DESC") + " d WHERE a.rnk = d.rnk");
+  INFO(q44.after);
+  CHECK(q44.removed == 2);
+  CHECK(q44.shared_ctes == 2);
+  CHECK(q44.cte_reads == 4);
+  CHECK(q44.scans == 2);
+}
+
+TEST_CASE_METHOD(equal_join_fixture,
+                 "equal aggregate sharing feeds any number of readers from the fullest aggregate",
+                 "[planner][equal_join_sharing][equal_aggregate_sharing]")
+{
+  // Three readers under nested joins. They write their groups in another order, and two of them
+  // compute a part of what the third does.
+  auto const result = share_aggregates(
+    "SELECT * FROM (SELECT ps_suppkey k, ps_partkey p, sum(ps_supplycost) x FROM partsupp GROUP BY "
+    "ps_suppkey, ps_partkey) a JOIN (SELECT ps_partkey p, ps_suppkey k, count(*) n, "
+    "sum(ps_supplycost) x, max(ps_availqty) m FROM partsupp GROUP BY ps_partkey, ps_suppkey) b ON "
+    "a.k = b.k AND a.p = b.p JOIN (SELECT ps_suppkey k, max(ps_availqty) m, ps_partkey p FROM "
+    "partsupp GROUP BY ps_suppkey, ps_partkey) c ON b.k = c.k AND b.p = c.p");
+  INFO(result.after);
+  CHECK(result.removed == 2);
+  CHECK(result.shared_ctes == 1);
+  CHECK(result.cte_reads == 3);
+  CHECK(result.scans == 1);
+}
+
+TEST_CASE_METHOD(equal_join_fixture,
+                 "equal aggregate sharing gives the GPU plan one scan",
+                 "[planner][equal_join_sharing][equal_aggregate_sharing]")
+{
+  std::string const side = "(SELECT ps_suppkey k, sum(ps_supplycost) x FROM partsupp GROUP BY 1)";
+  with_optimized_plan(
+    *con,
+    "SELECT a.k FROM " + side + " a JOIN " + side + " b ON a.x = b.x + 1",
+    [](ClientContext& context, Binder& binder, auto& plan) {
+      REQUIRE(sirius::planner::share_equal_aggregates(context, binder, plan) == 1);
+      sirius::planner::sirius_physical_plan_generator generator(context);
+      auto const physical = generator.create_plan(std::move(plan));
+      REQUIRE(physical);
+      auto const count = [](auto const& self,
+                            sirius::op::sirius_physical_operator const& node,
+                            T type) -> std::size_t {
+        std::size_t found = node.type == type ? 1 : 0;
+        for (auto const& child : node.children) {
+          found += self(self, *child, type);
+        }
+        return found;
+      };
+      CHECK(count(count, *physical, T::GPU_SCAN) == 1);
+      CHECK(count(count, *physical, T::CTE_SCAN) == 2);
+    });
+}
+
+TEST_CASE_METHOD(equal_join_fixture,
+                 "equal aggregate sharing leaves readers that need few rows, or are below a UNION",
+                 "[planner][equal_join_sharing][equal_aggregate_sharing]")
+{
+  std::string const by_part =
+    "(SELECT ps_partkey k, sum(ps_supplycost) x FROM partsupp GROUP BY 1)";
+  auto const joined = [&](std::string const& a, std::string const& b) {
+    return "SELECT * FROM (SELECT k, x FROM " + by_part + " JOIN nation ON k = n_nationkey " + a +
+           ") a JOIN (SELECT k, x FROM " + by_part + " JOIN nation ON k = n_nationkey " + b +
+           ") b ON a.x = b.x";
+  };
+  // 25 nations keep 25 of 200 parts. The keys of each join would skip most of its scan.
+  CHECK(share_aggregates(joined("", "")).removed == 0);
+  CHECK(share_aggregates(joined("WHERE n_name = 'N3'", "WHERE n_name = 'N5'")).removed == 0);
+  // Without the joins, each reader needs every row.
+  std::string const all =
+    "SELECT a.k, b.x FROM " + by_part + " a JOIN " + by_part + " b ON a.k = b.k";
+  CHECK(share_aggregates(all).removed == 1);
+  CHECK(
+    share_aggregates(all + " UNION ALL SELECT ps_partkey, ps_supplycost FROM partsupp").removed ==
+    0);
+}
+
+TEST_CASE_METHOD(equal_join_fixture,
+                 "equal aggregate sharing leaves aggregates that may differ",
+                 "[planner][equal_join_sharing][equal_aggregate_sharing]")
+{
+  auto const [label, a, b] = GENERATE(table<std::string, std::string, std::string>({
+    {"another condition",
+     "ps_suppkey k, sum(ps_availqty) x FROM partsupp WHERE ps_partkey < 9 GROUP BY 1",
+     "ps_suppkey k, sum(ps_availqty) x FROM partsupp WHERE ps_partkey < 8 GROUP BY 1"},
+    {"another file with the same rows",
+     "ps_suppkey k, sum(ps_availqty) x FROM partsupp GROUP BY 1",
+     "ps_suppkey k, sum(ps_availqty) x FROM partsupp_copy GROUP BY 1"},
+    {"another group",
+     "ps_suppkey k, sum(ps_availqty) x FROM partsupp GROUP BY 1",
+     "ps_partkey k, sum(ps_availqty) x FROM partsupp GROUP BY 1"},
+    {"one more group",
+     "ps_suppkey k, sum(ps_availqty) x FROM partsupp GROUP BY 1",
+     "ps_suppkey k, sum(ps_availqty) x FROM partsupp GROUP BY 1, ps_partkey"},
+    {"each computes what the other does not",
+     "ps_suppkey k, sum(ps_availqty) x FROM partsupp GROUP BY 1",
+     "ps_suppkey k, max(ps_availqty) x FROM partsupp GROUP BY 1"},
+    {"another FILTER",
+     "ps_suppkey k, sum(ps_availqty) FILTER (WHERE ps_partkey < 9) x FROM partsupp GROUP BY 1",
+     "ps_suppkey k, sum(ps_availqty) FILTER (WHERE ps_partkey < 8) x FROM partsupp GROUP BY 1"},
+    {"grouping sets",
+     "ps_suppkey k, sum(ps_availqty) x FROM partsupp GROUP BY ROLLUP (1, ps_partkey)",
+     "ps_suppkey k, sum(ps_availqty) x FROM partsupp GROUP BY ROLLUP (1, ps_partkey)"},
+    {"a self-join",
+     "p.ps_suppkey k, count(*) x FROM partsupp p, partsupp q WHERE p.ps_partkey = q.ps_partkey "
+     "GROUP BY 1",
+     "p.ps_suppkey k, count(*) x FROM partsupp p, partsupp q WHERE p.ps_partkey = q.ps_partkey "
+     "GROUP BY 1"},
+    {"an outer join",
+     "s_suppkey k, count(ps_partkey) x FROM supplier LEFT JOIN partsupp ON ps_suppkey = s_suppkey "
+     "GROUP BY 1",
+     "s_suppkey k, count(ps_partkey) x FROM supplier LEFT JOIN partsupp ON ps_suppkey = s_suppkey "
+     "GROUP BY 1"},
+    {"a random condition",
+     "ps_suppkey k, sum(ps_availqty) x FROM partsupp WHERE random() < 0.5 GROUP BY 1",
+     "ps_suppkey k, sum(ps_availqty) x FROM partsupp WHERE random() < 0.5 GROUP BY 1"},
+    {"a sample",
+     "ps_suppkey k, sum(ps_availqty) x FROM partsupp TABLESAMPLE 50% GROUP BY 1",
+     "ps_suppkey k, sum(ps_availqty) x FROM partsupp TABLESAMPLE 50% GROUP BY 1"},
+  }));
+  INFO(label);
+  auto const result = share_aggregates("SELECT a.k, a.x, b.x FROM (SELECT " + a +
+                                       ") a JOIN (SELECT " + b + ") b ON a.k = b.k + 1");
+  CHECK(result.removed == 0);
+  CHECK(result.after == result.before);
 }
 
 TEST_CASE("run_optimizer_passes copies once on success and replays healthy earlier steps on throw",

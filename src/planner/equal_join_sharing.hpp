@@ -72,4 +72,24 @@ namespace sirius::planner {
                                             duckdb::Binder& binder,
                                             duckdb::unique_ptr<duckdb::LogicalOperator>& plan);
 
+/**
+ * @brief Computes equal aggregates over scans once, as a materialized CTE read in every place.
+ *
+ * DuckDB's common-subplan optimizer does this for its own tables, but skips Parquet scans. TPC-DS
+ * q44 and q65 each write one `GROUP BY` subquery twice.
+ *
+ * Two aggregates are equal when their inputs hold the same rows (`flat::same_relation`), with no
+ * predicate or column that can throw, and they group by the same values. The one that computes the
+ * most becomes the definition; the others may compute a subset of it. Unlike `share_equal_joins`,
+ * they can stand anywhere below a common operator with two children, in any number.
+ *
+ * Call it before `share_equal_joins`, which would share the larger input of two equal aggregates.
+ * The same rules for the caller hold.
+ *
+ * @return The number of aggregates removed, 0 when nothing was rewritten
+ */
+[[nodiscard]] std::size_t share_equal_aggregates(duckdb::ClientContext& context,
+                                                 duckdb::Binder& binder,
+                                                 duckdb::unique_ptr<duckdb::LogicalOperator>& plan);
+
 }  // namespace sirius::planner

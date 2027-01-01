@@ -400,3 +400,54 @@ TEST_CASE_METHOD(EqualJoinSharingFixture,
   CHECK(with_sharing == without_sharing);
   compare_gpu_vs_cpu(query);
 }
+
+TEST_CASE_METHOD(EqualJoinSharingFixture,
+                 "gpu_execution equal aggregates are computed once",
+                 "[integration][gpu_execution][equal_join_sharing][equal_aggregate_sharing]")
+{
+  // TPC-DS q65. The groups include a NULL key.
+  std::string const revenue =
+    "(SELECT ps_suppkey, ps_partkey % 90 AS part, sum(ps_supplycost) AS revenue FROM partsupp, "
+    "supplier WHERE ps_suppkey = s_suppkey GROUP BY ALL)";
+  compare_shared_and_not(
+    "SELECT n_name, sc.part, sc.revenue FROM nation, (SELECT ps_suppkey, sum(revenue) AS total, "
+    "count(*) AS n FROM " +
+      revenue + " sa GROUP BY ps_suppkey) sb, " + revenue +
+      " sc WHERE sb.ps_suppkey = sc.ps_suppkey AND sc.revenue * n <= total AND n_nationkey = "
+      "sc.ps_suppkey",
+    true);
+
+  // TPC-DS q44, with a threshold that a scalar subquery computes.
+  auto const ranked = [](std::string const& order) {
+    return "(SELECT * FROM (SELECT part, cost, rank() OVER (ORDER BY cost " + order +
+           ", part) AS rnk FROM (SELECT ps_partkey % 97 AS part, sum(ps_availqty) AS cost FROM "
+           "partsupp WHERE ps_suppkey < 30 GROUP BY 1 HAVING sum(ps_availqty) > (SELECT "
+           "min(ps_availqty) * 3 FROM partsupp WHERE ps_suppkey < 30 AND ps_supplycost > 9 GROUP "
+           "BY "
+           "ps_suppkey ORDER BY 1 LIMIT 1)) v) w WHERE rnk < 11)";
+  };
+  compare_shared_and_not("SELECT a.rnk, a.part, a.cost, d.part, d.cost FROM " + ranked("ASC") +
+                           " a, " + ranked("DESC") + " d WHERE a.rnk = d.rnk",
+                         true);
+
+  // Three readers, of which two compute a part of the third, and NULL keys that only
+  // IS NOT DISTINCT FROM pairs.
+  compare_shared_and_not(
+    "SELECT a.k, a.x, b.n, b.x, b.m, c.m FROM (SELECT ps_suppkey k, sum(ps_supplycost) x FROM "
+    "partsupp GROUP BY 1) a JOIN (SELECT ps_suppkey k, count(*) n, sum(ps_supplycost) x, "
+    "max(ps_availqty) m FROM partsupp GROUP BY 1) b ON a.k IS NOT DISTINCT FROM b.k JOIN (SELECT "
+    "max(ps_availqty) m, ps_suppkey k FROM partsupp GROUP BY 2) c ON b.k IS NOT DISTINCT FROM c.k",
+    true);
+
+  // DISTINCT on one side only: both are computed.
+  compare_shared_and_not(
+    "SELECT a.k, a.x, b.x FROM (SELECT ps_suppkey k, count(ps_availqty) x FROM partsupp GROUP BY "
+    "1) a JOIN (SELECT ps_suppkey k, count(DISTINCT ps_availqty) x FROM partsupp GROUP BY 1) b ON "
+    "a.k = b.k",
+    false);
+
+  // Readers below a UNION ALL keep their own scans.
+  std::string const side = "SELECT ps_suppkey k, sum(ps_supplycost) x FROM partsupp GROUP BY 1";
+  compare_shared_and_not(
+    "SELECT * FROM (" + side + ") UNION ALL SELECT * FROM (" + side + ") WHERE x > 1000", false);
+}

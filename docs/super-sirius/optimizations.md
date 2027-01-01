@@ -202,6 +202,26 @@ The region that outputs every column of the other becomes the definition of a ne
 
 **Config:** `enable_equal_join_sharing` (default `true`, see [Configuration](configuration.md)).
 
+### Equal Aggregates Computed Once
+
+**Motivation:** TPC-DS q65 writes one `GROUP BY` subquery over `store_sales` twice, and q44 writes two of them twice. DuckDB's common-subplan optimizer shares them over its own tables, but skips Parquet scans: their bind data cannot be cached for a prepared statement, and the optimizer takes that for "cannot be serialized".
+
+**Mechanism:** `share_equal_aggregates` runs just before `share_equal_joins`, in the same step and with the same edit: one aggregate becomes the definition of a materialized CTE, and every place reads the CTE. Reading the aggregate's result is cheaper than reading the join below it, so it comes first. In contrast to the joins, the equal aggregates can stand anywhere below a common operator with two children, and there can be more than two.
+
+**When it applies:**
+- The aggregates read scans only, under inner joins, cross products, filters and projections, and their inputs hold the same rows (`flat::same_relation`, with the rules above for optional filters and for expressions that can throw).
+- They group by the same values, in any order, without grouping sets. The one that computes the most becomes the definition. Each of the others may compute a subset of it.
+- No recursive CTE, delim join, positional join or UNION is above them, and no other CTE is between them and their common operator, which cannot be a CTE itself. Below a UNION, a hash join that probes a CTE read can miss its last tasks and hang, whoever wrote the CTE.
+- The readers together need at least 1.5 times the aggregate's rows (`needed_share`, from the estimated rows of the equality joins above each reader). A join's runtime filter goes through an aggregate into its scan, but not through a CTE read. Two readers that each join with a few keys read a few row groups each on their own, and the whole table when they share it.
+
+**Limits:**
+- When two pairs of joins could be shared, but one aggregate above them is equal, only that aggregate is shared.
+- As for shared joins, a COUNT over an outer join of such reads is no longer fused into a `DENSE_COUNT_JOIN`.
+
+**Code path:** `src/planner/equal_join_sharing.cpp`. `transparent_execution_stats::equal_join_shares` counts the removed aggregates too.
+
+**Config:** `enable_equal_join_sharing`, as for the joins.
+
 ### Correlated EXISTS MIN/MAX Rewrite
 
 **Motivation:** `[NOT] EXISTS (... WHERE t.k = outer.k AND t.x <> outer.x)` ("another row with the same key and a different value") decorrelates into a join of the outer rows and `t` on `=` with `<>` as a residual, which emits every same-key pair. TPC-H q21 has an `EXISTS` and a `NOT EXISTS` of this form over `lineitem`, so it also scans `lineitem` three times.
