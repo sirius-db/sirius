@@ -18,6 +18,7 @@
 
 #include "exchange/exchange_runtime.hpp"
 #include "exchange/fabric.hpp"
+#include "exchange/lane_control.hpp"
 
 #include <chrono>
 #include <cstdint>
@@ -223,6 +224,8 @@ class nixl_fabric : public fabric {
   bool start_lane_write(lane_write& w);
   /// Throws if a lane failed.
   void check_lanes() const;
+  /// Counts the lane writes that @p ended, and logs the lanes' speed and CPU time now and then.
+  void measure_lanes(std::vector<lane_write_end> const& ended);
 
   /// Receives the main agent's notifications; see take().
   void receive();
@@ -274,6 +277,11 @@ class nixl_fabric : public fabric {
   std::uint32_t _slots_per_lane{2};
   std::vector<std::unique_ptr<lane>> _lanes;
   std::map<std::uint64_t, lane_write> _lane_writes;
+  /// Writes that hold a send slot.
+  std::size_t _lane_writes_under_way{0};
+  lane_meter _lane_meter;
+  /// CPU time of the lane threads when it was last logged.
+  double _lane_cpu_seconds{0};
 };
 
 }  // namespace sirius::exchange

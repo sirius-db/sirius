@@ -181,7 +181,10 @@ write. A worker makes its mirror, if it has none yet, when it first chooses this
 at least 2), and `sirius_exchange_recv_frames_per_peer` the frames a peer may have in flight (a
 lane carries one). Every worker must use the same `sirius_exchange_host_staging` and
 `sirius_exchange_mnnvl`; a worker offered
-lanes by a peer it reaches another way fails to connect, saying so. On two GB200 nodes over one
+lanes by a peer it reaches another way fails to connect, saying so. After every five seconds with
+lane writes under way, and when the lanes fall idle, a worker logs what it sent per second, how much
+that differs between half seconds, how long a write took from its post to the peer's confirmation,
+and the CPU time of its lane threads (`src/exchange/lane_control.*`). On two GB200 nodes over one
 200 Gb/s port (`[nixl_bandwidth]`, 16 receive frames per peer), 1+1 workers with 16 lanes moved
 19.0 GB/s each way instead of 0.19, and 4+4 workers with 4 lanes about 10 GB/s per worker, 23 GB/s
 across the link each way; raw TCP reaches 24.75 there. These figures are from the branch the
