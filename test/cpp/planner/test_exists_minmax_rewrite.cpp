@@ -171,6 +171,13 @@ std::string siblings(std::string const& first, std::string const& second)
          ") AND NOT EXISTS (SELECT 1 FROM fact g WHERE " + second + ")";
 }
 
+/// The two subqueries of q21, with @p joins between the ANTI and the SEMI join.
+std::string separated(std::string const& select, std::string const& joins)
+{
+  return select + " FROM fact f ANTI JOIN fact g ON g.k = f.k AND g.v <> f.v AND g.late " + joins +
+         " SEMI JOIN fact h ON h.k = f.k AND h.v <> f.v";
+}
+
 }  // namespace
 
 TEST_CASE_METHOD(exists_rewrite_fixture,
@@ -192,6 +199,53 @@ TEST_CASE_METHOD(exists_rewrite_fixture,
   // The outer rows and one shared subquery scan, against one scan per subquery.
   CHECK(collect(merged.get(), T::GPU_SCAN).size() == 2);
   CHECK(collect(unrewritten.get(), T::GPU_SCAN).size() == 3);
+}
+
+TEST_CASE_METHOD(exists_rewrite_fixture,
+                 "exists rewrite merges sibling subqueries that inner joins separate",
+                 "[exists_rewrite][plan]")
+{
+  // TPC-H q21 at SF30000: DuckDB joins supplier above the ANTI join and below the SEMI join.
+  // Without join reordering the plan keeps the nesting written here.
+  REQUIRE_FALSE(con->Query("SET disabled_optimizers = 'join_order'")->HasError());
+  // Columns that only a subquery compares are not read above the joins.
+  auto const one = separated("SELECT dim.tag, f.k", "JOIN dim ON dim.id = f.k");
+  CHECK(rewrites(one) == 2);
+  auto merged = physical_plan(one);
+  CHECK(collect(merged.get(), T::CTE).size() == 1);
+  // The outer rows, `dim` and one shared subquery scan.
+  CHECK(collect(merged.get(), T::GPU_SCAN).size() == 3);
+
+  CHECK(rewrites(separated("SELECT f.w, a.tag, b.tag",
+                           "JOIN dim a ON a.id = f.k JOIN dim b ON b.id = f.w")) == 2);
+
+  // DuckDB reads equal columns from a join's left side: q21's SEMI join compares s_suppkey, which
+  // the rows below the inner join do not have.
+  CHECK(rewrites("SELECT f.k, dim.id FROM dim JOIN "
+                 "(fact f ANTI JOIN fact g ON g.k = f.k AND g.v <> f.v AND g.late) "
+                 "ON dim.tag = f.v SEMI JOIN fact h ON h.k = f.k AND h.v <> f.v") == 2);
+}
+
+TEST_CASE_METHOD(exists_rewrite_fixture,
+                 "exists rewrite does not cross other joins or conditions that can throw",
+                 "[exists_rewrite][plan]")
+{
+  REQUIRE_FALSE(con->Query("SET disabled_optimizers = 'join_order'")->HasError());
+  CHECK(rewrites(separated("SELECT f.k, dim.tag", "LEFT JOIN dim ON dim.id = f.k")) == 0);
+  // The ANTI join removes rows whose cast could throw before this join reads them.
+  CHECK(rewrites(separated("SELECT f.k, dim.tag", "JOIN dim ON dim.id = f.s::BIGINT")) == 0);
+}
+
+TEST_CASE_METHOD(exists_rewrite_fixture,
+                 "exists rewrite merges the pair above a subquery that does not fit",
+                 "[exists_rewrite][plan]")
+{
+  REQUIRE_FALSE(con->Query("SET disabled_optimizers = 'join_order'")->HasError());
+  // The lowest subquery reads another table.
+  CHECK(rewrites("SELECT f.k FROM fact f ANTI JOIN dim d ON d.id = f.k AND d.tag <> f.v "
+                 "JOIN dim ON dim.id = f.k "
+                 "ANTI JOIN fact g ON g.k = f.k AND g.v <> f.v AND g.late "
+                 "SEMI JOIN fact h ON h.k = f.k AND h.v <> f.v") == 2);
 }
 
 TEST_CASE_METHOD(exists_rewrite_fixture,

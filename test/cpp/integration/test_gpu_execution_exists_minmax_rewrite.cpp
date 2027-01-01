@@ -16,6 +16,7 @@
 
 #include <catch.hpp>
 #include <duckdb.hpp>
+#include <utils/dynamic_filter_test_utils.hpp>
 #include <utils/gpu_execution_fixture.hpp>
 #include <utils/scoped_sirius_setting.hpp>
 
@@ -106,6 +107,38 @@ TEST_CASE_METHOD(ExistsMinmaxRewriteFixture,
     "AND NOT EXISTS (SELECT 1 FROM fact g WHERE g.k = f.k AND g.v <> f.v AND g.late) "
     "GROUP BY f.k",
     {{"2000", "1"}},
+    true);
+}
+
+TEST_CASE_METHOD(ExistsMinmaxRewriteFixture,
+                 "gpu_execution sibling subqueries that inner joins separate",
+                 "[integration][gpu_execution][exists_rewrite]")
+{
+  // Two rows for the answer 2000, which the join repeats, and one for its w.
+  run_ok("CREATE TABLE dim (id BIGINT, name VARCHAR, v INTEGER);");
+  run_ok(
+    "INSERT INTO dim VALUES (2000, 'a', 1), (2000, 'b', 2), (2001, 'c', 1), (1000, 'd', 1), "
+    "(1, 'e', 7), (NULL, 'f', NULL);");
+  run_ok("CHECKPOINT;");
+  // Without join reordering the ANTI join stays below the inner joins, and the SEMI join above.
+  sirius::test::disabled_optimizers_guard no_reorder{*con, "join_order"};
+  std::string const late = "FROM fact f ANTI JOIN fact g ON g.k = f.k AND g.v <> f.v AND g.late ";
+  std::string const semi = " SEMI JOIN fact h ON h.k = f.k AND h.v <> ";
+  compare_rewritten_and_not(
+    "SELECT f.k, a.name " + late + "JOIN dim a ON a.id = f.k" + semi + "f.v WHERE f.late",
+    {{"2000", "a"}, {"2000", "b"}},
+    true);
+  compare_rewritten_and_not("SELECT a.name, b.name " + late +
+                              "JOIN dim a ON a.id = f.k JOIN dim b ON b.id = f.w" + semi +
+                              "f.v WHERE f.late",
+                            {{"a", "e"}, {"b", "e"}},
+                            true);
+  // With `dim` on the left, DuckDB compares its `v`, equal to f.v, in the SEMI join.
+  compare_rewritten_and_not(
+    "SELECT f.k, a.name FROM dim a JOIN (fact f ANTI JOIN fact g ON "
+    "g.k = f.k AND g.v <> f.v AND g.late) ON a.v = f.v" +
+      semi + "f.v WHERE f.late",
+    {{"2000", "a"}, {"2000", "c"}, {"2000", "d"}},
     true);
 }
 

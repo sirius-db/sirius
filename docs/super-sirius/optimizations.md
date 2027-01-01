@@ -226,6 +226,8 @@ CTE rows = outer rows
 
 This is the shape DuckDB itself gives a correlated scalar aggregate. Columns that operators above read from the outer rows are read from the CTE scan instead.
 
+Inner joins may stand between the matched joins. For q21 over the SF30000 Parquet files on S3, DuckDB joins `supplier` above the ANTI join and below the SEMI join, while at SF10000 the two are adjacent. The lower SEMI or ANTI join moves above such an inner join, which keeps the same rows because it tests only columns that the inner join passes through. The inner joins then belong to the CTE's outer rows, and pass on the compared columns as well. An inner join whose conditions can throw, or are volatile, is not crossed: it would read rows that the SEMI or ANTI join removed before.
+
 `EXISTS ... t.x <> outer.x` holds exactly when `MIN(t.x) <> outer.x OR MAX(t.x) <> outer.x` over the rows with that key, with NULL comparisons never counting as different. For `IS DISTINCT FROM` the aggregate also records whether a NULL `t.x` was seen. For NOT EXISTS the filter keeps rows with no group and rows whose comparison is unknown. When some subqueries compare keys null-safely and others with `=`, the latter skip the NULL-key group through an `IS NOT NULL` predicate. A lone subquery is left alone: replacing its join with a `GROUP BY` over the same rows is rarely faster.
 
 SEMI/ANTI joins over a table pinned in GPU memory, with every column they read, are left unmerged unless they are estimated not to fit on the GPU. Each such join scans its subquery's table and hashes its rows. That beats the merged aggregate only when the scans are cheap and the rows fit: q21 at SF1000 on a GB300 runs in 0.475 s unmerged against 0.531 s merged with `lineitem` pinned in GPU memory, but 8.2 s against 6.5 s without the pin. On a 32 GB RTX 4500 reading from S3, merging wins at SF1000 (10.7 s against 11.7 s) and at SF3000, where the unmerged joins spill (271 s against 54 s). The size estimate is the largest subquery scan's base-table row count times its key and value widths, since DuckDB's estimates of the subqueries' filters can be several times too low. The budget is the smallest GPU's downgrade threshold (`downgrade_trigger_fraction` of its capacity).
@@ -233,6 +235,7 @@ SEMI/ANTI joins over a table pinned in GPU memory, with every column they read, 
 Because the merged plan reads one view fewer times than the original, `compare_read_views` (`src/transparent/read_view_registry.cpp`) accepts a candidate that reads an identical view fewer times, while still rejecting one that reads a new view, reads a view more often, or drops the only scan of a view.
 
 **Limits:**
+- The matched joins compare the same key column. DuckDB can replace a key by a column that an inner join makes equal to it; the joins then stay separate.
 - Exactly one key and one value correlation, on an `INTEGER`/`BIGINT` key. The value must be an integer, fixed-point, temporal or duration type.
 - Plans where DuckDB keeps the subquery as a MARK join over a CTE scan (filtered or nullable subqueries) are not matched.
 

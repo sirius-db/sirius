@@ -51,6 +51,7 @@
 #include <cudf/utilities/traits.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -88,6 +89,7 @@ ColumnBinding binding_of(Expression const& expression)
 /// The pieces of a correlated `EXISTS (... WHERE t.k = outer.k AND t.x <> outer.x)` as DuckDB
 /// decorrelated it. Either comparison may also be its null-safe form (`IS [NOT] DISTINCT FROM`).
 struct exists_match {
+  unique_ptr<LogicalOperator>* slot   = nullptr;  ///< What owns `join`
   duckdb::LogicalComparisonJoin* join = nullptr;  ///< The join of the outer rows and T, replaced
   std::size_t outer_child             = 0;        ///< Index of the outer rows among its children
   bool negated                        = false;    ///< NOT EXISTS
@@ -99,6 +101,8 @@ struct exists_match {
   LogicalType value_type;
   bool key_null_safe   = false;  ///< `IS NOT DISTINCT FROM` rather than `=`
   bool value_null_safe = false;  ///< `IS DISTINCT FROM` rather than `<>`
+  /// The inner joins between this join and the match it is nested in, lowest first
+  std::vector<duckdb::LogicalComparisonJoin*> inner_joins;
 };
 
 enum class correlation { key, value, other };
@@ -152,9 +156,10 @@ bool has_supported_types(exists_match const& match)
 /// A SEMI or ANTI join of the outer rows and T on exactly one key and one value comparison, as
 /// DuckDB's optimizer leaves a decorrelated EXISTS, or as a client writes it. Every check is
 /// structural; anything unexpected declines and leaves DuckDB's plan alone.
-std::optional<exists_match> match_exists(LogicalOperator& node)
+std::optional<exists_match> match_exists(unique_ptr<LogicalOperator>& slot)
 {
   using duckdb::JoinType;
+  auto& node = *slot;
   if (node.type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN || node.children.size() != 2) {
     return std::nullopt;
   }
@@ -168,6 +173,7 @@ std::optional<exists_match> match_exists(LogicalOperator& node)
     return std::nullopt;
   }
   exists_match match;
+  match.slot        = &slot;
   match.join        = &join;
   match.outer_child = type == JoinType::SEMI || type == JoinType::ANTI ? 0 : 1;
   match.negated     = type == JoinType::ANTI || type == JoinType::RIGHT_ANTI;
@@ -198,12 +204,10 @@ std::optional<exists_match> match_exists(LogicalOperator& node)
   return match;
 }
 
-/// Positions in @p outer's output of every column @p replaced emits. Null when it emits anything
-/// else.
-std::optional<duckdb::vector<ProjectionIndex>> output_map(LogicalOperator& replaced,
-                                                          LogicalOperator& outer)
+/// Positions in @p outer's output of every column of @p output. Null when it lacks one.
+std::optional<duckdb::vector<ProjectionIndex>> output_map(
+  duckdb::vector<ColumnBinding> const& output, LogicalOperator& outer)
 {
-  auto const output    = replaced.GetColumnBindings();
   auto const available = outer.GetColumnBindings();
   duckdb::vector<ProjectionIndex> map;
   for (auto const& binding : output) {
@@ -576,10 +580,71 @@ unique_ptr<Expression> move_onto(unique_ptr<Expression> expression,
   return expression;
 }
 
-/// Rewrite a chain of two or more matched joins (innermost first) over the same scan, one level
-/// nested in the next through its outer rows. Returns no node, consuming nothing, when the
-/// subqueries cannot share one scan, or when their table is pinned in GPU memory and their joins
-/// are estimated to fit in @p gpu_memory_budget bytes (0: unknown).
+/// An inner join that a SEMI or ANTI join below it can move above. That keeps the same rows, as the
+/// SEMI or ANTI join tests only columns the inner join passes through. The inner join then reads
+/// rows that it did not read before, so its conditions must not throw.
+bool can_move_above(LogicalOperator const& node)
+{
+  if (node.type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN) { return false; }
+  auto const& join = node.Cast<duckdb::LogicalComparisonJoin>();
+  return join.join_type == duckdb::JoinType::INNER &&
+         std::ranges::all_of(join.conditions, [](auto const& condition) {
+           return condition.IsComparison() && !condition.GetLHS().CanThrow() &&
+                  !condition.GetRHS().CanThrow() && !condition.GetLHS().IsVolatile() &&
+                  !condition.GetRHS().IsVolatile();
+         });
+}
+
+/// Take every matched join but the outermost out of the plan, each replaced by its own outer rows,
+/// so that the outermost's outer rows hold the inner joins alone. Those pass on what they did
+/// before, and the columns the matches compare. Returns the removed joins.
+std::vector<unique_ptr<LogicalOperator>> lift_out(std::vector<exists_match>& chain)
+{
+  duckdb::vector<ColumnBinding> compared;
+  std::vector<duckdb::LogicalComparisonJoin*> inner_joins;
+  for (auto const& match : chain) {
+    compared.push_back(match.outer_key);
+    compared.push_back(match.outer_value);
+    inner_joins.insert(inner_joins.end(), match.inner_joins.begin(), match.inner_joins.end());
+  }
+  // Projection maps are positions in a child's output, which changes below.
+  std::vector<std::array<duckdb::vector<ColumnBinding>, 2>> passed_on;
+  for (auto* join : inner_joins) {
+    passed_on.push_back({LogicalOperator::MapBindings(join->children[0]->GetColumnBindings(),
+                                                      join->left_projection_map),
+                         LogicalOperator::MapBindings(join->children[1]->GetColumnBindings(),
+                                                      join->right_projection_map)});
+  }
+  std::vector<unique_ptr<LogicalOperator>> removed;
+  for (std::size_t i = 0; i + 1 < chain.size(); ++i) {
+    auto& match = chain[i];
+    removed.push_back(std::move(*match.slot));
+    *match.slot = std::move(match.join->children[match.outer_child]);
+  }
+  auto const holds = [](auto const& bindings, ColumnBinding binding) {
+    return std::find(bindings.begin(), bindings.end(), binding) != bindings.end();
+  };
+  for (std::size_t i = 0; i < inner_joins.size(); ++i) {
+    auto& join = *inner_joins[i];
+    for (std::size_t side = 0; side < 2; ++side) {
+      auto const available = join.children[side]->GetColumnBindings();
+      duckdb::vector<ProjectionIndex> map;
+      for (std::size_t slot = 0; slot < available.size(); ++slot) {
+        if (holds(passed_on[i][side], available[slot]) || holds(compared, available[slot])) {
+          map.emplace_back(slot);
+        }
+      }
+      if (map.size() == available.size()) { map.clear(); }
+      (side == 0 ? join.left_projection_map : join.right_projection_map) = std::move(map);
+    }
+  }
+  return removed;
+}
+
+/// Rewrite a chain of two or more matched joins (innermost first) over the same scan, each nested
+/// in the next through its outer rows. Returns no node, consuming nothing, when the subqueries
+/// cannot share one scan, or when their table is pinned in GPU memory and their joins are
+/// estimated to fit in @p gpu_memory_budget bytes (0: unknown).
 rewritten rewrite_merged(duckdb::ClientContext& context,
                          duckdb::Binder& binder,
                          std::vector<exists_match>& chain,
@@ -592,8 +657,7 @@ rewritten rewrite_merged(duckdb::ClientContext& context,
     scans.push_back(std::move(*scan));
   }
 
-  // One source and one correlation key; every column a subquery reads comes from its own scan, and
-  // every outer value it compares is a column of the innermost outer rows.
+  // One source and one correlation key, and every column a subquery reads comes from its own scan.
   std::vector<ColumnBinding> t_keys, t_values;
   for (std::size_t i = 0; i < chain.size(); ++i) {
     auto const key   = see_through(scans[i].projections, chain[i].t_key);
@@ -603,11 +667,10 @@ rewritten rewrite_merged(duckdb::ClientContext& context,
     t_values.push_back(*value);
   }
   auto& innermost = chain.front();
-  auto& outer     = innermost.join->children[innermost.outer_child];
   auto& shared    = *scans.front().get;
   if (!reads_only(*column(innermost.key_type, t_keys[0]), shared)) { return {}; }
   auto const key_base    = *base_column(shared, t_keys[0].column_index);
-  auto const outer_names = outer->GetColumnBindings();
+  auto const outer_names = innermost.join->children[innermost.outer_child]->GetColumnBindings();
   if (std::find(outer_names.begin(), outer_names.end(), innermost.outer_key) == outer_names.end()) {
     return {};
   }
@@ -618,15 +681,11 @@ rewritten rewrite_merged(duckdb::ClientContext& context,
         !reads_only(*column(chain[i].key_type, t_keys[i]), get) ||
         base_column(get, t_keys[i].column_index) != key_base ||
         !reads_only(*column(chain[i].value_type, t_values[i]), get) ||
-        std::find(outer_names.begin(), outer_names.end(), chain[i].outer_value) ==
-          outer_names.end() ||
         !std::ranges::all_of(scans[i].predicates,
                              [&](auto const& predicate) { return reads_only(*predicate, get); })) {
       return {};
     }
   }
-  auto output = output_map(*chain.back().join, *outer);
-  if (!output) { return {}; }
   if (gpu_memory_budget > 0) {
     // The joins each scan their subquery's table and hash its rows. That beats the merged
     // aggregate only when those scans are cheap, from a pin in GPU memory, and the rows fit
@@ -682,6 +741,13 @@ rewritten rewrite_merged(duckdb::ClientContext& context,
     }
     subqueries.push_back(std::move(sub));
   }
+  auto const emitted = chain.back().join->GetColumnBindings();
+  auto const removed = lift_out(chain);
+  auto& outer        = chain.back().join->children[chain.back().outer_child];
+  auto output        = output_map(emitted, *outer);
+  if (!output) {
+    throw duckdb::InternalException("the rows of merged EXISTS subqueries lost a column");
+  }
   return build(context,
                binder,
                std::move(outer),
@@ -695,17 +761,34 @@ rewritten rewrite_merged(duckdb::ClientContext& context,
                chain.back().join->estimated_cardinality);
 }
 
-/// The longest chain of matched joins directly nested through their outer child, innermost
-/// first.
-std::vector<exists_match> match_chain(LogicalOperator& node)
+/// The longest chain of matched joins from @p slot down through their outer rows, innermost first.
+/// Inner joins may stand between them.
+std::vector<exists_match> match_chain(unique_ptr<LogicalOperator>& slot)
 {
   std::vector<exists_match> outermost_first;
-  auto* current = &node;
-  while (auto match = match_exists(*current)) {
-    outermost_first.push_back(*match);
-    current = match->join->children[match->outer_child].get();
+  std::vector<duckdb::LogicalComparisonJoin*> inner_joins;
+  auto* current = &slot;
+  while (current != nullptr) {
+    if (auto match = match_exists(*current)) {
+      match->inner_joins.assign(inner_joins.rbegin(), inner_joins.rend());
+      inner_joins.clear();
+      current = &match->join->children[match->outer_child];
+      outermost_first.push_back(std::move(*match));
+      continue;
+    }
+    if (outermost_first.empty() || !can_move_above(**current)) { break; }
+    // The matches compare one key, which comes from one side of the inner join.
+    auto& join = (*current)->Cast<duckdb::LogicalComparisonJoin>();
+    inner_joins.push_back(&join);
+    auto const side = std::ranges::find_if(join.children, [&](auto const& child) {
+      auto const columns = child->GetColumnBindings();
+      return std::find(columns.begin(), columns.end(), outermost_first.back().outer_key) !=
+             columns.end();
+    });
+    current         = side == join.children.end() ? nullptr : &*side;
   }
-  return {outermost_first.rbegin(), outermost_first.rend()};
+  std::ranges::reverse(outermost_first);
+  return outermost_first;
 }
 
 void rewrite_tree(duckdb::ClientContext& context,
@@ -717,7 +800,8 @@ void rewrite_tree(duckdb::ClientContext& context,
 {
   // Only sibling subqueries are rewritten: a lone one trades its join for a GROUP BY over the
   // same rows, which is rarely faster.
-  if (auto chain = match_chain(*slot); chain.size() >= 2) {
+  // Without its innermost subquery, a chain may still share one scan.
+  for (auto chain = match_chain(slot); chain.size() >= 2; chain.erase(chain.begin())) {
     if (auto merged = rewrite_merged(context, binder, chain, gpu_memory_budget); merged.node) {
       slot = std::move(merged.node);
       rewrites += chain.size();
