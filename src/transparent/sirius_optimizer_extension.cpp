@@ -536,8 +536,10 @@ void sirius_optimizer_hook(duckdb::OptimizerExtensionInput& input,
        plan_optimization_enabled(context, &sirius::operator_params::enable_exists_minmax_rewrite),
        &exists_rewrites,
        [&](plan_ptr& p) {
-         return sirius::planner::rewrite_correlated_inequality_exists(
-           context, input.optimizer.binder, p, gpu_memory_budget(context));
+         return sirius::planner::rewrite_self_joins_below_semi_joins(
+                  context, input.optimizer.binder, *p) +
+                sirius::planner::rewrite_correlated_inequality_exists(
+                  context, input.optimizer.binder, p, gpu_memory_budget(context));
        }},
       {"subquery aggregate reuse",
        plan_optimization_enabled(context,

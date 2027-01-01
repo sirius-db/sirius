@@ -73,8 +73,10 @@ std::size_t with_resolved_plan(Connection& con,
       plan = optimizer.Optimize(std::move(plan));
     }
     if (rewrite) {
-      rewrites = sirius::planner::rewrite_correlated_inequality_exists(
-        context, *planner.binder, plan, gpu_memory_budget);
+      rewrites =
+        sirius::planner::rewrite_self_joins_below_semi_joins(context, *planner.binder, *plan) +
+        sirius::planner::rewrite_correlated_inequality_exists(
+          context, *planner.binder, plan, gpu_memory_budget);
     }
     plan->ResolveOperatorTypes();
     duckdb::ColumnBindingResolver verifier(true);
@@ -133,6 +135,19 @@ struct exists_rewrite_fixture {
     REQUIRE(result != nullptr);
     REQUIRE_FALSE(result->HasError());
     rewrite_enabled = on;
+  }
+
+  /// The view `pfact`: `fact` as a Parquet file.
+  void export_fact()
+  {
+    auto const file = db_dir.file("fact.parquet");
+    for (std::string const& statement :
+         {"COPY fact TO '" + file + "' (FORMAT parquet)",
+          "CREATE VIEW pfact AS FROM read_parquet('" + file + "')"}) {
+      auto const result = con->Query(statement);
+      INFO(result->GetError());
+      REQUIRE_FALSE(result->HasError());
+    }
   }
 
   /// Subqueries the rewrite replaces in @p query's optimized plan, independent of the setting.
@@ -279,4 +294,65 @@ TEST_CASE_METHOD(exists_rewrite_fixture,
   REQUIRE_FALSE(pin->HasError());
   CHECK(rewrites(q21_shape_query, std::uint64_t{1} << 20) == 2);
   REQUIRE_FALSE(con->Query("CALL unpin_table('fact')")->HasError());
+}
+
+TEST_CASE_METHOD(exists_rewrite_fixture,
+                 "a self-join below a SEMI or ANTI join becomes one scan with a MIN/MAX per key",
+                 "[exists_rewrite][self_join_rewrite][plan]")
+{
+  // DuckDB has this rewrite for its own tables, but cannot tell that two Parquet scans are the
+  // same.
+  export_fact();
+  std::string const pairs = "pfact a, pfact b WHERE a.k = b.k AND a.v <> b.v";
+  for (std::string const& query :
+       {"SELECT id FROM dim WHERE id IN (SELECT a.k FROM " + pairs + ")",
+        "SELECT id FROM dim WHERE id IN (SELECT b.k FROM " + pairs + ")",
+        // The other side of the equality, and a further table on the key, as in TPC-DS q95.
+        "SELECT id FROM dim WHERE id IN (SELECT r.id FROM dim r, " + pairs + " AND r.id = a.k)",
+        "SELECT id FROM dim WHERE id IN (SELECT r.id FROM dim r, " + pairs + " AND r.id = b.k)",
+        // A filter on the key is one on both scans.
+        "SELECT id FROM dim WHERE id IN (SELECT a.k FROM " + pairs + " AND a.k > 5)",
+        "SELECT id FROM dim ANTI JOIN (SELECT a.k FROM " + pairs + ") s ON id = s.k"}) {
+    CAPTURE(query);
+    CHECK(rewrites(query) == 1);
+    set_flag(true);
+    auto const scans = collect(physical_plan(query).get(), T::GPU_SCAN).size();
+    set_flag(false);
+    CHECK(collect(physical_plan(query).get(), T::GPU_SCAN).size() == scans + 1);
+  }
+}
+
+TEST_CASE_METHOD(exists_rewrite_fixture,
+                 "a self-join whose rows or other columns are needed stays",
+                 "[exists_rewrite][self_join_rewrite][plan]")
+{
+  export_fact();
+  // Every pair counts without a SEMI or ANTI join above, and below an aggregate or a LIMIT.
+  CHECK(rewrites("SELECT a.k FROM pfact a, pfact b WHERE a.k = b.k AND a.v <> b.v") == 0);
+  CHECK(rewrites("SELECT id FROM dim WHERE id IN (SELECT count(*) FROM pfact a, pfact b "
+                 "WHERE a.k = b.k AND a.v <> b.v GROUP BY a.k)") == 0);
+  CHECK(rewrites("SELECT id FROM dim WHERE id IN (SELECT a.k FROM pfact a, pfact b "
+                 "WHERE a.k = b.k AND a.v <> b.v LIMIT 3)") == 0);
+  for (char const* condition : {"a.k = b.k",
+                                "a.k = b.k AND a.v < b.v",
+                                "a.k = b.k AND a.v <> b.w",
+                                "a.k = b.k AND a.v <> b.v AND a.w <> b.w",
+                                "a.k = b.k AND a.v <> b.v AND a.w = b.w",
+                                "a.k = b.k AND a.v <> b.v AND a.w > 3",
+                                "a.k = b.k AND a.v <> b.v AND b.late",
+                                "a.k = b.k AND a.x <> b.x",
+                                "a.k = b.k AND a.s <> b.s",
+                                "a.k = b.k AND a.w IS DISTINCT FROM b.w",
+                                "a.k IS NOT DISTINCT FROM b.k AND a.v <> b.v"}) {
+    CAPTURE(condition);
+    CHECK(rewrites(std::string("SELECT id FROM dim WHERE id IN (SELECT a.k FROM pfact a, pfact b "
+                               "WHERE ") +
+                   condition + ")") == 0);
+  }
+  // The value is read above the self-join.
+  CHECK(rewrites("SELECT id FROM dim WHERE id IN (SELECT a.v FROM pfact a, pfact b "
+                 "WHERE a.k = b.k AND a.v <> b.v)") == 0);
+  // Two tables.
+  CHECK(rewrites("SELECT id FROM dim WHERE id IN (SELECT a.k FROM pfact a, dim b "
+                 "WHERE a.k = b.id AND a.v <> b.tag)") == 0);
 }
