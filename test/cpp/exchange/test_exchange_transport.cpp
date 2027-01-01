@@ -1015,13 +1015,13 @@ TEST_CASE("a malformed notification from a peer fails the receiver", "[exchange]
   }
   SECTION("the frame count would wrap before landing")
   {
-    // Forge the envelope only. The compact encoder rejects an inconsistent layout.
+    // A slightly wider frame would fit. The negotiated 64 KiB width does not.
     auto const bytes = std::uint64_t{UINT32_MAX} * (64 * KiB) + 1;
     c.forge(protocol::frame{stream_key_of(stream, 1, 0),
                             0,
                             0,
                             0,
-                            64 * KiB,
+                            64 * KiB + 1,
                             1,
                             bytes,
                             {2, {}},
@@ -1461,6 +1461,21 @@ TEST_CASE("a staged envelope must name the exact frame in the sender's slice",
   CHECK_THROWS(protocol::check_staged(bytes, bytes.size() - 1, 2, 1, 4, 4, 256, 1024, 9));
   CHECK_THROWS(
     protocol::check_staged(protocol::encode(credit_message{{1}}), 100, 2, 1, 4, 4, 256, 1024, 9));
+}
+
+TEST_CASE("staging checks the total frame count at the negotiated width", "[exchange][protocol]")
+{
+  using namespace sirius::exchange;
+  constexpr auto limit = std::uint64_t{UINT32_MAX} * 256;
+  protocol::frame f{stream_key_of(5, 2, 1), 0, 1, 0, 256, 1, limit, {3, {}}, {}, {}};
+  auto check = [](std::string const& body) {
+    protocol::check_staged(body, body.size(), 2, 1, 0, 1, 256, 0, 256);
+  };
+  CHECK_NOTHROW(check(protocol::encode(f)));
+  // A larger width could make this the last short frame, but our peer uses 256.
+  ++f.stream_bytes;
+  auto const bytes = protocol::encode(f);
+  CHECK_THROWS_AS(check(bytes), sirius::invalid_input_exception);
 }
 
 TEST_CASE("staged ring offsets cannot wrap", "[exchange][protocol]")

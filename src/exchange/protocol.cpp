@@ -264,6 +264,7 @@ void check_staged(std::string_view body,
   // take_frame already bounds the sum. Check the byte extent before multiplying.
   require(frame_size && f.recv_frame + f.frames <= UINT64_MAX / frame_size,
           "invalid staged ring extent");
+  require((f.stream_bytes - 1) / frame_size < UINT32_MAX, "batch frame count out of range");
   require(
     f.recv_frame >= first && f.frames <= count && f.recv_frame - first <= count - f.frames &&
       f.recv_frame * frame_size == offset && f.bytes == bytes &&
