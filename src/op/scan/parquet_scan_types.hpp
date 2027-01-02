@@ -142,6 +142,8 @@ class parquet_ingestible_table_info : public ingestible_table_info {
   duckdb::vector<std::string> names;
   duckdb::unique_ptr<duckdb::TableFilterSet> table_filters;
   duckdb::vector<duckdb::HivePartitioningIndex> partition_indices;
+  /// Schema indices of the columns bound as SQLNULL. Every file must mark them as always NULL.
+  std::vector<std::size_t> always_null_primary_indices;
   std::vector<bound_virtual_column> virtual_columns;
   /// Sirius-side dynamic join filters published by a build-side hash join. Null when none are
   /// wired. The ingestible uses AST-capable filters for row-group pruning; the downstream

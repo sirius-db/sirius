@@ -282,6 +282,11 @@ owning_table_view assemble_scan_output(scan_plan const& plan,
       }
     } else {
       auto const& pcol = plan.partition_columns.at(entry.idx);
+      if (pcol.always_null) {
+        cudf::string_scalar const null{"", false, stream};
+        out_cols.push_back(cudf::make_column_from_scalar(null, num_rows, stream, mr));
+        continue;
+      }
       auto const& pval = partition_values.at(entry.idx);
       // Hive path segments are URL-encoded (DuckDB's own partitioned writer emits
       // e.g. col=a%20b for the value "a b"); decode once before the cast to match
@@ -341,7 +346,8 @@ scan_plan build_scan_plan(duckdb::vector<duckdb::ColumnIndex> const& column_ids,
                           duckdb::vector<duckdb::HivePartitioningIndex> const& partition_indices,
                           std::vector<bound_virtual_column> const& virtual_columns,
                           bool allow_metadata_only,
-                          std::span<std::size_t const> delete_key_primary_indices)
+                          std::span<std::size_t const> delete_key_primary_indices,
+                          std::span<std::size_t const> always_null_primary_indices)
 {
   scan_plan plan;
   std::unordered_set<std::size_t> const delete_keys(delete_key_primary_indices.begin(),
@@ -353,13 +359,16 @@ scan_plan build_scan_plan(duckdb::vector<duckdb::ColumnIndex> const& column_ids,
   for (auto const& hpi : partition_indices) {
     plan.partition_primary_indices.insert(hpi.index);
   }
+  std::unordered_set<std::size_t> const always_null(always_null_primary_indices.begin(),
+                                                    always_null_primary_indices.end());
+  plan.partition_primary_indices.insert(always_null.begin(), always_null.end());
 
   // First mark every shape that may need a by-name reader projection:
   // explicit projection, hive partitions, or a pruned/reordered column_ids
   // subset. After the walk below, we clear this again for scans with no real
   // parquet data columns.
   plan.needs_reader_projection =
-    !projection_ids.empty() || !partition_indices.empty() ||
+    !projection_ids.empty() || !plan.partition_primary_indices.empty() ||
     (!names.empty() && column_ids_need_reader_projection(column_ids, names.size()));
 
   std::unordered_map<duckdb::column_t, bound_virtual_column const*> virtual_by_id;
@@ -446,8 +455,11 @@ scan_plan build_scan_plan(duckdb::vector<duckdb::ColumnIndex> const& column_ids,
       auto [it, inserted] =
         primary_to_partition.emplace(primary_idx, plan.partition_columns.size());
       if (inserted) {
-        plan.partition_columns.push_back(scan_plan::partition_column{
-          primary_idx, names.at(primary_idx), returned_types.at(primary_idx)});
+        plan.partition_columns.push_back(
+          scan_plan::partition_column{primary_idx,
+                                      names.at(primary_idx),
+                                      returned_types.at(primary_idx),
+                                      always_null.contains(primary_idx)});
       }
       output_requests.push_back({output_request::kind::PARTITION, primary_idx});
     } else {

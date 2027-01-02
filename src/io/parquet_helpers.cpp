@@ -203,6 +203,8 @@ duckdb::LogicalType leaf_to_duckdb_type(pq::SchemaElement const& el,
       }
     }
     if (el.type == pq::Type::INT96) return duckdb::LogicalType::TIMESTAMP_NS;
+  } else if (el.logical_type && el.logical_type->type == pq::LogicalType::UNKNOWN) {
+    return duckdb::LogicalType::SQLNULL;  // always NULL, as DuckDB binds it
   }
   if (is_decimal(el)) { return map_decimal(el); }
   switch (el.type) {

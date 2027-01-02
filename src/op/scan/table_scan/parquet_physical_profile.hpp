@@ -85,6 +85,11 @@ physical_profile_result check_declared_parquet_schema(
 physical_profile_result check_parquet_read_names(cudf::io::parquet::FileMetaData const&,
                                                  std::span<std::string const> names);
 
+// Refuses a file unless its one root field called @p name is marked as always NULL (logical type
+// UNKNOWN). DuckDB binds such a column as SQLNULL from one file, and another file can hold values.
+physical_profile_result check_always_null_column(cudf::io::parquet::FileMetaData const&,
+                                                 std::string const& name);
+
 struct iceberg_table_schema {
   struct field {
     std::string name;

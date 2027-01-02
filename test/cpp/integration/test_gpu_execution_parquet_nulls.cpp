@@ -33,6 +33,8 @@
 //                                 | NULL prefix then valid suffix
 //   ParquetFlbaDecimalNullFixture | FIXED_LEN_BYTE_ARRAY decimal with nulls
 //                                 | (reader-side filter pushdown disabled)
+//   ParquetUntypedNullFixture     | column stored without a type (logical type
+//                                 | UNKNOWN), which DuckDB binds as "NULL"
 //
 // The three parquet decimal widths are all covered: precision <= 9 -> INT32,
 // <= 18 -> INT64, > 18 -> FIXED_LEN_BYTE_ARRAY. Precision <= 4 is deliberately
@@ -1084,4 +1086,122 @@ TEST_CASE_METHOD(ParquetFlbaDecimalNullFixture,
 {
   compare_gpu_vs_cpu("SELECT big_dec FROM " + scan_);
   compare_gpu_vs_cpu("SELECT n_big_dec FROM " + scan_);
+}
+
+// ===========================================================================
+// Tests: a column stored without a type, which can only hold NULLs
+// ===========================================================================
+
+namespace {
+
+class ParquetUntypedNullFixture : public sirius::test::GpuExecutionFixture {
+ public:
+  ParquetUntypedNullFixture()
+  {
+    write("untyped", "NULL");
+    write("untyped_too", "NULL");
+    write("strings", "'v' || i");
+    write("null_strings", "NULL::VARCHAR");
+    write("integers", "i::INTEGER");
+    write("times", "TIME '01:02:03'");
+    pq_.assert_physical_type(pq_.path("untyped.parquet"), "n", "INT32");
+  }
+
+ protected:
+  /// A file of 3000 rows with the columns id, g and n, where n is @p value.
+  void write(std::string const& name, std::string const& value)
+  {
+    pq_.write("COPY (SELECT i::INTEGER AS id, (i % 5)::INTEGER AS g, " + value +
+              " AS n FROM range(3000) t(i)) TO " + sql_literal(pq_.path(name + ".parquet")) +
+              " (FORMAT PARQUET)");
+  }
+
+  std::string files(std::vector<std::string> const& names) const
+  {
+    std::string list;
+    for (auto const& name : names) {
+      list += (list.empty() ? "" : ", ") + sql_literal(pq_.path(name + ".parquet"));
+    }
+    return "read_parquet([" + list + "])";
+  }
+
+  ParquetFileGuard pq_{"parquet_untyped_null"};
+  std::string const scan_ = files({"untyped", "untyped_too"});
+};
+
+}  // namespace
+
+TEST_CASE_METHOD(ParquetUntypedNullFixture,
+                 "parquet nulls — untyped column runs through every operator",
+                 "[integration][gpu_execution][scan][nulls][parquet][untyped]")
+{
+  // The comparison includes the result type, which stays DuckDB's "NULL".
+  compare_gpu_vs_cpu("SELECT id, n FROM " + scan_);
+  compare_gpu_vs_cpu("SELECT n FROM " + scan_);
+  compare_gpu_vs_cpu("SELECT * FROM " + scan_ + " WHERE id < 10");
+  compare_gpu_vs_cpu("SELECT g, n, count(*), count(n), sum(id) FROM " + scan_ + " GROUP BY g, n");
+  compare_gpu_vs_cpu("SELECT DISTINCT n FROM " + scan_);
+  compare_gpu_vs_cpu("SELECT a.id, a.n, b.n FROM " + scan_ + " a JOIN " + scan_ +
+                     " b ON a.id = b.id WHERE b.g = 1");
+  compare_gpu_vs_cpu("SELECT a.id, b.n FROM " + scan_ + " a LEFT JOIN (SELECT * FROM " + scan_ +
+                     " WHERE g = 1) b ON a.id = b.id");
+  compare_gpu_vs_cpu("SELECT id, n FROM " + scan_ + " WHERE g = 1 UNION ALL SELECT g, n FROM " +
+                     scan_ + " WHERE g = 2");
+  compare_gpu_vs_cpu("SELECT g, n FROM " + scan_ + " UNION SELECT g + 1, n FROM " + scan_);
+  compare_gpu_vs_cpu_ordered("SELECT n, id FROM " + files({"untyped"}) +
+                             " ORDER BY n NULLS FIRST, id DESC LIMIT 20");
+  compare_gpu_vs_cpu_ordered("SELECT id, n FROM " + files({"untyped"}) + " ORDER BY n, id");
+  compare_gpu_vs_cpu("WITH c AS MATERIALIZED (SELECT g, n, sum(id) AS s FROM " + scan_ +
+                     " GROUP BY g, n) SELECT a.g, a.n, b.s FROM c a JOIN c b ON a.g = b.g");
+}
+
+TEST_CASE_METHOD(ParquetUntypedNullFixture,
+                 "parquet nulls — untyped column inside expressions",
+                 "[integration][gpu_execution][scan][nulls][parquet][untyped]")
+{
+  compare_gpu_vs_cpu("SELECT id, n IS NULL FROM " + scan_);
+  compare_gpu_vs_cpu(
+    "SELECT count(*) FROM " + scan_ + " a JOIN " + scan_ +
+    " b ON a.g = b.g AND a.n IS NOT DISTINCT FROM b.n WHERE a.id < 9 AND b.id < 9");
+}
+
+TEST_CASE_METHOD(ParquetUntypedNullFixture,
+                 "parquet nulls — a pinned table does not hold its untyped column",
+                 "[integration][gpu_execution][scan][nulls][parquet][untyped]")
+{
+  auto const file = sql_literal(pq_.path("untyped.parquet"));
+  run_ok("CALL pin_table(" + file + ", tier := 'gpu', name := 'untyped_pin')");
+  compare_gpu_vs_cpu("SELECT id, g FROM " + files({"untyped"}));
+  compare_gpu_vs_cpu("SELECT id, n, g FROM " + files({"untyped"}));
+  compare_gpu_vs_cpu("SELECT g, n, count(*), sum(id) FROM " + files({"untyped"}) +
+                     " GROUP BY g, n");
+  run_ok("CALL unpin_table('untyped_pin')");
+  CHECK(
+    query_error("CALL pin_table(" + file + ", tier := 'gpu', name := 'untyped_pin', cols := ['n'])")
+      .find("always NULL") != std::string::npos);
+}
+
+TEST_CASE_METHOD(ParquetUntypedNullFixture,
+                 "parquet nulls — a file with another type is not read as untyped",
+                 "[integration][gpu_execution][scan][nulls][parquet][untyped]")
+{
+  // DuckDB binds the first file. It fails on a value it cannot cast to "NULL", so a file that
+  // holds values must never read as NULLs.
+  for (auto const& other : {"strings", "integers", "times"}) {
+    expect_error_matches_cpu("SELECT id, n FROM " + files({"untyped", other}),
+                             sirius::test::execution_path::cpu_replay);
+  }
+  expect_runtime_fallback_matches_cpu("SELECT id, n FROM " + files({"untyped", "null_strings"}));
+}
+
+TEST_CASE_METHOD(ParquetUntypedNullFixture,
+                 "parquet nulls — other untyped NULLs and unsupported types stay on the CPU",
+                 "[integration][gpu_execution][scan][nulls][parquet][untyped]")
+{
+  expect_plan_fallback_matches_cpu("SELECT id, n FROM " + files({"times"}));
+  expect_plan_fallback_matches_cpu("SELECT id, n FROM " + scan_ + " WHERE n IS NULL");
+  expect_plan_fallback_matches_cpu("SELECT max(n) FROM " + scan_);
+  expect_plan_fallback_matches_cpu("SELECT id, CAST(n AS VARCHAR) FROM " + scan_);
+  expect_plan_fallback_matches_cpu("SELECT a.id, v.x FROM " + scan_ +
+                                   " a JOIN (VALUES (1, NULL), (2, NULL)) v(k, x) ON a.id = v.k");
 }

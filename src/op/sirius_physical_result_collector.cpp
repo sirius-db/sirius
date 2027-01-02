@@ -57,6 +57,11 @@ sirius_physical_result_collector::sirius_physical_result_collector(
     names(statement->prepared->names)
 {
   this->types = sirius::from_duckdb_vec(statement->prepared->types);
+  // A result column of type "NULL" arrives as the plan types it (type_untyped_parquet_columns), and
+  // the chunk reader casts it to the result type.
+  for (std::size_t i = 0; i < this->types.size(); ++i) {
+    if (this->types[i].id() == sirius::type_id::SQLNULL) { this->types[i] = plan.types.at(i); }
+  }
   // Full DuckDB types incl. nested children — sirius::logical_type cannot
   // represent them.
   this->result_column_types = statement->prepared->types;
