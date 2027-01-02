@@ -285,6 +285,12 @@ if [ -n "${SIRIUS_WORKER_LOG_ROOT:-}" ]; then
 fi
 # A worker killed together with its launcher leaves its mirrors too.
 remove_dead_mirrors ''
+# SIRIUS_GDS=1 (set it with scan_manager.backend: gds): give the worker a cuFile configuration
+# that cannot fall back to POSIX reads, with its log in the worker's node-local folder.
+if [ "${SIRIUS_GDS:-0}" = 1 ]; then
+  CUFILE_ENV_PATH_JSON=$("$here/gds/cufile_json.sh" "$dir/cufile") || exit 1
+  export CUFILE_ENV_PATH_JSON
+fi
 trap stop TERM INT
 backoff=1
 first=1
@@ -308,6 +314,12 @@ while :; do
   if [ "$rc" -eq 0 ]; then
     backoff=1
     continue
+  fi
+  # 70: the GDS backend gave up on a cuFile read that never returned. A new worker would read from
+  # the same filesystem that just stopped answering, so it stays down.
+  if [ "$rc" -eq 70 ]; then
+    echo "worker exited with 70 (GDS read stalled); not starting it again" >&2
+    exit 70
   fi
   echo "worker exited with $rc; starting it again in ${backoff}s" >&2
   # In the background, so that the TERM trap runs at once, not after the sleep.
