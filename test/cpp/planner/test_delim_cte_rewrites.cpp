@@ -338,6 +338,134 @@ TEST_CASE_METHOD(delim_rewrites_fixture,
   CHECK(after.sales_scans == before.sales_scans);
 }
 
+TEST_CASE_METHOD(
+  delim_rewrites_fixture,
+  "delim rewrites - an EXISTS whose condition differs in an ambiguous constant is kept",
+  "[delim_cte_rewrites][plan]")
+{
+  // The rule runs before DuckDB's optimizer folds `'-0.0'::DOUBLE` into a constant, so the
+  // divisors are written as literals that bind to DOUBLE constants directly.
+  auto const by_divisor = [](std::string const& divisor) {
+    return rows("sales sa, customers c, suppliers s",
+                "c.c_nk = s.s_nk",
+                "s.s_nk = n.nk",
+                " AND sa.amount / " + divisor + " > 0");
+  };
+  auto const twin = [&](std::string const& subquery_divisor, std::string const& exists_divisor) {
+    return twin_query("(SELECT sum(sa.amount)" + by_divisor(subquery_divisor) + ")",
+                      "EXISTS (SELECT 1" + by_divisor(exists_divisor) + ")");
+  };
+
+  auto const check_kept = [&](std::string const& subquery_divisor,
+                              std::string const& exists_divisor) {
+    auto const sql    = twin(subquery_divisor, exists_divisor);
+    auto const before = bound(*con, sql, {});
+    auto const after  = bound(*con, sql, {.exists = true});
+    INFO(after.text);
+    CHECK(after.exists_answered == 0);
+    CHECK(after.mark_joins == before.mark_joins);
+    CHECK(after.sales_scans == before.sales_scans);
+  };
+
+  // Control: the same unambiguous condition on both sides (`> 0` binds a directly compared 0.0).
+  auto const same = bound(*con, twin("2e0", "2e0"), {.exists = true});
+  INFO(same.text);
+  CHECK(same.exists_answered == 1);
+
+  // Positive 0.0 outside a direct comparison is declined too.
+  check_kept("0e0", "0e0");
+
+  // DuckDB's expression equality treats 0.0 and -0.0 as equal, yet dividing by them gives
+  // infinities of opposite sign.
+  check_kept("0e0", "-0e0");
+}
+
+TEST_CASE_METHOD(
+  delim_rewrites_fixture,
+  "delim rewrites - preserved float-zero and nested-float-NULL guards keep EXISTS across "
+  "struct field case and reordered throwing OR terms",
+  "[delim_cte_rewrites][plan]")
+{
+  auto const with_predicate = [](std::string const& predicate) {
+    return rows("sales sa, customers c, suppliers s",
+                "c.c_nk = s.s_nk",
+                "s.s_nk = n.nk",
+                " AND " + predicate);
+  };
+  auto const check_exists_kept = [&](std::string const& sql) {
+    auto const after = bound(*con, sql, {.exists = true});
+    INFO(after.text);
+    CHECK(after.exists_answered == 0);
+    CHECK(after.mark_joins == 1);
+    CHECK(after.sales_scans == 2);
+
+    auto const opt = optimized(*con, sql);
+    INFO(opt.text);
+    CHECK(opt.mark_joins == 1);
+  };
+
+  SECTION("struct_pack field casing preserved by cast to VARCHAR")
+  {
+    auto const pred = [](std::string const& field) {
+      return "contains(CASE WHEN sa.amount + 0e0 > 0 THEN {'" + field +
+             "':1}::VARCHAR ELSE '' END, 'A')";
+    };
+    auto const sql = twin_query("(SELECT sum(sa.amount)" + with_predicate(pred("A")) + ")",
+                                "EXISTS (SELECT 1" + with_predicate(pred("a")) + ")");
+    check_exists_kept(sql);
+
+    auto result = con->Query(sql);
+    REQUIRE_FALSE(result->HasError());
+    CHECK(result->RowCount() == 0);
+  }
+
+  SECTION("swapped comparison with positive zero and struct_pack field casing")
+  {
+    auto const sql = twin_query(
+      "(SELECT sum(sa.amount)" + with_predicate("strpos({'A':sa.amount}::VARCHAR, 'A') > 0e0") +
+        ")",
+      "EXISTS (SELECT 1" + with_predicate("0e0 < strpos({'a':sa.amount}::VARCHAR, 'A')") + ")");
+    check_exists_kept(sql);
+
+    auto result = con->Query(sql);
+    REQUIRE_FALSE(result->HasError());
+    CHECK(result->RowCount() == 0);
+  }
+
+  SECTION("reordered OR terms where the cast-first branch throws")
+  {
+    std::string const guard = "sa.s_ck + 0e0 > 127";
+    std::string const cast  = "CAST(sa.s_ck AS TINYINT) > sa.amount";
+    auto const sql =
+      twin_query("(SELECT sum(sa.amount)" + with_predicate("(" + guard + " OR " + cast + ")") + ")",
+                 "EXISTS (SELECT 1" + with_predicate("(" + cast + " OR " + guard + ")") + ")");
+    check_exists_kept(sql);
+
+    auto result = con->Query(sql);
+    REQUIRE(result->HasError());
+    INFO(result->GetError());
+    REQUIRE(result->GetErrorType() == ExceptionType::CONVERSION);
+  }
+
+  SECTION("reordered throwing OR terms guarded by a nested floating-point NULL")
+  {
+    auto set_var = con->Query("SET VARIABLE z = NULL::DOUBLE[]");
+    REQUIRE_FALSE(set_var->HasError());
+
+    std::string const guard = "IF(getvariable('z') IS NULL, sa.s_ck, 0) > 127";
+    std::string const cast  = "CAST(sa.s_ck AS TINYINT) > sa.amount";
+    auto const sql =
+      twin_query("(SELECT sum(sa.amount)" + with_predicate("(" + guard + " OR " + cast + ")") + ")",
+                 "EXISTS (SELECT 1" + with_predicate("(" + cast + " OR " + guard + ")") + ")");
+    check_exists_kept(sql);
+
+    auto result = con->Query(sql);
+    REQUIRE(result->HasError());
+    INFO(result->GetError());
+    REQUIRE(result->GetErrorType() == ExceptionType::CONVERSION);
+  }
+}
+
 TEST_CASE_METHOD(delim_rewrites_fixture,
                  "delim rewrites - an outer side without a row estimate keeps its EXISTS",
                  "[delim_cte_rewrites][plan]")
