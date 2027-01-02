@@ -16,10 +16,13 @@
 
 #include "catch.hpp"
 #include "data/data_repository_manager_registry.hpp"
+#include "data/gpu_batch_handoff.hpp"
 #include "downgrade/downgrade_executor.hpp"
 #include "exec/query_lifecycle_registry.hpp"
+#include "op/sirius_physical_arrow_result_collector.hpp"
 #include "op/sirius_physical_operator.hpp"
 #include "operator/operator_test_utils.hpp"
+#include "output/arrow_result_state.hpp"
 #include "query_id.hpp"
 #include "utils/sirius_test_env.hpp"
 #include "utils/test_physical_operator.hpp"
@@ -165,7 +168,7 @@ TEST_CASE("prepare locks a batch in place when the input does not materialize on
     std::vector<cucascade::read_only_data_batch> transient;
     auto const view = input.read_only_batch_view(transient);
     REQUIRE(view.size() == 1);
-    CHECK(view.data() == transient.data());
+    CHECK(&view.front() == transient.data());
     CHECK(batch->get_read_only_count() == 1);
   }
   REQUIRE(batch->get_read_only_count() == 0);
@@ -375,4 +378,126 @@ TEST_CASE("a row-preserving replacement keeps the materialize flag", "[input_res
     REQUIRE(replaced->get_type() == operator_data_type::PARTITIONED);
     REQUIRE_FALSE(replaced->materializes_on_gpu());
   }
+}
+
+TEST_CASE("Only dense payloads may retain readers across forwarding",
+          "[input_residency_policy][reader_forward]")
+{
+  tiered_memory_fixture f;
+  REQUIRE(f.setup());
+  rmm::cuda_stream stream;
+  auto a = f.make_gpu_batch(stream), b = f.make_gpu_batch(stream);
+  REQUIRE(a->get_batch_id() != b->get_batch_id());
+  for (std::size_t gap : {0, 1}) {
+    auto handles = std::vector{a, b};
+    handles.insert(handles.begin() + gap, nullptr);
+    pipelineable_operator_data sparse(handles);
+    std::size_t seen = 0;
+    sparse.visit_readers([&](std::size_t i, auto const& ro) {
+      CHECK(i == (seen < gap ? seen : seen + 1));
+      CHECK(ro.get_batch_id() == handles.at(i)->get_batch_id());
+      ++seen;
+      return true;
+    });
+    CHECK(seen == 2);
+    CHECK_THROWS_AS(sparse.forward_with_read_only_locks(7), std::invalid_argument);
+    CHECK_THROWS_AS(sparse.forward_with_read_only_locks({b}, 7), std::invalid_argument);
+    pipelineable_operator_data dense({a, b});
+    CHECK_THROWS_AS(dense.forward_with_read_only_locks(handles, 7), std::invalid_argument);
+    CHECK(a->get_read_only_count() == 0);
+    CHECK(b->get_read_only_count() == 0);
+  }
+}
+
+TEST_CASE("Forwarding shares only matching batches and seal borrows the actual lock",
+          "[input_residency_policy][reader_forward]")
+{
+  tiered_memory_fixture f;
+  REQUIRE(f.setup());
+  rmm::cuda_stream stream;
+  auto a = f.make_gpu_batch(stream), b = f.make_gpu_batch(stream), c = f.make_gpu_batch(stream);
+  pipelineable_operator_data input({a, b});
+  input.prepare_for_processing(f.gpu0, stream);
+  {
+    // A new output may reorder, omit or replace input batches. Check while
+    // the readers are live: a recursive acquisition also ends at zero.
+    pipelineable_operator_data output({b, c});
+    pipelineable_operator_data::readers transient;
+    auto const& alias = output.read_output_batch(0, &input, transient);
+    CHECK(transient.empty());
+    CHECK(b->get_read_only_count() == 1);
+    CHECK(alias.get_batch_id() == b->get_batch_id());
+    CHECK(output.read_output_batch(1, &input, transient).get_batch_id() == c->get_batch_id());
+    CHECK(transient.size() == 1);
+  }
+  auto full = input.forward_with_read_only_locks(7);
+  {
+    pipelineable_operator_data::readers transient;
+    auto const& original = input.read_output_batch(0, nullptr, transient);
+    CHECK(&full->read_output_batch(0, &input, transient) == &original);
+    CHECK(transient.empty());
+    // Row identity survives deferred restoration. It must never be used
+    // to borrow a lock on the old allocation for the replacement table.
+    auto copy = sirius::gpu_handoff::copy_for_exchange(original, *f.gpu0, stream, {});
+    stream.synchronize();
+    auto restored = input.with_batches_preserving_rows({copy, b});
+    CHECK(restored->original_batch_ids() == input.original_batch_ids());
+    CHECK(restored->read_output_batch(0, &input, transient).get_batch_id() == copy->get_batch_id());
+    CHECK(transient.size() == 1);
+  }
+  auto reordered = full->forward_with_read_only_locks({b, c, a}, 9);
+  full.reset();
+  input.remove_read_only_lock();
+  pipelineable_operator_data idle(reordered->get_data_batches());
+  pipelineable_operator_data::readers transient;
+  auto const view = reordered->read_only_batch_view(transient);
+  REQUIRE(view.size() == 3);
+  std::size_t i = 0;
+  reordered->for_each_reader([&](auto const& ro) {
+    auto const& batch = idle.get_data_batches().at(i);
+    CHECK(batch->get_read_only_count() == 1);
+    CHECK(ro.get_batch_id() == batch->get_batch_id());
+    CHECK(&view[i] == &ro);
+    CHECK(&reordered->read_output_batch(i, &idle, transient) == &ro);
+    ++i;
+  });
+  CHECK(i == 3);
+  CHECK(transient.empty());
+  auto pin = reordered->share_prepared_reader(0);
+  reordered.reset();
+  CHECK(a->get_read_only_count() == 0);
+  CHECK(c->get_read_only_count() == 0);
+  CHECK(b->get_read_only_count() == 1);
+  pin.reset();
+  CHECK(b->get_read_only_count() == 0);
+}
+
+TEST_CASE("Arrow export borrows the reader retained by the forwarded output",
+          "[input_residency_policy][reader_forward][arrow_forward]")
+{
+  tiered_memory_fixture f;
+  REQUIRE(f.setup());
+  rmm::cuda_stream stream;
+  auto batch = f.make_gpu_batch(stream);
+  pipelineable_operator_data input({batch});
+  input.prepare_for_processing(f.gpu0, stream);
+  auto result       = std::make_shared<sirius::output::arrow_result_state>();
+  unsigned observed = 0;
+  sirius_physical_arrow_result_collector collector(
+    duckdb::make_uniq<test_physical_operator>(),
+    result,
+    [&](auto const& reader, auto, auto) {
+      ++observed;
+      CHECK(reader.get_batch_id() == batch->get_batch_id());
+      CHECK(batch->get_read_only_count() == 1);
+    },
+    {});
+  auto forwarded = collector.execute(input, stream);
+  CHECK(batch->get_read_only_count() == 1);
+  input.remove_read_only_lock();
+  collector.sink(*forwarded, stream);
+  CHECK(observed == 1);
+  CHECK(result->batches.size() == 1);
+  forwarded.reset();
+  CHECK(batch->get_read_only_count() == 0);
 }

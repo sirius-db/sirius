@@ -80,8 +80,9 @@ struct exchange_spec {
  * @brief Sends its pipeline's output to the receiving workers of an exchange.
  *
  * Each batch is split by the spec and each slice sent to its worker; this worker's own slice is
- * handed over without a copy. When the pipeline finishes, every worker that may receive is told the
- * stream has ended: all workers, or for a gather only the target.
+ * handed over without a copy when already owned. Borrowed input is copied once. When the pipeline
+ * finishes, every worker that may receive is told the stream has ended: all workers, or for a
+ * gather only the target.
  *
  * Under an EXCHANGE_SOURCE it ends the producer pipeline and feeds the source's dependency
  * port. At the root of a separate sender plan it ends that execution, not the transport.
@@ -129,6 +130,7 @@ class sirius_physical_exchange_sink : public sirius_physical_operator {
   [[nodiscard]] MemoryBarrierType input_barrier_for(
     sirius_physical_operator const& producer) const override;
 
+  /// Returns only owned batches. Keep input alive until the task stream completes.
   /// Splits each batch into its workers' slices, as routed_operator_data. Done here rather than in
   /// sink(): an OOM here reschedules the task, while one in sink() fails the query, since sink()
   /// may already have sent earlier slices.
@@ -154,7 +156,8 @@ class sirius_physical_exchange_sink : public sirius_physical_operator {
   void on_finalize_operator() override;
 
  private:
-  /// The slices of @p batch, one per worker; empty for a worker that gets none of it.
+  /// Given a nonempty batch, return one slot per worker. A null slot means
+  /// no rows. A non-null slot owns rows and may reuse the locked input.
   std::vector<std::shared_ptr<cucascade::data_batch>> route(
     cucascade::read_only_data_batch const& batch,
     std::shared_ptr<cucascade::data_batch> const& handle,

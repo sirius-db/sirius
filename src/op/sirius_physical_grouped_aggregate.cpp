@@ -196,8 +196,9 @@ std::unique_ptr<operator_data> sirius_physical_grouped_aggregate::execute(
   const operator_data& input_data, ::cuda::stream_ref stream)
 {
   nvtx_scoped_range nvtx_range{"sirius_physical_grouped_aggregate::execute"};
-  auto& input               = dynamic_cast<const pipelineable_operator_data&>(input_data);
-  const auto& input_batches = input.get_read_only_batches();
+  auto& input = dynamic_cast<const pipelineable_operator_data&>(input_data);
+  pipelineable_operator_data::readers transient;
+  auto const input_batches = input.read_only_batch_view(transient);
   std::vector<std::shared_ptr<::cucascade::data_batch>> results;
   auto const carried = make_carried_block_layout(aggregate_slots);
   for (auto const& input_batch : input_batches) {

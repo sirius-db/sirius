@@ -23,6 +23,7 @@
 #include "log/logging.hpp"
 #include "op/scan/iceberg_gpu_ingestible.hpp"  // IWYU pragma: keep
 #include "op/scan/scan_utils.hpp"
+#include "op/view_reader.hpp"
 #include "sirius_config.hpp"
 #include "telemetry/nvtx.hpp"
 
@@ -116,8 +117,8 @@ std::unique_ptr<operator_data> sirius_physical_table_scan::execute(const operato
                                                                    ::cuda::stream_ref stream)
 {
   nvtx_scoped_range nvtx_range{"sirius_physical_table_scan::execute"};
-  auto& input = dynamic_cast<const pipelineable_operator_data&>(input_data);
-  std::vector<std::shared_ptr<cucascade::data_batch>> input_batches = input.get_data_batches();
+  auto& input               = dynamic_cast<const pipelineable_operator_data&>(input_data);
+  auto const& input_batches = input.get_data_batches();
 
   // Passthrough inputs arrive with filter and projection already applied upstream, in
   // batches small enough that concatenation is not needed.
@@ -128,15 +129,12 @@ std::unique_ptr<operator_data> sirius_physical_table_scan::execute(const operato
 
   if (input_batches.empty()) { return std::make_unique<pipelineable_operator_data>(); }
 
+  pipelineable_operator_data::readers transient;
+  auto const ro_input_batches = input.read_only_batch_view(transient);
+  if (input_batches.size() != ro_input_batches.size())
+    throw std::invalid_argument("TABLE_SCAN requires non-null batches");
   std::shared_ptr<cucascade::data_batch> single_batch;
   if (input_batches.size() > 1) {
-    // obtain ro locks to get underlying views and concatenate.
-    std::vector<cucascade::read_only_data_batch> ro_input_batches = input.get_read_only_batches();
-
-    if (input_batches.size() != ro_input_batches.size()) {
-      SIRIUS_LOG_WARN(
-        "pipelineable_operator_data: get_data_batches.size() != get_read_only_batches.size()");
-    }
     // When multiple small batches were coalesced by get_next_task_input_data(),
     // concatenate their GPU tables into one to issue fewer, larger kernel launches. A dictionary
     // carrier may be strings in some of them.
@@ -166,7 +164,7 @@ std::unique_ptr<operator_data> sirius_physical_table_scan::execute(const operato
 
   if (not single_batch) {
     // Only a single input batch exists, or a concatenated batch could not be made.
-    single_batch = std::move(input_batches[0]);
+    single_batch = input_batches.front();
   }
 
   // Build the column_ids index → batch position mapping once.
@@ -189,9 +187,14 @@ std::unique_ptr<operator_data> sirius_physical_table_scan::execute(const operato
     }
   }
 
+  // A concatenation or filter creates a new table. Otherwise the input
+  // still owns the lock, including when execution resumes at this scan.
+  std::optional<cucascade::read_only_data_batch> fresh;
+  auto const& ro_single_batch = single_batch == input_batches.front()
+                                  ? ro_input_batches.front()
+                                  : fresh.emplace(single_batch->to_read_only());
   std::shared_ptr<cucascade::data_batch> output_batch;
   if (local_filter_expr != nullptr) {
-    cucascade::read_only_data_batch ro_single_batch = single_batch->to_read_only();
     if (not ro_single_batch.get_data()) { return std::make_unique<pipelineable_operator_data>(); }
 
     expression_evaluator evaluator(filter_set_predicate{local_filter_expr.get()},
@@ -217,15 +220,11 @@ std::unique_ptr<operator_data> sirius_physical_table_scan::execute(const operato
                                                         input.get_position());
   }
 
-  // Read batch column count under read-only lock, then release lock before mutation
-  std::size_t num_batch_cols = 0;
-  {
-    auto output_ro = output_batch->to_read_only();
-    auto& gpu_rep  = output_ro.get_data()->cast<cucascade::gpu_table_representation>();
-    num_batch_cols = static_cast<std::size_t>(gpu_rep.get_table_view().num_columns());
-  }  // read lock released here
-
-  if (num_batch_cols > expected_output_columns) {
+  auto const& output_ro =
+    output_batch == single_batch ? ro_single_batch : fresh.emplace(output_batch->to_read_only());
+  auto const& gpu_rep   = output_ro.get_data()->cast<cucascade::gpu_table_representation>();
+  auto const input_view = gpu_rep.get_table_view();
+  if (static_cast<std::size_t>(input_view.num_columns()) > expected_output_columns) {
     SIRIUS_LOG_DEBUG(
       "TABLE_SCAN projection: expected_output_columns={}, projection_ids.size()={}, "
       "column_ids.size()={}",
@@ -240,10 +239,7 @@ std::unique_ptr<operator_data> sirius_physical_table_scan::execute(const operato
                     expected_output_columns,
                     projection_ids.size()));
     }
-    auto output_ro              = output_batch->to_read_only();
-    auto* space                 = output_ro.get_memory_space();
-    auto const& gpu_rep         = output_ro.get_data()->cast<cucascade::gpu_table_representation>();
-    cudf::table_view input_view = gpu_rep.get_table_view();
+    auto* space = output_ro.get_memory_space();
 
     // Select output columns using the batch column map.
     // projection_ids[0..expected_output_columns) are the output columns
@@ -272,8 +268,9 @@ std::unique_ptr<operator_data> sirius_physical_table_scan::execute(const operato
     cudf::table_view projected_view(selected);
     std::size_t const referenced_bytes = sirius::estimate_referenced_column_bytes(
       input_view, referenced_indices, output_ro.get_data()->get_size_in_bytes());
+    auto owner   = fresh ? view_reader{std::move(*fresh)} : take_view_reader(input, transient, 0);
     output_batch = sirius::make_data_batch_from_view(
-      projected_view, std::move(output_ro), referenced_bytes, *space, stream, batch_telemetry());
+      projected_view, std::move(owner), referenced_bytes, *space, stream, batch_telemetry());
   }
 
   std::vector<std::shared_ptr<cucascade::data_batch>> output_batches;

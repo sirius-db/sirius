@@ -48,14 +48,14 @@ void release_unused_batch(std::shared_ptr<cucascade::data_batch>& batch)
   batch.reset();
 }
 
-std::unique_ptr<operator_data> execute_slice(const pipelineable_operator_data& input,
+std::unique_ptr<operator_data> execute_slice(std::unique_ptr<pipelineable_operator_data> input,
                                              std::size_t slice_begin,
                                              std::size_t slice_count,
-                                             std::optional<std::size_t> position,
                                              sirius_physical_operator& op,
                                              ::cuda::stream_ref stream)
 {
-  auto batches = input.get_read_only_batches();
+  pipelineable_operator_data::readers transient;
+  auto const batches = input->read_only_batch_view(transient);
   if (batches.size() != 1) { throw internal_exception("Limit task requires one input batch"); }
   auto const& batch = batches.front();
   auto view         = sirius::get_cudf_table_view(batch);
@@ -66,7 +66,7 @@ std::unique_ptr<operator_data> execute_slice(const pipelineable_operator_data& i
   if (slice_begin == 0 && slice_count == static_cast<std::size_t>(view.num_rows())) {
     // The next inline operator runs without another preparation step. Keep the prepared readers
     // alive across input replacement, including against spill requests selected before this task.
-    return input.forward_with_read_only_locks(position);
+    return input;
   }
   auto slices = cudf::slice(view,
                             {static_cast<cudf::size_type>(slice_begin),
@@ -76,7 +76,8 @@ std::unique_ptr<operator_data> execute_slice(const pipelineable_operator_data& i
     slices.front(), stream, batch.get_memory_space()->get_default_allocator());
   auto output = sirius::make_data_batch(
     std::move(table), *batch.get_memory_space(), stream, op.batch_telemetry());
-  return std::make_unique<pipelineable_operator_data>(std::vector{std::move(output)}, position);
+  return std::make_unique<pipelineable_operator_data>(std::vector{std::move(output)},
+                                                      input->get_position());
 }
 }  // namespace
 
@@ -144,11 +145,14 @@ std::unique_ptr<operator_data> sirius_physical_unordered_streaming_limit::execut
   auto const& batches = input.get_data_batches();
   if (batches.size() > 1) { return execute_batches(input, stream); }
   if (batches.size() != 1) { throw internal_exception("Limit task requires one input batch"); }
-  auto rows = sirius::get_batch_rows_and_bytes(*batches.front()).rows;
+  auto locked = input.forward_with_read_only_locks(std::nullopt);
+  pipelineable_operator_data::readers transient;
+  auto const& batch = locked->read_only_batch_view(transient).front();
+  auto rows         = sirius::representation_num_rows(*batch.get_data());
   if (!rows) { throw internal_exception("Cannot determine batch row count for unordered LIMIT"); }
   claim_request claim(*this, *rows);
   auto output =
-    execute_slice(input, claim.slice_begin(), claim.slice_count(), std::nullopt, *this, stream);
+    execute_slice(std::move(locked), claim.slice_begin(), claim.slice_count(), *this, stream);
   // Finish GPU work and all output allocations before committing. The executor's remaining
   // diagnostics do not perform retryable GPU allocations; extending its retry boundary must
   // preserve this contract. Returning the completed unique_ptr cannot throw.
@@ -165,7 +169,9 @@ std::unique_ptr<operator_data> sirius_physical_unordered_streaming_limit::execut
   // forwarded, and only a partly claimed one is copied.
   std::deque<claim_request> claims;
   std::vector<std::shared_ptr<cucascade::data_batch>> outputs;
-  auto const& batches = input.get_read_only_batches();
+  auto locked = input.forward_with_read_only_locks(std::nullopt);
+  pipelineable_operator_data::readers transient;
+  auto const batches = locked->read_only_batch_view(transient);
   for (std::size_t i = 0; i < batches.size(); ++i) {
     auto const& batch = batches[i];
     auto const view   = sirius::get_cudf_table_view(batch);
@@ -185,13 +191,13 @@ std::unique_ptr<operator_data> sirius_physical_unordered_streaming_limit::execut
     outputs.push_back(sirius::make_data_batch(
       std::move(table), *batch.get_memory_space(), stream, batch_telemetry()));
   }
-  // Committed only once every output is complete, as in execute().
+  // Forwarding can allocate. Keep every claim refundable until the output is complete.
+  auto result = locked->forward_with_read_only_locks(std::move(outputs), std::nullopt);
   stream.sync();
   for (auto& claim : claims) {
     claim.approve();
   }
-  // The next inline operator runs without another preparation step, as in execute_slice.
-  return input.forward_with_read_only_locks(std::move(outputs), std::nullopt);
+  return result;
 }
 
 sirius_physical_streaming_limit::sirius_physical_streaming_limit(
@@ -272,8 +278,11 @@ std::unique_ptr<operator_data> sirius_physical_streaming_limit::execute(
 {
   nvtx_scoped_range nvtx_range{"sirius_physical_streaming_limit::execute"};
   auto const& input = dynamic_cast<const limiting_operator_data&>(input_data);
-  return execute_slice(
-    input, input.slice_begin, input.slice_count, input.get_position(), *this, stream);
+  return execute_slice(input.forward_with_read_only_locks(input.get_position()),
+                       input.slice_begin,
+                       input.slice_count,
+                       *this,
+                       stream);
 }
 
 }  // namespace op

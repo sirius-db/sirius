@@ -146,7 +146,9 @@ TEST_CASE(
   SECTION("split off a scan, the row another filter excludes raises nothing")
   {
     filter.is_filter_set = true;
-    auto outputs = filter.execute(pipelineable_operator_data(inputs), cudf::get_default_stream());
+    pipelineable_operator_data data(inputs);
+    if (GENERATE(false, true)) data.prepare_for_processing(space, cudf::get_default_stream());
+    auto outputs = filter.execute(data, cudf::get_default_stream());
     auto const& batches =
       dynamic_cast<const pipelineable_operator_data&>(*outputs).get_data_batches();
     REQUIRE(batches.size() == 1);

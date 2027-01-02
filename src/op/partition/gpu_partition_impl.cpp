@@ -361,8 +361,9 @@ std::vector<std::shared_ptr<cucascade::data_batch>> gpu_partition_impl::hash_par
   return output_batches;
 }
 
-std::vector<partitioned_batch> gpu_partition_impl::hash_partition(
-  std::span<const cucascade::read_only_data_batch> inputs,
+std::vector<partitioned_batch> gpu_partition_impl::hash_partition_group(
+  std::size_t input_count,
+  absl::FunctionRef<cucascade::read_only_data_batch const&(std::size_t)> read_at,
   const std::vector<int>& partition_key_idx,
   const std::vector<cudf::data_type>& partition_key_cast_types,
   int num_partitions,
@@ -372,7 +373,7 @@ std::vector<partitioned_batch> gpu_partition_impl::hash_partition(
   uint32_t seed,
   std::size_t max_string_chars)
 {
-  if (inputs.empty()) { throw std::runtime_error("`hash_partition()` needs an input batch"); }
+  if (input_count == 0) { throw std::runtime_error("`hash_partition()` needs an input batch"); }
   auto const mr = memory_space.get_default_allocator();
   // Grouped inputs keep their slices alive until the rows for each destination are gathered.
   struct sliced_input {
@@ -380,8 +381,9 @@ std::vector<partitioned_batch> gpu_partition_impl::hash_partition(
     std::vector<cudf::table_view> partitions;
   };
   std::vector<sliced_input> partitioned;
-  partitioned.reserve(inputs.size());
-  for (auto const& input : inputs) {
+  partitioned.reserve(input_count);
+  for (std::size_t i = 0; i < input_count; ++i) {
+    auto const& input       = read_at(i);
     auto [columns, indices] = partition_rows(input,
                                              partition_key_idx,
                                              partition_key_cast_types,

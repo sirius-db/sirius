@@ -38,6 +38,9 @@ class sirius_physical_projection : public sirius_physical_operator {
                              duckdb::vector<std::unique_ptr<sirius::ast::node>> select_list,
                              std::size_t estimated_cardinality);
 
+  /// True only when execution selects input columns without evaluating an expression.
+  [[nodiscard]] bool is_reference_only() const;
+
   std::unique_ptr<operator_data> execute(const operator_data& input_data,
                                          ::cuda::stream_ref stream) override;
 

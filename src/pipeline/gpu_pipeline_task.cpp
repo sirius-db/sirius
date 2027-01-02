@@ -19,6 +19,7 @@
 #include "cuda/device_health.hpp"
 #include "cuda/gpu_completion.hpp"
 #include "cudf/cudf_utils.hpp"
+#include "data/gpu_batch_handoff.hpp"
 #include "helper/cuda_launch_error.hpp"
 #include "late_mat/port_materialize.hpp"
 #include "log/logging.hpp"
@@ -27,6 +28,7 @@
 #include "memory/size_arithmetic.hpp"
 #include "op/scan/sirius_gpu_scan_operator.hpp"
 #include "op/scan/sirius_gpu_scan_operator_data.hpp"
+#include "op/sirius_physical_projection.hpp"
 #include "pipeline/oom_reschedule_exception.hpp"
 #include "telemetry-bridge/gen/quent.hpp"
 #include "telemetry/nvtx.hpp"
@@ -46,6 +48,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <exception>
 #include <format>
 #include <limits>
 #include <memory>
@@ -79,47 +82,45 @@ void validate_operator_output_types(const op::operator_data* data,
       expected_types.size());
     return;
   }
-  const auto& batches = pipelineable_data->get_data_batches();
-  for (size_t batch_index = 0; batch_index < batches.size(); batch_index++) {
-    const auto& batch = batches[batch_index];
-    if (!batch) { continue; }
-    // A scan feeding a Meld unit hands it batches still compressed, which have no table to check.
-    auto ro = batch->to_read_only();
-    if (dynamic_cast<cucascade::gpu_table_representation const*>(ro.get_data()) == nullptr) {
-      continue;
-    }
-    cudf::table_view tbl = get_cudf_table_view(ro);
-    if (static_cast<size_t>(tbl.num_columns()) != expected_types.size()) {
-      SIRIUS_LOG_WARN(
-        "gpu_pipeline_task: operator '{}' (id={}) output batch {} column count mismatch: got "
-        "{}, expected {}",
-        op.get_name(),
-        op.get_operator_id(),
-        batch_index,
-        tbl.num_columns(),
-        expected_types.size());
-      return;
-    }
-    for (cudf::size_type c = 0; c < tbl.num_columns(); c++) {
-      cudf::data_type expected_cudf = physical_types.empty()
-                                        ? sirius::require_cudf_type(expected_types[c])
-                                        : physical_types[static_cast<std::size_t>(c)];
-      cudf::data_type actual        = tbl.column(c).type();
-      if (actual != expected_cudf &&
-          !op.is_alternate_physical_type(static_cast<std::size_t>(c), actual)) {
+  pipelineable_data->visit_readers(
+    [&](std::size_t batch_index, cucascade::read_only_data_batch const& ro) {
+      // A compressed batch has no table to check.
+      if (dynamic_cast<cucascade::gpu_table_representation const*>(ro.get_data()) == nullptr) {
+        return true;
+      }
+      cudf::table_view tbl = get_cudf_table_view(ro);
+      if (static_cast<size_t>(tbl.num_columns()) != expected_types.size()) {
         SIRIUS_LOG_WARN(
-          "gpu_pipeline_task: operator '{}' (id={}) output batch {} column {} datatype "
-          "mismatch: got {}, expected {}",
+          "gpu_pipeline_task: operator '{}' (id={}) output batch {} column count mismatch: got "
+          "{}, expected {}",
           op.get_name(),
           op.get_operator_id(),
           batch_index,
-          c,
-          cudf::type_to_name(actual),
-          cudf::type_to_name(expected_cudf));
-        return;
+          tbl.num_columns(),
+          expected_types.size());
+        return false;
       }
-    }
-  }
+      for (cudf::size_type c = 0; c < tbl.num_columns(); c++) {
+        cudf::data_type expected_cudf = physical_types.empty()
+                                          ? sirius::require_cudf_type(expected_types[c])
+                                          : physical_types[static_cast<std::size_t>(c)];
+        cudf::data_type actual        = tbl.column(c).type();
+        if (actual != expected_cudf &&
+            !op.is_alternate_physical_type(static_cast<std::size_t>(c), actual)) {
+          SIRIUS_LOG_WARN(
+            "gpu_pipeline_task: operator '{}' (id={}) output batch {} column {} datatype "
+            "mismatch: got {}, expected {}",
+            op.get_name(),
+            op.get_operator_id(),
+            batch_index,
+            c,
+            cudf::type_to_name(actual),
+            cudf::type_to_name(expected_cudf));
+          return false;
+        }
+      }
+      return true;
+    });
 }
 
 // Authoritative source for the GPU id used by per-task log lines: the
@@ -146,12 +147,10 @@ void log_operator_data(const op::sirius_physical_operator& op,
   size_t num_batches     = 0;
 
   if (auto* p_data = dynamic_cast<const op::pipelineable_operator_data*>(&data)) {
-    std::vector<cucascade::read_only_data_batch> transient;
-    const auto batches = p_data->read_only_batch_view(transient);
-    num_batches        = batches.size();
-    for (auto const& batch : batches) {
+    p_data->for_each_reader([&](cucascade::read_only_data_batch const& batch) {
+      ++num_batches;
       auto const* data = batch.get_data();
-      if (!data) { continue; }
+      if (!data) return;
       if (auto const* table = dynamic_cast<cucascade::gpu_table_representation const*>(data)) {
         batch_rows += std::to_string(table->get_table_view().num_rows()) + "  ";
       } else if (is_simpatico_compressed_representation(data)) {
@@ -162,7 +161,7 @@ void log_operator_data(const op::sirius_physical_operator& op,
         batch_rows += (rows ? std::to_string(*rows) : std::string("?")) + "  ";
       }
       total_bytes = memory::saturating_add(total_bytes, data->get_size_in_bytes());
-    }
+    });
   } else {
     SIRIUS_LOG_TRACE(
       "[GPU:{}] Pipeline {}: operator {} (id={}) task={} {} non-pipelineable data. {}",
@@ -284,6 +283,74 @@ std::unique_ptr<op::operator_data> materialize_deferred_input(
   }
 }
 
+// A routing retry can step back only across an adjacent reference-only
+// projection. A failure creating the owned checkpoint happens earlier,
+// after execute() returned but before the task advanced to the next operator.
+struct exchange_retry_policy {
+  enum class action { none, seal, replay_if_borrowed, route, committed };
+  action step;
+  bool replay_projection{};
+
+  // These producers compute from the task input without committing a claim in
+  // execute(). A forwarding operator (e.g. LIMIT) may already have committed
+  // state. A borrowed representation alone is not permission to rerun it.
+  static bool can_retry_seal(op::sirius_physical_operator const& producer)
+  {
+    using type = op::SiriusPhysicalOperatorType;
+    return dynamic_cast<op::sirius_physical_projection const*>(&producer) ||
+           producer.type == type::TABLE_SCAN || producer.type == type::WINDOW;
+  }
+
+  static exchange_retry_policy for_operator(auto const& operators, std::size_t index)
+  {
+    if (operators.back().get().type != op::SiriusPhysicalOperatorType::EXCHANGE_SINK)
+      return {action::none};
+    if (index + 1 == operators.size()) return {action::route};
+    if (index + 2 == operators.size()) {
+      auto const* projection =
+        dynamic_cast<op::sirius_physical_projection const*>(&operators[index].get());
+      if (projection && projection->is_reference_only()) return {action::replay_if_borrowed};
+    }
+    return {action::seal};
+  }
+
+  // Only a borrowed output needs a copy. Keep its readers and any completed
+  // copies together even if a later batch fails before we can seal the result.
+  struct pending_seal {
+    op::pipelineable_operator_data& source;
+    op::pipelineable_operator_data::readers readers;
+    std::vector<std::shared_ptr<cucascade::data_batch>> owned;
+  };
+
+  void prepare(op::operator_data& output,
+               ::cuda::stream_ref stream,
+               op::sirius_physical_operator const& producer,
+               op::pipelineable_operator_data const* input,
+               std::unique_ptr<pending_seal>& pending)
+  {
+    if (step == action::none || step == action::route) return;
+    auto* data = dynamic_cast<op::pipelineable_operator_data*>(&output);
+    if (!data) return;
+    auto const& batches = data->get_data_batches();
+    op::pipelineable_operator_data::readers transient;
+    for (std::size_t i = 0; i < batches.size(); ++i) {
+      if (!batches[i]) continue;
+      auto const& reader =
+        data->read_output_batch(i, input, pending ? pending->readers : transient);
+      auto const* gpu = dynamic_cast<cucascade::gpu_table_representation const*>(reader.get_data());
+      if (!gpu || gpu->owns_table()) continue;
+      if (step == action::replay_if_borrowed) {
+        replay_projection = true;
+        return;
+      }
+      // Moving the vector preserves the current reader reference.
+      if (!pending) pending = std::make_unique<pending_seal>(*data, std::move(transient), batches);
+      pending->owned[i] = gpu_handoff::copy_for_exchange(
+        reader, *reader.get_memory_space(), stream, producer.batch_telemetry());
+    }
+  }
+};
+
 std::unique_ptr<op::operator_data> run_one_operator(
   op::sirius_physical_operator& op,
   op::operator_data& operator_input_data,
@@ -292,6 +359,7 @@ std::unique_ptr<op::operator_data> run_one_operator(
   uint64_t task_id,
   op::delivery_metadata delivery,
   size_t num_operators,
+  exchange_retry_policy& exchange,
   cucascade::memory::reservation_aware_resource_adaptor* allocator,
   cucascade::memory::memory_space const* host_staging_space)
 {
@@ -305,6 +373,8 @@ std::unique_ptr<op::operator_data> run_one_operator(
   // operator reads when this is the far end of a deferral.
   std::unique_ptr<op::operator_data> materialized;
   std::unique_ptr<op::operator_data> operator_output_data;
+  std::unique_ptr<exchange_retry_policy::pending_seal> pending;
+  auto* input = dynamic_cast<op::pipelineable_operator_data*>(&operator_input_data);
   try {
     materialized = materialize_deferred_input(op, operator_input_data, stream, host_staging_space);
     auto& effective_input = materialized ? *materialized : operator_input_data;
@@ -312,15 +382,24 @@ std::unique_ptr<op::operator_data> run_one_operator(
     // from its source. Never trust metadata inherited from an upstream task.
     effective_input.set_delivery(delivery);
     operator_output_data = op.execute(effective_input, stream);
-    auto sticky          = cudaGetLastError();
+    if (operator_output_data) {
+      exchange.prepare(*operator_output_data, stream, op, input, pending);
+    }
+    auto sticky = cudaGetLastError();
     join_gpu_work(stream, gpu_completion_point::execute).throw_if_failed();
     check_cuda_health(sticky);
     if (sticky != cudaSuccess)
       throw std::runtime_error(std::string("CUDA operator failed: ") + cudaGetErrorName(sticky));
+    if (pending) {
+      auto sealed = pending->source.with_batches_preserving_rows(std::move(pending->owned));
+      pending.reset();
+      operator_output_data = std::move(sealed);
+    }
   } catch (...) {
     auto error   = std::current_exception();
     auto failure = failure_after_gpu_work(error, stream);
     if (failure) {
+      retain_unjoined_owner(pending);
       retain_unjoined_owner(operator_output_data);
       retain_unjoined_owner(materialized);
     }
@@ -341,16 +420,19 @@ std::unique_ptr<op::operator_data> run_one_operator(
                               static_cast<int>(sticky),
                               cudaGetErrorString(sticky));
       }
-      SIRIUS_LOG_WARN(
-        "Pipeline {}: {} (id={}) failed during input materialization or execute: {}{}",
-        pipeline->get_pipeline_id(),
-        op.get_name(),
-        op.get_operator_id(),
-        what,
-        detail);
+      SIRIUS_LOG_WARN("Pipeline {}: {} (id={}) failed during materialization or execute: {}{}",
+                      pipeline->get_pipeline_id(),
+                      op.get_name(),
+                      op.get_operator_id(),
+                      what,
+                      detail);
     });
     if (failure) throw_unjoined(error, *failure);
     check_cuda_health(sticky);
+    // A producer may already have committed state before the copy failed.
+    if (operator_output_data && !exchange.can_retry_seal(op)) {
+      exchange.step = exchange_retry_policy::action::committed;
+    }
     // libcudf 26.12 hands CUB its temporary memory resource through the env API, and CUB's
     // temporary-storage allocation catches every exception from that resource and returns
     // cudaErrorMemoryAllocation. cuDF rethrows that as a plain cudf::cuda_error, so an allocation
@@ -374,6 +456,10 @@ std::unique_ptr<op::operator_data> run_one_operator(
       throw;
     }
   }
+  // The GPU finished reading. A passthrough or routed output may alias
+  // this input. Drop its locks before diagnostics inspect the output.
+  // A projection view keeps its own reference to the readers it needs.
+  if (input) input->remove_read_only_lock();
   auto end      = std::chrono::high_resolution_clock::now();
   auto duration = std::chrono::duration_cast<std::chrono::microseconds>(end - start);
 
@@ -420,15 +506,15 @@ std::size_t gpu_pipeline_task_local_state::get_estimated_bytes_to_materialize_in
   // Inputs left in place by the operator's port_residency_policy are never converted or cloned.
   if (pipelineable_input && !pipelineable_input->materializes_on_gpu()) { return 0; }
   if (pipelineable_input) {
-    for (const auto& ro : pipelineable_input->get_read_only_batches()) {
-      if (!ro.get_data()) { continue; }
+    pipelineable_input->for_each_reader([&](auto const& ro) {
+      if (!ro.get_data()) { return; }
       const bool non_gpu     = ro.get_current_tier() != cucascade::memory::Tier::GPU;
       const bool cross_space = target_space != nullptr && ro.get_memory_space() != nullptr &&
                                ro.get_memory_space()->get_id() != target_space->get_id();
       if (non_gpu || cross_space) {
         input_size = memory::saturating_add(input_size, peak_materialization_bytes(ro.get_data()));
       }
-    }
+    });
   }
   return input_size;
 }
@@ -537,8 +623,23 @@ std::unique_ptr<op::operator_data> gpu_pipeline_task::compute_task(::cuda::strea
       "initialized");
   }
 
+  std::unique_ptr<op::operator_data> projection_input;
   for (size_t i = start_index; i < operators.size(); i++) {
-    auto& op = operators[i].get();
+    auto& op          = operators[i].get();
+    auto exchange     = exchange_retry_policy::for_operator(operators, i);
+    auto const resume = projection_input ? i - 1 : i;
+    auto retry_input  = [&] {
+      if (exchange.step == exchange_retry_policy::action::committed) {
+        std::throw_with_nested(std::runtime_error(
+          std::format("Cannot retry Exchange materialization after {} completed", op.get_name())));
+      }
+      if (projection_input) {
+        // Drop the view here, before handing the original input to the scheduler.
+        operator_input_output_data.reset();
+        return std::move(projection_input);
+      }
+      return std::move(operator_input_output_data);
+    };
     try {
       // TODO(dhruv9vats): include resident scan_operator_input batches in compute attribution.
       std::vector<uint64_t> batch_ids{};
@@ -546,7 +647,9 @@ std::unique_ptr<op::operator_data> gpu_pipeline_task::compute_task(::cuda::strea
             dynamic_cast<const op::pipelineable_operator_data*>(operator_input_output_data.get())) {
         batch_ids.reserve(pipelineable_data->get_data_batches().size());
         for (auto const& batch : pipelineable_data->get_data_batches()) {
-          batch_ids.push_back(batch->get_batch_id());
+          // An intermediate output has not gone through prepare_for_processing.
+          // Leave input validation to the receiving operator.
+          if (batch) batch_ids.push_back(batch->get_batch_id());
         }
       }
 
@@ -582,7 +685,7 @@ std::unique_ptr<op::operator_data> gpu_pipeline_task::compute_task(::cuda::strea
         if (auto completion = get_completion_handler())
           scan_input->execution.stop = completion->execution_stop_token();
       }
-      operator_input_output_data = run_one_operator(
+      auto next = run_one_operator(
         op,
         *operator_input_output_data,
         stream,
@@ -590,11 +693,15 @@ std::unique_ptr<op::operator_data> gpu_pipeline_task::compute_task(::cuda::strea
         get_task_id(),
         delivery,
         operators.size(),
+        exchange,
         _allocator,
         _global_state->cast<gpu_pipeline_task_global_state>().get_host_staging_space());
+      if (exchange.replay_projection) projection_input = std::move(operator_input_output_data);
+      operator_input_output_data = std::move(next);
     } catch (unjoined_gpu_work const&) {
       _unsafe_completion = true;
       retain_unjoined_owner(operator_input_output_data);
+      retain_unjoined_owner(projection_input);
       throw;
     } catch (const memory::host_staging_out_of_memory& oom) {
       // A copy from another GPU ran out of pinned HOST staging, in the operator or in the restore
@@ -611,8 +718,8 @@ std::unique_ptr<op::operator_data> gpu_pipeline_task::compute_task(::cuda::strea
         operators.size(),
         get_task_id(),
         oom.what());
-      throw host_staging_reschedule_exception(std::move(operator_input_output_data),
-                                              i,
+      throw host_staging_reschedule_exception(retry_input(),
+                                              resume,
                                               "HOST staging exhausted at operator " +
                                                 op.get_name() + " (index " + std::to_string(i) +
                                                 "): " + oom.what());
@@ -673,8 +780,8 @@ std::unique_ptr<op::operator_data> gpu_pipeline_task::compute_task(::cuda::strea
       }
 
       throw oom_reschedule_exception(
-        std::move(operator_input_output_data),
-        i,
+        retry_input(),
+        resume,
         "OOM at operator " + op.get_name() + " (index " + std::to_string(i) + ")");
     } catch (const thrust::system_error& cuda_err) {
       auto err = static_cast<cudaError_t>(cuda_err.code().value());
@@ -691,8 +798,8 @@ std::unique_ptr<op::operator_data> gpu_pipeline_task::compute_task(::cuda::strea
           operators.size(),
           _task_id);
         throw cuda_launch_reschedule_exception(
-          std::move(operator_input_output_data),
-          i,
+          retry_input(),
+          resume,
           static_cast<int>(err),
           std::format("CUDA launch error [{}] {} at operator {} (index {})",
                       static_cast<int>(err),
@@ -1019,11 +1126,11 @@ void gpu_pipeline_task::execute(::cuda::stream_ref stream)
       auto* pipelineable_output =
         dynamic_cast<const op::pipelineable_operator_data*>(output_data.get());
       if (pipelineable_output) {
-        for (const auto& batch : pipelineable_output->get_read_only_batches()) {
-          if (!batch.get_data()) { continue; }
+        pipelineable_output->for_each_reader([&](auto const& batch) {
+          if (!batch.get_data()) { return; }
           output_bytes =
             memory::saturating_add(output_bytes, batch.get_data()->get_size_in_bytes());
-        }
+        });
       }
       auto& global = _global_state->cast<gpu_pipeline_task_global_state>();
       // A prepare OOM resumes at the attempt's current start index. Only a start index of 0 keeps
@@ -1066,10 +1173,10 @@ std::size_t gpu_pipeline_task::get_input_size() const
   auto* pipelineable_input =
     dynamic_cast<const op::pipelineable_operator_data*>(local_state._input_data.get());
   if (!pipelineable_input) { return 0; }
-  for (const auto& batch : pipelineable_input->get_read_only_batches()) {
-    if (!batch.get_data()) { continue; }
+  pipelineable_input->for_each_reader([&](auto const& batch) {
+    if (!batch.get_data()) { return; }
     input_size = memory::saturating_add(input_size, batch.get_data()->get_size_in_bytes());
-  }
+  });
   return input_size;
 }
 

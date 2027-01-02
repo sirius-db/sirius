@@ -1531,6 +1531,66 @@ TEST_CASE("a hash PARTITION takes its waiting input batches in one task",
   CHECK(received == sent);
 }
 
+TEST_CASE("grouped hash retry borrows prepared readers and publishes the original IDs once",
+          "[physical_partition][partition_input_group][reader_retry_group]")
+{
+  struct observer final : partition_input_observer {
+    std::vector<std::uint64_t> attempted, published;
+    std::vector<std::shared_ptr<cucascade::data_batch>> const& inputs;
+    explicit observer(decltype(inputs) batches) : inputs(batches) {}
+    void on_arrival(std::string_view, cucascade::data_batch&) override {}
+    bool before_claim() override { return true; }
+    std::optional<std::uint64_t> before_transform(std::optional<std::uint64_t> id,
+                                                  cucascade::read_only_data_batch const& reader,
+                                                  ::cuda::stream_ref) override
+    {
+      REQUIRE(id);
+      auto const& batch = inputs.at(attempted.size() % inputs.size());
+      CHECK(reader.get_batch_id() == batch->get_batch_id());
+      CHECK(batch->get_read_only_count() == 1);
+      attempted.push_back(*id);
+      if (attempted.size() == inputs.size()) throw rmm::out_of_memory("before scatter");
+      return id;
+    }
+    void after_transform(std::uint64_t id,
+                         cucascade::memory::memory_space&,
+                         ::cuda::stream_ref) override
+    {
+      published.push_back(id);
+    }
+    void finalize_input() override {}
+  };
+  auto manager = sirius::test::operator_utils::initialize_memory_manager();
+  auto* space  = manager->get_memory_space(Tier::GPU, 0);
+  REQUIRE(space);
+  auto const batches = [&] {
+    return std::vector<std::shared_ptr<cucascade::data_batch>>{
+      make_numeric_batch<int32_t>(*space, {1, 2, 3}, cudf::type_id::INT32),
+      make_numeric_batch<int32_t>(*space, {4, 5, 6}, cudf::type_id::INT32)};
+  };
+  pipelineable_operator_data original(batches());
+  auto const ids = original.original_batch_ids();
+  REQUIRE(ids.size() == 2);
+  auto input =
+    original.with_batches_preserving_rows(batches())->with_batches_preserving_rows(batches());
+  grouped_partition_fixture f(partition_spec{{0}});
+  auto log   = std::make_unique<observer>(input->get_data_batches());
+  auto& seen = *log;
+  f.router.set_input_observer(std::move(log));
+  input->prepare_for_processing(space, default_stream());
+  REQUIRE_THROWS_AS(f.router.execute(*input, default_stream()), rmm::out_of_memory);
+  CHECK(seen.attempted == ids);
+  CHECK(seen.published.empty());
+  input->remove_read_only_lock();
+  for (auto const& batch : input->get_data_batches())
+    CHECK(batch->get_read_only_count() == 0);
+  input->prepare_for_processing(space, default_stream());
+  auto output = f.router.execute(*input, default_stream());
+  REQUIRE(output);
+  CHECK(seen.attempted == std::vector<std::uint64_t>{ids[0], ids[1], ids[0], ids[1]});
+  CHECK(seen.published == ids);
+}
+
 TEST_CASE("a hash PARTITION's input group stops at concat_batch_bytes",
           "[physical_partition][partition_input_group]")
 {

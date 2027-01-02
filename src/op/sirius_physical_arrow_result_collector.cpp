@@ -42,7 +42,8 @@ void sirius_physical_arrow_result_collector::sink(const operator_data& data,
   const auto& input = dynamic_cast<const pipelineable_operator_data&>(data);
   uint64_t rows     = 0;
   uint64_t batches  = 0;
-  for (const auto& batch : input.get_read_only_batches()) {
+  pipelineable_operator_data::readers transient;
+  for (const auto& batch : input.read_only_batch_view(transient)) {
     const auto* data = batch.get_data();
     if (!data) throw internal_exception("Host Arrow output batch has no data representation");
     const auto& gpu  = data->cast<cucascade::gpu_table_representation>();

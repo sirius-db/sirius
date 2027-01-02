@@ -123,29 +123,59 @@ pipelineable_operator_data::get_data_batches() const
   return _data_batches;
 }
 
-std::vector<::cucascade::read_only_data_batch> pipelineable_operator_data::get_read_only_batches()
-  const
+std::shared_ptr<pipelineable_operator_data::readers::value_type const>
+pipelineable_operator_data::share_prepared_reader(std::size_t index) const
 {
-  if (_read_only_data_batches.has_value()) { return *_read_only_data_batches; }
-
-  std::vector<::cucascade::read_only_data_batch> ro_batches;
-  ro_batches.reserve(_data_batches.size());
-  for (const auto& batch : _data_batches) {
-    if (batch) {
-      ro_batches.push_back(batch->to_read_only());
-    } else {
-      SIRIUS_LOG_WARN("pipelineable_operator_data: null batch encountered, skipping");
-    }
+  if (_prepared.empty()) return {};
+  auto& slot = _prepared.at(index);
+  if (auto* ro = std::get_if<readers::value_type>(&slot)) {
+    // Allocation precedes the noexcept move. Failure leaves the input pinned.
+    slot = std::make_shared<readers::value_type const>(std::move(*ro));
   }
-  return ro_batches;
+  return std::get<shared_reader>(slot);
+}
+
+std::size_t pipelineable_operator_data::find_batch(cucascade::data_batch const* batch,
+                                                   std::size_t hint) const
+{
+  if (hint < _data_batches.size() && _data_batches[hint].get() == batch) return hint;
+  return std::ranges::find(_data_batches, batch, [](auto const& b) { return b.get(); }) -
+         _data_batches.begin();
+}
+
+pipelineable_operator_data::readers::value_type const&
+pipelineable_operator_data::read_output_batch(std::size_t index,
+                                              pipelineable_operator_data const* input,
+                                              readers& transient) const
+{
+  auto const& batch = _data_batches.at(index);
+  if (!batch) throw std::invalid_argument("cannot read a null output batch");
+  if (!_prepared.empty()) return prepared_reader(index);
+  if (input && !input->_prepared.empty()) {
+    auto const source = input->find_batch(batch.get(), index);
+    if (source < input->_prepared.size()) return input->prepared_reader(source);
+  }
+  return transient.emplace_back(batch->to_read_only());
+}
+
+pipelineable_operator_data::readers pipelineable_operator_data::get_read_only_batches() const
+{
+  readers result;
+  result.reserve(_data_batches.size());
+  for (std::size_t i = 0; i < _data_batches.size(); ++i) {
+    if (!_data_batches[i]) continue;
+    if (_prepared.empty())
+      result.push_back(_data_batches[i]->to_read_only());
+    else
+      result.push_back(prepared_reader(i));
+  }
+  return result;
 }
 
 std::unique_ptr<pipelineable_operator_data>
 pipelineable_operator_data::forward_with_read_only_locks(std::optional<std::size_t> position) const
 {
-  auto output = std::make_unique<pipelineable_operator_data>(_data_batches, position);
-  output->_read_only_data_batches = get_read_only_batches();
-  return output;
+  return forward_with_read_only_locks(_data_batches, position);
 }
 
 std::unique_ptr<pipelineable_operator_data>
@@ -153,20 +183,27 @@ pipelineable_operator_data::forward_with_read_only_locks(
   std::vector<std::shared_ptr<::cucascade::data_batch>> batches,
   std::optional<std::size_t> position) const
 {
-  auto const forwarded = get_read_only_batches();
-  std::vector<::cucascade::read_only_data_batch> handles;
-  handles.reserve(batches.size());
-  for (auto const& batch : batches) {
-    auto const it = std::find(_data_batches.begin(), _data_batches.end(), batch);
-    if (it != _data_batches.end() &&
-        static_cast<std::size_t>(it - _data_batches.begin()) < forwarded.size()) {
-      handles.push_back(forwarded[it - _data_batches.begin()]);
-    } else {
-      handles.push_back(batch->to_read_only());
-    }
-  }
+  if (std::ranges::find(_data_batches, nullptr) != _data_batches.end() ||
+      std::ranges::find(batches, nullptr) != batches.end())
+    throw std::invalid_argument("cannot forward a null batch");
   auto output = std::make_unique<pipelineable_operator_data>(std::move(batches), position);
-  output->_read_only_data_batches = std::move(handles);
+  output->_prepared.reserve(output->_data_batches.size());
+  for (auto const& batch : output->_data_batches) {
+    auto const index = output->_prepared.size();
+    if (!_prepared.empty()) {
+      auto const source = find_batch(batch.get(), index);
+      if (source < _prepared.size()) {
+        output->_prepared.emplace_back(share_prepared_reader(source));
+        continue;
+      }
+    }
+    // A repeated target may reuse a lock already acquired by this output.
+    auto const previous = output->find_batch(batch.get(), 0);
+    if (previous < index)
+      output->_prepared.emplace_back(output->share_prepared_reader(previous));
+    else
+      output->_prepared.emplace_back(batch->to_read_only());
+  }
   return output;
 }
 
@@ -175,7 +212,7 @@ void pipelineable_operator_data::prepare_for_processing(
 {
   remove_read_only_lock();
 
-  std::vector<cucascade::read_only_data_batch> ro_batches;
+  std::vector<reader_slot> ro_batches;
   ro_batches.reserve(_data_batches.size());
   // The positions replaced before this call, as a retry's are: looked up once, not per clone.
   std::vector<bool> replaced(_data_batches.size());
@@ -208,7 +245,7 @@ void pipelineable_operator_data::prepare_for_processing(
               // a different batch than `batch` from `_data_batches`. Update the vector so
               // _data_batches now holds the new updated batch, upholding the invariant
               // that _data_batches[i] is the batch underlying accessor
-              // _read_only_data_batches[i]. The first replacement keeps the original ID.
+              // _prepared[i]. The first replacement keeps the original ID.
               if (!replaced[position]) {
                 _replaced_batch_ids.emplace_back(position, batch->get_batch_id());
               }
@@ -252,7 +289,7 @@ void pipelineable_operator_data::prepare_for_processing(
       throw;
     }
   }
-  _read_only_data_batches = std::move(ro_batches);
+  _prepared = std::move(ro_batches);
 }
 
 std::string sirius_physical_operator::get_name() const
