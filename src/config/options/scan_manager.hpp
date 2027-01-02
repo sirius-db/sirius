@@ -871,6 +871,11 @@ struct scan_manager_options : block_base<scan_manager_options> {
       .fallback(detail::scan_manager_defaults().httpfs_external_file_cache)
       .describe("let DuckDB's external file cache keep bytes read through sirius_httpfs")
       .build();
+  config_option<bool> httpfs_parquet_footer_cache =
+    option<bool>("httpfs_parquet_footer_cache")
+      .fallback(detail::scan_manager_defaults().httpfs_parquet_footer_cache)
+      .describe("reuse Parquet footers read through sirius_httpfs while the ETag matches")
+      .build();
   /// `auto` is kept as a spelling of `on`.
   config_option<scan_manager::cufile_bulk_read_mode> cufile_bulk_read =
     option<scan_manager::cufile_bulk_read_mode>("cufile_bulk_read")
@@ -913,6 +918,7 @@ struct scan_manager_options : block_base<scan_manager_options> {
       rest_n_reactors,
       reserve_rest_reactor_cpus,
       httpfs_external_file_cache,
+      httpfs_parquet_footer_cache,
       cufile_bulk_read,
       max_readahead_scans,
       readahead_strategy,

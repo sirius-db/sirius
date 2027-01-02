@@ -16,7 +16,9 @@
 
 #include "io/s3/sirius_httpfs.hpp"
 
+#include "io/path_utils.hpp"
 #include "io/s3/duckdb_secret_config.hpp"
+#include "io/s3/parquet_footer_cache.hpp"
 #include "scan_manager/sirius_scan_manager.hpp"
 #include "sirius_context.hpp"
 
@@ -46,6 +48,13 @@ namespace {
 
 constexpr std::string_view kScheme = "s3://";
 
+/// Whether @p config keeps the Parquet footers DuckDB reads. DuckDB's external file cache already
+/// keeps the same bytes, in blocks of its own.
+bool keeps_parquet_footers(scan_manager::scan_manager_config const& config)
+{
+  return config.httpfs_parquet_footer_cache && !config.httpfs_external_file_cache;
+}
+
 /// FileHandle backed by a cucascade::io::datasource resolved through the
 /// scan_manager's create_datasource(path) seam — the datasource carries its
 /// io backend, io_object and any cached metadata, and its host_read goes
@@ -59,21 +68,28 @@ class sirius_httpfs_file_handle : public duckdb::FileHandle {
     std::string path,
     duckdb::FileOpenFlags flags,
     std::shared_ptr<cucascade::io::datasource> datasource,
-    bool external_file_cache,
+    scan_manager::scan_manager_config const& config,
     std::shared_ptr<sirius::scan_manager::sirius_scan_manager::idle_rest_context_sweeper>
       idle_rest_sweeper)
     : duckdb::FileHandle(fs, std::move(path), flags),
       datasource_(std::move(datasource)),
       version_tag_(datasource_->get_io_object().validation_tag()),
-      external_file_cache_(external_file_cache),
+      external_file_cache_(config.httpfs_external_file_cache),
       idle_rest_sweeper_(std::move(idle_rest_sweeper))
   {
+    if (keeps_parquet_footers(config)) {
+      if (auto const io_ctx = datasource_->io_ctx()) {
+        footer_cache_ = std::make_unique<parquet_footer_cache>(io_ctx->metadata_store(),
+                                                               datasource_->get_io_object());
+      }
+    }
   }
 
   /// The handle may be the last reader of its REST context, and DuckDB closes it when it likes:
   /// release the datasource, then have the scan manager drop its idle contexts beyond the bound.
   ~sirius_httpfs_file_handle() override
   {
+    footer_cache_.reset();
     datasource_.reset();
     if (idle_rest_sweeper_) { idle_rest_sweeper_->sweep(); }
   }
@@ -84,6 +100,8 @@ class sirius_httpfs_file_handle : public duckdb::FileHandle {
   std::string version_tag_;
   /// scan_manager.httpfs_external_file_cache of the engine that opened the handle.
   bool external_file_cache_;
+  /// Null unless the engine that opened the handle keeps Parquet footers. Uses datasource_.
+  std::unique_ptr<parquet_footer_cache> footer_cache_;
   /// From the scan manager that opened the handle; usable after that manager is gone.
   std::shared_ptr<sirius::scan_manager::sirius_scan_manager::idle_rest_context_sweeper>
     idle_rest_sweeper_;
@@ -167,6 +185,18 @@ std::optional<std::uint64_t> extract_known_size(duckdb::OpenFileInfo const& file
   auto const size = value.GetValue<int64_t>();
   if (size < 0) { return std::nullopt; }
   return static_cast<std::uint64_t>(size);
+}
+
+/// The LIST-provided ETag Glob attaches, empty when there is none.
+std::string extract_listed_etag(duckdb::OpenFileInfo const& file)
+{
+  if (!file.extended_info) { return {}; }
+  auto const it = file.extended_info->options.find("etag");
+  if (it == file.extended_info->options.end() || it->second.IsNull() ||
+      it->second.type().id() != duckdb::LogicalTypeId::VARCHAR) {
+    return {};
+  }
+  return it->second.GetValue<std::string>();
 }
 
 /// Split @p s into its '/'-separated segments into @p out (cleared first). The
@@ -295,7 +325,7 @@ duckdb::unique_ptr<duckdb::FileHandle> sirius_httpfs::OpenFile(
     path,
     flags,
     std::move(datasource),
-    sirius_ctx->get_config().get_scan_manager_config().httpfs_external_file_cache,
+    sirius_ctx->get_config().get_scan_manager_config(),
     sirius_ctx->get_scan_manager().idle_rest_sweeper());
 }
 
@@ -327,8 +357,21 @@ duckdb::unique_ptr<duckdb::FileHandle> sirius_httpfs::OpenFileExtended(
   // A parquet_footer_probe open: one suffix-range GET resolves the size (== the
   // LIST size that rode the glob expansion) and stashes the footer, so the
   // binder's footer reads are served locally (no HEAD, no separate footer GETs).
+  // With the listed version's footer already kept, a HEAD is enough to check that it is still
+  // the current one. describe_parquet chooses its hint the same way.
+  auto hint = cucascade::io::open_hint::parquet_footer_probe;
+  if (keeps_parquet_footers(sirius_ctx->get_config().get_scan_manager_config())) {
+    auto const io_ctx =
+      sirius_ctx->get_scan_manager().io_ctx_for(file.path, planned ? &*planned : nullptr);
+    if (io_ctx && parquet_footer_cache::holds(io_ctx->metadata_store(),
+                                              sirius::io::strip_file_scheme(file.path),
+                                              *known_size,
+                                              extract_listed_etag(file))) {
+      hint = cucascade::io::open_hint::generic;
+    }
+  }
   auto datasource = sirius_ctx->get_scan_manager().create_datasource(
-    file.path, cucascade::io::open_hint::parquet_footer_probe, planned ? &*planned : nullptr);
+    file.path, hint, planned ? &*planned : nullptr);
   if (!datasource) {
     throw std::runtime_error("[sirius_httpfs] no S3 backend supports '" + file.path + "'");
   }
@@ -337,7 +380,7 @@ duckdb::unique_ptr<duckdb::FileHandle> sirius_httpfs::OpenFileExtended(
     file.path,
     flags,
     std::move(datasource),
-    sirius_ctx->get_config().get_scan_manager_config().httpfs_external_file_cache,
+    sirius_ctx->get_config().get_scan_manager_config(),
     sirius_ctx->get_scan_manager().idle_rest_sweeper());
 }
 
@@ -349,10 +392,12 @@ void sirius_httpfs::Read(duckdb::FileHandle& handle,
   if (nr_bytes < 0) {
     throw duckdb::IOException("[sirius_httpfs] negative read size on '" + handle.GetPath() + "'");
   }
-  auto& h        = as_httpfs_handle(handle);
-  auto const got = h.datasource_->host_read(static_cast<std::size_t>(location),
-                                            static_cast<std::size_t>(nr_bytes),
-                                            static_cast<std::uint8_t*>(buffer));
+  auto& h           = as_httpfs_handle(handle);
+  auto const offset = static_cast<std::size_t>(location);
+  auto const size   = static_cast<std::size_t>(nr_bytes);
+  auto* const dst   = static_cast<std::uint8_t*>(buffer);
+  if (h.footer_cache_ && h.footer_cache_->read(offset, size, dst)) { return; }
+  auto const got = h.datasource_->host_read(offset, size, dst);
   // DuckDB's positional Read contract is read-exactly-or-throw; host_read
   // clips an EOF-crossing range to a short read, which would otherwise leave the
   // tail of `buffer` stale.
@@ -362,6 +407,7 @@ void sirius_httpfs::Read(duckdb::FileHandle& handle,
                               std::to_string(static_cast<std::uint64_t>(location)) + ", got " +
                               std::to_string(got));
   }
+  if (h.footer_cache_) { h.footer_cache_->keep(offset, size, dst); }
 }
 
 int64_t sirius_httpfs::Read(duckdb::FileHandle& handle, void* buffer, int64_t nr_bytes)

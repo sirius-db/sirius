@@ -348,7 +348,8 @@ class sirius_httpfs_config_env_guard {
   explicit sirius_httpfs_config_env_guard(s3_test_env const& /*env*/,
                                           bool perf_instrumentation               = false,
                                           std::optional<bool> external_file_cache = {},
-                                          std::size_t probe_bytes                 = 512 * 1024)
+                                          std::size_t probe_bytes                 = 512 * 1024,
+                                          std::optional<bool> footer_cache        = {})
   {
     if (auto* current = std::getenv("SIRIUS_CONFIG_FILE"); current != nullptr) {
       had_original_config_env_ = true;
@@ -385,6 +386,9 @@ class sirius_httpfs_config_env_guard {
            "    scan_manager:\n";
     if (external_file_cache) {
       out << "      httpfs_external_file_cache: " << (*external_file_cache ? "true\n" : "false\n");
+    }
+    if (footer_cache) {
+      out << "      httpfs_parquet_footer_cache: " << (*footer_cache ? "true\n" : "false\n");
     }
     out << "      cache:\n"
            "        mode: none\n"
@@ -427,8 +431,9 @@ class sirius_httpfs_fixture {
  public:
   explicit sirius_httpfs_fixture(s3_test_env const& env,
                                  std::optional<bool> external_file_cache = {},
-                                 std::size_t probe_bytes                 = 512 * 1024)
-    : config_env(env, false, external_file_cache, probe_bytes), db(nullptr), con(db)
+                                 std::size_t probe_bytes                 = 512 * 1024,
+                                 std::optional<bool> footer_cache        = {})
+    : config_env(env, false, external_file_cache, probe_bytes, footer_cache), db(nullptr), con(db)
   {
     load_sirius_extension(db);
     auto context = con.context->registered_state->Get<duckdb::SiriusContext>("sirius_state");
@@ -506,7 +511,8 @@ class deadline_probe_httpfs final : public sirius::io::s3::sirius_httpfs {
   bool bypass_;
 };
 
-std::vector<std::uint8_t> footer_probe_parquet_bytes()
+/// 1200 rows with @c pos counting up from @p first.
+std::vector<std::uint8_t> footer_probe_parquet_bytes(int64_t first = 0)
 {
   sirius::util::env_guard disabled{"SIRIUS_DISABLE", "1"};
   char pattern[] = "/tmp/sirius-footer-cache-XXXXXX";
@@ -527,7 +533,8 @@ std::vector<std::uint8_t> footer_probe_parquet_bytes()
   duckdb::Connection con(db);
   require_query_ok(con,
                    "COPY (SELECT 'data.parquet' AS file_path, i::BIGINT AS pos, "
-                   "repeat(md5(i::VARCHAR), 16) AS padding FROM range(1200) t(i)) TO " +
+                   "repeat(md5(i::VARCHAR), 16) AS padding FROM range(" +
+                     std::to_string(first) + ", " + std::to_string(first + 1200) + ") t(i)) TO " +
                      sql_quote(file) +
                      " (FORMAT PARQUET, COMPRESSION UNCOMPRESSED, ROW_GROUP_SIZE 2048)");
   std::ifstream input(file, std::ios::binary);
@@ -716,7 +723,7 @@ void check_footer_cache_fallback(std::optional<bool> policy, std::string const& 
   if (shape == "large_footer") {
     CHECK(std::find(ranges.begin(), ranges.end(), "bytes=-8") != ranges.end());
   }
-  if (!policy.value_or(true)) { CHECK(httpfs_cached_bytes(fixture.con, uri) == 0); }
+  if (!policy.value_or(false)) { CHECK(httpfs_cached_bytes(fixture.con, uri) == 0); }
   WARN("footer-cache shape=" << shape
                              << " policy=" << (policy ? (*policy ? "true" : "false") : "default")
                              << " GETs=" << ranges.size() << " HEADs=" << server.head_count()
@@ -734,13 +741,13 @@ TEST_CASE("Sirius filesystem deadline probe reaches LIST binds and Parquet delet
   check_footer_cache_consumers(bypass, validate, statistics, footer_cache_fixture_mode::probe);
 }
 
-TEST_CASE("Sirius HTTPFS keeps cached bytes by default and preserves validators",
+TEST_CASE("Sirius HTTPFS bypasses cached bytes by default and preserves validators",
           "[.][s3][integration][filesystem][footer_defaults]")
 {
   auto const validate   = GENERATE(false, true);
   auto const statistics = GENERATE(false, true);
   check_footer_cache_consumers(
-    false, validate, statistics, footer_cache_fixture_mode::engine_default);
+    true, validate, statistics, footer_cache_fixture_mode::engine_default);
 }
 
 TEST_CASE("Sirius HTTPFS startup cache policy governs bind and delete reads",
@@ -752,7 +759,7 @@ TEST_CASE("Sirius HTTPFS startup cache policy governs bind and delete reads",
   check_footer_cache_consumers(bypass, validate, statistics, footer_cache_fixture_mode::configured);
 }
 
-TEST_CASE("Sirius HTTPFS reads fallback footer shapes with the default cache policy",
+TEST_CASE("Sirius HTTPFS reads fallback footer shapes without retaining bytes by default",
           "[.][s3][integration][filesystem][footer_defaults]")
 {
   auto const shape = std::string(GENERATE("large_footer", "no_list_size", "unusable_suffix"));
@@ -766,6 +773,61 @@ TEST_CASE("Sirius HTTPFS configured cache policies read fallback footer shapes",
   auto const shape = std::string(GENERATE("large_footer", "no_list_size", "unusable_suffix"));
   CAPTURE(cache);
   check_footer_cache_fallback(cache, shape);
+}
+
+TEST_CASE("Sirius HTTPFS reuses a Parquet footer across queries while its ETag matches",
+          "[.][s3][integration][filesystem][footer_cache][footer_defaults]")
+{
+  // Neither the table's data nor DuckDB's external file cache is kept, so every GET is visible.
+  // Statistics alone answer min and max: such a query binds the file but does not scan it.
+  auto const wildcard = GENERATE(false, true);
+  auto const scanned  = GENERATE(false, true);
+  auto const setting  = std::string(GENERATE("default", "off", "no_etag"));
+  CAPTURE(wildcard, scanned, setting);
+  static std::atomic<unsigned> sequence{0};
+  auto const id    = std::to_string(::getpid()) + "-" + std::to_string(sequence++);
+  auto const bytes = footer_probe_parquet_bytes();
+  head_http_server server(
+    bytes.size(), setting == "no_etag" ? std::string{} : "\"reuse-" + id + "\"", bytes);
+  s3_test_env env{server.endpoint(), "us-east-1", "test-key", "test-secret", "reuse-" + id};
+  sirius_httpfs_fixture fixture(
+    env, std::nullopt, 512 * 1024, setting == "off" ? std::optional<bool>{false} : std::nullopt);
+  set_gpu_execution(fixture.con, true);
+  auto const path = s3_uri(env.bucket, wildcard ? "*.parquet" : "footer.parquet");
+
+  // Runs the query and returns the GETs it issued for the end of the object, where the footer is.
+  auto const run = [&](int64_t first) {
+    auto const seen = server.get_ranges().size();
+    auto result =
+      require_query_ok(fixture.con,
+                       std::string{"SELECT min(pos), max(pos)"} + (scanned ? ", sum(pos)" : "") +
+                         " FROM read_parquet(" + sql_quote(path) + ")");
+    REQUIRE(result->RowCount() == 1);
+    CHECK(result->Collection().GetValue(0, 0).GetValue<int64_t>() == first);
+    CHECK(result->Collection().GetValue(1, 0).GetValue<int64_t>() == first + 1199);
+    auto const ranges = server.get_ranges();
+    auto const end    = "-" + std::to_string(bytes.size() - 1);
+    return std::count_if(
+      ranges.begin() + static_cast<std::ptrdiff_t>(seen), ranges.end(), [&](auto const& range) {
+        return range.starts_with("bytes=-") || range.ends_with(end);
+      });
+  };
+  CHECK(run(0) > 0);
+  auto const heads = server.head_count();
+  auto const again = run(0);
+  if (setting == "default") {
+    CHECK(again == 0);
+    CHECK(server.head_count() > heads);  // the ETag is still checked
+  } else {
+    CHECK(again > 0);
+  }
+
+  // Same size, other rows: only the ETag tells the versions apart.
+  auto replacement = footer_probe_parquet_bytes(5000);
+  REQUIRE(replacement.size() == bytes.size());
+  server.replace(std::move(replacement),
+                 setting == "no_etag" ? std::string{} : "\"replaced-" + id + "\"");
+  CHECK(run(5000) > 0);
 }
 
 TEST_CASE("Sirius S3 filesystem keeps precedence over later S3 handlers", "[s3][filesystem]")
