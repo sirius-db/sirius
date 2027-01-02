@@ -143,6 +143,24 @@ Parquet/Iceberg scans do not reserve canonical-lineage scratch.
 
 Metadata-only scans reserve synthesized columns and temporary buffers, but no compressed data or data prefetch. Typed empty virtual columns allocate no scalar buffers. The coalescer and execution task use the same read mode for their estimates.
 
+## Optional GPU task admission
+
+Set `SIRIUS_GPU_TASK_BUDGET_PERCENT` in each worker's environment before starting the
+GPU executors. A value from 1 through 100 limits the sum of estimated reservation
+sizes for tasks in flight on each GPU to that percentage of its reservation limit.
+An unset, zero or invalid value disables the policy.
+
+For example, at 30% on a GPU with a 180 GB reservation limit, two 27 GB tasks
+can run together, or eight 6 GB tasks if the pool has eight threads. One task
+larger than 54 GB can run alone. The budget is shared across queries on that GPU.
+
+The manager waits before requesting a reservation from cuCascade. It checks for
+cancellation and shutdown while waiting and refreshes the estimate once the task
+fits. Completing or discarding the callback returns its charge. This policy can
+reduce competition with exchange and spill operations, but estimates can differ
+from actual allocations. A waiting task also delays dispatch of later tasks on
+the same GPU. Existing reservation, spill and retry policies still apply.
+
 ## Memory Reservations
 
 Pipeline tasks acquire memory reservations before execution to prevent GPU OOM:
