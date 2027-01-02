@@ -41,7 +41,7 @@ from .query_gen import QueryGenerator
 from .reduce import reduce_query
 from .report import QueryRecord, Report, signature
 from .schema_gen import DataGenerator, Dataset
-from .session import TEARDOWN_SECONDS, RunResult, Session
+from .session import TEARDOWN_SECONDS, RunResult, Session, SessionError
 from .sqlast import Query, labels
 
 HANG_GRACE_SECONDS = 60.0  # beyond the budget the worker declares for its current step
@@ -58,6 +58,7 @@ class Mailbox:
     def __init__(self, directory: pathlib.Path):
         self.directory = directory
         directory.mkdir(parents=True, exist_ok=True)
+        self._pending: list[pathlib.Path] = []
 
     def put(self, message: dict[str, Any]) -> None:
         write_json(
@@ -65,10 +66,13 @@ class Mailbox:
         )
 
     def get_nowait(self) -> dict[str, Any]:
-        paths = sorted(self.directory.glob("*.json"))
-        if not paths:
-            raise queue_mod.Empty
-        path = paths[0]
+        # Only the supervisor reads. Drain a snapshot in timestamp order
+        # before scanning again, even when thousands of events await shutdown.
+        if not self._pending:
+            self._pending = sorted(self.directory.glob("*.json"), reverse=True)
+            if not self._pending:
+                raise queue_mod.Empty
+        path = self._pending.pop()
         message = json.loads(path.read_text())
         path.unlink()
         return message
@@ -116,13 +120,32 @@ class Evaluator:
             cfg.oracle.float32_rel_tol, cfg.oracle.float64_rel_tol, cfg.oracle.abs_tol
         )
         self.timeout = cfg.oracle.query_timeout_seconds
+        self.cpu_timeout = cfg.oracle.cpu_timeout_seconds
         self.variants: dict[str, list[Any]] = {}
         if session.gpu_available:
             for name, values in cfg.variants.settings.items():
-                if session.setting_supported(name):
-                    self.variants[name] = list(values)
-                else:
+                if not session.setting_supported(name):
                     log(f"variant setting {name!r} not available; skipping")
+                    continue
+                supported = list(values)
+                if name == "expression_evaluator_strategy" and "nvrtc_jit" in supported:
+                    # Older extensions expose this setting with only three strategies.
+                    try:
+                        session.set(name, "nvrtc_jit")
+                    except SessionError as exc:
+                        if (
+                            "invalid expression_evaluator_strategy"
+                            not in str(exc).lower()
+                        ):
+                            raise
+                        supported.remove("nvrtc_jit")
+                        log(
+                            "nvrtc_jit unavailable on this engine; skipping this variant"
+                        )
+                    else:
+                        session.restore(name)
+                if supported:
+                    self.variants[name] = supported
         self.dataset: Dataset | None = None
         self.alias = ""
         self.perm_alias: str | None = None
@@ -139,7 +162,13 @@ class Evaluator:
     # -- main entry --------------------------------------------------------
 
     def evaluate(
-        self, query: Query | None, sql: str, worker: int, dataset_stem: str, seed: int
+        self,
+        query: Query | None,
+        sql: str,
+        worker: int,
+        dataset_stem: str,
+        seed: int,
+        on_baseline_compared: Callable[[], None] | None = None,
     ) -> QueryRecord:
         mode = self.replay_mode or compare_mode(query)
         rec = QueryRecord(
@@ -151,44 +180,39 @@ class Evaluator:
             comparison=mode,
         )
         rec.labels = labels(query) if query is not None else []
-        cpu = self.s.run(sql, gpu=False, timeout=self.timeout)
-        rec.elapsed_cpu = cpu.elapsed
-        if cpu.status == "crash":
-            return self._crashed(rec, cpu, "CPU phase: ")
-        if cpu.status == "timeout":
-            rec.verdict = Verdict.CPU_TIMEOUT.value
+        cpu = self._run_cpu(rec)
+        if cpu is None:
             return rec
-        if cpu.status == "error":
-            rec.verdict = Verdict.CPU_ERROR.value
-            rec.reason = cpu.error.split("\n", 1)[0][:200]
-            return rec
-        assert cpu.result is not None
-        self._type_columns(sql, cpu.result)
-        if not self.s.gpu_available:
-            # cpu-only harness check: a second CPU run must agree with the first.
-            gpu = self.s.run(sql, gpu=False, timeout=self.timeout)
-        else:
+        self._type_columns(sql, cpu)
+        if self.s.gpu_available:
             gpu = self.s.run(sql, gpu=True, timeout=self.timeout)
-        rec.elapsed_gpu = gpu.elapsed
-        if gpu.status == "crash":
-            return self._crashed(rec, gpu, "")
-        if gpu.status == "timeout":
-            rec.verdict = Verdict.TIMEOUT.value
-            rec.reason = f"GPU run exceeded {self.timeout}s"
-            return rec
-        if gpu.status == "error":
-            verdict, reason = classify_gpu_error(gpu.error)
-            rec.verdict = verdict.value
-            rec.reason = reason
-            rec.detail = gpu.error.split("\n", 1)[0][:500]
-            return rec
-        assert gpu.result is not None
-        gpu.result.columns = cpu.result.columns
-        outcome = compare_results(cpu.result, gpu.result, mode == "ordered", self.tol)
+            rec.elapsed_gpu = gpu.elapsed
+            rec.phase_seconds["gpu_run"] = gpu.elapsed
+            if gpu.status == "crash":
+                return self._crashed(rec, gpu, "")
+            if gpu.status == "timeout":
+                rec.verdict = Verdict.TIMEOUT.value
+                rec.reason = f"GPU run exceeded {self.timeout}s"
+                return rec
+            if gpu.status == "error":
+                verdict, reason = classify_gpu_error(gpu.error)
+                rec.verdict = verdict.value
+                rec.reason = reason
+                rec.detail = gpu.error.split("\n", 1)[0][:500]
+                return rec
+            assert gpu.result is not None
+            baseline = gpu.result
+        else:
+            baseline = self._run_cpu(rec, repeat=True)
+            if baseline is None:
+                return rec
+        baseline.columns = cpu.columns
+        outcome = compare_results(cpu, baseline, mode == "ordered", self.tol)
+        rec.baseline_compared = True
+        if on_baseline_compared is not None:
+            on_baseline_compared()
         if not outcome.equal:
-            if self.cfg.oracle.ambiguity_filter and self._is_ambiguous(
-                sql, cpu.result, mode
-            ):
+            if self.cfg.oracle.ambiguity_filter and self._is_ambiguous(sql, cpu, mode):
                 rec.verdict = Verdict.AMBIGUOUS.value
                 rec.detail = outcome.detail
                 return rec
@@ -197,10 +221,30 @@ class Evaluator:
             rec.detail = f"compare={mode}: {outcome.detail}"
             rec.diffs = outcome.diffs
             return rec
-        self._run_variants(rec, sql, cpu.result, gpu.result, mode)
+        started = time.monotonic()
+        self._run_variants(rec, sql, cpu, baseline, mode)
+        rec.phase_seconds["setting_variants"] = time.monotonic() - started
         return rec
 
     # -- helpers -------------------------------------------------------------
+
+    def _run_cpu(self, rec: QueryRecord, *, repeat: bool = False) -> ResultSet | None:
+        run = self.s.run(rec.sql, gpu=False, timeout=self.cpu_timeout)
+        rec.elapsed_cpu += run.elapsed
+        rec.phase_seconds["cpu_repeat_run" if repeat else "cpu_run"] = run.elapsed
+        if run.status == "ok":
+            assert run.result is not None
+            return run.result
+        phase = "CPU repeat" if repeat else "CPU phase"
+        if run.status == "crash":
+            self._crashed(rec, run, f"{phase}: ")
+        elif run.status == "timeout":
+            rec.verdict = Verdict.CPU_TIMEOUT.value
+            rec.reason = f"{phase} exceeded {self.cpu_timeout}s"
+        else:
+            rec.verdict = Verdict.CPU_ERROR.value
+            rec.reason = run.error.split("\n", 1)[0][:200]
+        return None
 
     def _type_columns(self, sql: str, result: ResultSet) -> None:
         """Replace the shell's name-only columns with DESCRIBE's exact types.
@@ -235,7 +279,7 @@ class Evaluator:
                     permutation_seed=self.dataset.seed + 1,
                 )
             self.s.use(self.perm_alias)
-            perm = self.s.run(sql, gpu=False, timeout=self.timeout)
+            perm = self.s.run(sql, gpu=False, timeout=self.cpu_timeout)
         finally:
             self.s.use(self.alias)
         if perm.status != "ok" or perm.result is None:
@@ -354,7 +398,7 @@ class Evaluator:
             )
 
         def cpu_ok(sql: str, typed: bool = False) -> RunResult | None:
-            res = self.s.run(sql, gpu=False, timeout=self.timeout)
+            res = self.s.run(sql, gpu=False, timeout=self.cpu_timeout)
             if res.status != "ok" or res.result is None:
                 return None
             if typed:  # only result comparisons need the types
@@ -540,6 +584,7 @@ def worker_main(args: WorkerArgs, cfg: FuzzConfig, out: Any, stop: Any) -> None:
             if args.max_queries is not None and done_queries >= args.max_queries:
                 break
             ds_seed = args.seed * 1000 + dataset_idx
+            generation_start = time.monotonic()
             ds = data_gen.generate(ds_seed)
             stem = f"w{w}-s{args.spawn_id}-d{dataset_idx}"
             alias = f"fz{w}_{dataset_idx}"
@@ -547,6 +592,14 @@ def worker_main(args: WorkerArgs, cfg: FuzzConfig, out: Any, stop: Any) -> None:
             (run_dir / "datasets" / f"{stem}.sql").write_text(
                 f"-- siriusfuzz dataset {stem} (seed {ds_seed})\n{ds.schema_sql()}\n{ds.data_sql()}\nCHECKPOINT;\n"
             )
+            send(
+                {
+                    "type": "accounting",
+                    "stats": {"data_generation": time.monotonic() - generation_start},
+                    "dataset": stem,
+                }
+            )
+            load_start = time.monotonic()
             try:
                 session.load_dataset(ds, alias)
             except Exception as e:  # noqa: BLE001
@@ -554,11 +607,22 @@ def worker_main(args: WorkerArgs, cfg: FuzzConfig, out: Any, stop: Any) -> None:
                 send({"type": "done", "reason": f"dataset load failed: {e}"})
                 return
             evaluator.set_dataset(ds, alias)
+            load_seconds = time.monotonic() - load_start
+            send(
+                {
+                    "type": "accounting",
+                    "stats": {"data_loading": load_seconds},
+                    "dataset": stem,
+                }
+            )
+            log(
+                f"dataset loaded: {stem} rows={sum(t.row_count for t in ds.all_tables)} load_seconds={load_seconds:.3f}"
+            )
             send(
                 {
                     "type": "dataset",
                     "stem": stem,
-                    "rows": sum(len(t.rows) for t in ds.tables),
+                    "rows": sum(t.row_count for t in ds.all_tables),
                 }
             )
             if dataset_idx == 0 and session.gpu_available:
@@ -579,23 +643,51 @@ def worker_main(args: WorkerArgs, cfg: FuzzConfig, out: Any, stop: Any) -> None:
                     break
                 if args.max_queries is not None and done_queries >= args.max_queries:
                     break
+                generation_start = time.monotonic()
                 query = qgen.generate()
+                send({"type": "generated"})
+                send(
+                    {
+                        "type": "accounting",
+                        "stats": {
+                            "query_generation": time.monotonic() - generation_start
+                        },
+                        "dataset": stem,
+                    }
+                )
                 new_stats = qgen.stats - reported_stats
                 if new_stats:
                     send({"type": "stats", "stats": dict(new_stats)})
                     reported_stats = qgen.stats.copy()
                 sql = query.sql()
+                generator_tags = sorted(new_stats)
                 send(
                     {
                         "type": "begin",
                         "sql": sql,
                         "dataset": stem,
                         "labels": labels(query),
+                        "generator_tags": generator_tags,
                     }
                 )
                 try:
+                    eval_start = time.monotonic()
                     session.begin_query(sql)
-                    rec = evaluator.evaluate(query, sql, w, stem, ds_seed)
+                    rec = evaluator.evaluate(
+                        query,
+                        sql,
+                        w,
+                        stem,
+                        ds_seed,
+                        on_baseline_compared=lambda: send(
+                            {"type": "baseline_compared"}
+                        ),
+                    )
+                    eval_seconds = time.monotonic() - eval_start
+                    rec.phase_seconds["evaluation_other"] = max(
+                        0.0, eval_seconds - sum(rec.phase_seconds.values())
+                    )
+                    rec.generator_tags = generator_tags
                     rec.evidence = dict(session.evidence)
                     send({"type": "result", "record": asdict(rec)})
                     if (
@@ -604,7 +696,17 @@ def worker_main(args: WorkerArgs, cfg: FuzzConfig, out: Any, stop: Any) -> None:
                         and wants_reduction(rec, args.mode, reduced)
                     ):
                         session.stage = "reduction"
+                        reduction_start = time.monotonic()
                         evaluator.reduce(rec, query)
+                        send(
+                            {
+                                "type": "accounting",
+                                "stats": {
+                                    "reduction": time.monotonic() - reduction_start
+                                },
+                                "dataset": stem,
+                            }
+                        )
                         send({"type": "reduction", "record": asdict(rec)})
                 except Exception as e:  # noqa: BLE001
                     # Harness bug or a shell that would not restart: the orchestrator
@@ -714,19 +816,35 @@ class OrchestratorOptions:
     mode: str = "correctness"
 
 
+@dataclass
+class InFlightQuery:
+    sql: str
+    dataset: str
+    started: float
+    labels: list[str]
+    generator_tags: list[str]
+    baseline_compared: bool = False
+    result_reported: bool = False
+
+    @property
+    def pending_baseline(self) -> bool:
+        return self.baseline_compared and not self.result_reported
+
+
 class Orchestrator:
     def __init__(
         self, cfg: FuzzConfig, report: Report, seed: int, opts: OrchestratorOptions
     ):
         self.cfg = cfg
         self.report = report
+        self.report.workers = opts.workers
         self.seed = seed
         self.opts = opts
         self.ctx = mp.get_context("spawn")
         self.queue = Mailbox(report.run_dir / "messages")
         self.stop = self.ctx.Event()
         self.procs: dict[int, Any] = {}
-        self.inflight: dict[int, tuple[str, str, float, list[str]]] = {}
+        self.inflight: dict[int, InFlightQuery] = {}
         self.stderr_paths: dict[int, str] = {}
         self.last_seen: dict[int, float] = {}
         self.respawns = 0
@@ -863,8 +981,27 @@ class Orchestrator:
                     msg = self.queue.get_nowait()
                 except queue_mod.Empty:
                     break
-                if msg["type"] in ("result", "reduction", "stats"):
+                if msg["type"] in (
+                    "begin",
+                    "baseline_compared",
+                    "result",
+                    "reduction",
+                    "idle",
+                    "stats",
+                    "generated",
+                    "accounting",
+                ):
                     self._handle(msg, set())
+            # A baseline can finish before shutdown interrupts ambiguity checks
+            # or setting variants. Give any queued final result precedence.
+            for w, info in self.inflight.items():
+                if info.pending_baseline:
+                    self.report.add(
+                        self._inflight_record(
+                            w, info, Verdict.BASELINE_ONLY, self.report.stop_reason
+                        )
+                    )
+                    self.total_results += 1
         return self.report.finish()
 
     def _run(self) -> None:
@@ -910,7 +1047,7 @@ class Orchestrator:
                         self._worker_died(w, p, finished)
                     continue
                 sql_info = self.inflight.get(w)
-                if sql_info is not None and self._overdue(w, sql_info[2], now):
+                if sql_info is not None and self._overdue(w, sql_info.started, now):
                     self._worker_hung(w, p, sql_info, finished)
                 elif sql_info is None and self._overdue(
                     w, self.last_seen[w], now, self.opts.startup_timeout
@@ -962,13 +1099,20 @@ class Orchestrator:
         self.last_seen[w] = time.time()
         t = msg["type"]
         if t == "begin":
-            self.inflight[w] = (
+            self.inflight[w] = InFlightQuery(
                 msg["sql"],
                 msg["dataset"],
                 time.time(),
                 msg.get("labels", []),
+                msg.get("generator_tags", []),
             )
+        elif t == "baseline_compared":
+            if w in self.inflight:
+                self.inflight[w].baseline_compared = True
         elif t == "result":
+            if w in self.inflight:
+                # A later reducer failure is a separate observation.
+                self.inflight[w].result_reported = True
             rec = QueryRecord(**msg["record"])
             name = self.report.add(rec)
             self.total_results += 1
@@ -982,6 +1126,10 @@ class Orchestrator:
             self.report.datasets += 1
         elif t == "stats":
             self.report.add_feature_stats(msg["stats"])
+        elif t == "generated":
+            self.report.generated += 1
+        elif t == "accounting":
+            self.report.add_accounting(msg["stats"], w, msg.get("dataset"))
         elif t == "canary":
             self._say(
                 f"[w{w}] interception canary: {'ok' if msg['ok'] else 'FAILED'} ({msg['why']})"
@@ -1001,9 +1149,16 @@ class Orchestrator:
                     {
                         "worker": w,
                         "reason": reason,
-                        "sql": sql_info[0] if sql_info else None,
+                        "sql": sql_info.sql if sql_info else None,
                     }
                 )
+                if sql_info and sql_info.pending_baseline:
+                    self.report.add(
+                        self._inflight_record(
+                            w, sql_info, Verdict.HARNESS_ERROR, reason
+                        )
+                    )
+                    self.total_results += 1
                 p = self.procs.get(w)
                 if p is not None:
                     self._kill_worker(w, p, wait=False)
@@ -1031,6 +1186,34 @@ class Orchestrator:
             fh.seek(max(0, size - 16000))
             return fh.read().decode("utf-8", "replace")
 
+    def _inflight_record(
+        self,
+        worker: int,
+        info: InFlightQuery,
+        verdict: Verdict,
+        reason: str,
+        detail: str = "",
+    ) -> QueryRecord:
+        return QueryRecord(
+            worker,
+            info.dataset,
+            self.seed,
+            info.sql,
+            verdict.value,
+            reason=reason,
+            detail=detail,
+            labels=[] if info.result_reported else info.labels,
+            generator_tags=[] if info.result_reported else info.generator_tags,
+            baseline_compared=info.pending_baseline,
+        )
+
+    def _record_worker_failure(self, info: InFlightQuery, rec: QueryRecord) -> None:
+        # A running reducer candidate has its own SQL and finding, but the
+        # original generated query already consumed its one result slot.
+        self.report.add(rec, reduction=info.result_reported)
+        if not info.result_reported:
+            self.total_results += 1
+
     def _worker_died(self, w: int, p: Any, finished: set[int]) -> None:
         info = self.inflight.pop(w, None)
         finished.add(w)
@@ -1039,17 +1222,7 @@ class Orchestrator:
         tail = self._stderr_tail(w)
         reason = extract_crash_reason(tail, p.exitcode)
         if info is not None:
-            sql, stem, _, query_labels = info
-            rec = QueryRecord(
-                w,
-                stem,
-                self.seed,
-                sql,
-                Verdict.CRASH.value,
-                reason=reason,
-                detail=tail[-4000:],
-                labels=query_labels,
-            )
+            rec = self._inflight_record(w, info, Verdict.CRASH, reason, tail[-4000:])
             self._attach_active(w, rec)
             if self._reducer_outside_query(rec):
                 self.report.status = "incomplete"
@@ -1059,8 +1232,7 @@ class Orchestrator:
                 return
             if rec.context.get("phase") == "cpu":
                 rec.reason = "CPU phase: " + rec.reason
-            self.report.add(rec)
-            self.total_results += 1
+            self._record_worker_failure(info, rec)
             self._say(f"[w{w}] CRASH (exit {p.exitcode}) during query: {reason[:120]}")
         elif p.exitcode not in (0, None):
             self.report.status = "incomplete"
@@ -1079,23 +1251,19 @@ class Orchestrator:
         self,
         w: int,
         p: Any,
-        info: tuple[str, str, float, list[str]],
+        info: InFlightQuery,
         finished: set[int],
     ) -> None:
-        sql, stem, since, query_labels = info
         self.inflight.pop(w, None)
         self._kill_worker(w, p, wait=False)
         finished.add(w)
         tail = self._stderr_tail(w)
-        rec = QueryRecord(
+        rec = self._inflight_record(
             w,
-            stem,
-            self.seed,
-            sql,
-            Verdict.TIMEOUT.value,
-            reason=f"no progress for {time.time() - since:.0f}s; worker killed",
+            info,
+            Verdict.TIMEOUT,
+            reason=f"no progress for {time.time() - info.started:.0f}s; worker killed",
             detail=tail[-4000:],
-            labels=query_labels,
         )
         self._attach_active(w, rec)
         if self._reducer_outside_query(rec):
@@ -1106,9 +1274,8 @@ class Orchestrator:
             return
         if rec.context.get("phase") == "cpu":
             rec.verdict = Verdict.CPU_TIMEOUT.value
-        self.report.add(rec)
-        self.total_results += 1
-        self._say(f"[w{w}] HANG: killed after {time.time() - since:.0f}s")
+        self._record_worker_failure(info, rec)
+        self._say(f"[w{w}] HANG: killed after {time.time() - info.started:.0f}s")
         self._maybe_respawn(w, finished, after_pid=p.pid)
 
     def _maybe_respawn(

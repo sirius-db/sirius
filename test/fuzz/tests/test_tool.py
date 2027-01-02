@@ -205,6 +205,18 @@ class ToolTests(unittest.TestCase):
                     self.assertIsNone(_engine(args, cfg).extension)
                     args.cpu_only = False
 
+    def test_plain_duckdb_recognizes_an_unloaded_extension_setting(self):
+        session = Session("duckdb", None, None, pathlib.Path("."), 0)
+        with patch.object(
+            session.shell,
+            "execute",
+            return_value=ShellResult(
+                "error",
+                error='Catalog Error: Setting with name "gpu_execution" is not in the catalog, but it exists in the sirius extension.',
+            ),
+        ):
+            self.assertFalse(session._disable_gpu())
+
     def test_loadable_extension_is_loaded_before_sql_and_reloaded_on_restart(self):
         with tempfile.TemporaryDirectory() as tmp:
             session = Session(
@@ -360,6 +372,7 @@ class ToolTests(unittest.TestCase):
         defaults = build_parser().parse_args(["selftest", "--queries", "100"])
         with patch("siriusfuzz.cli.cmd_run", return_value=0):
             self.assertEqual(cmd_selftest(defaults), 0)
+        self.assertIsNone(defaults.prior_signatures)
         default_cfg = load_config(None, defaults.set)
         self.assertEqual(default_cfg.data.rows, [8, 16])
         self.assertEqual(default_cfg.features.joins.max_tables, 2)
@@ -375,6 +388,34 @@ class ToolTests(unittest.TestCase):
         self.assertEqual(cfg.data.rows, [20, 30])
         self.assertEqual(cfg.features.joins.max_tables, 2)
         self.assertEqual(cfg.features.subqueries.max_depth, 1)
+
+    @unittest.skipUnless(SHELL, "no DuckDB shell available")
+    def test_selftest_reports_cpu_comparisons_in_yield_history(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            args = build_parser().parse_args(
+                [
+                    "selftest",
+                    "--queries",
+                    "3",
+                    "--seed",
+                    "42",
+                    "--shell",
+                    SHELL,
+                    "--out",
+                    tmp,
+                ]
+            )
+            self.assertEqual(cmd_selftest(args), 0)
+            row = json.loads((pathlib.Path(tmp) / "yield.jsonl").read_text())
+            self.assertEqual(row["backend"], "cpu")
+            env = json.loads(
+                (pathlib.Path(row["run_dir"]) / "environment.json").read_text()
+            )
+            self.assertEqual(row["shell_sha256"], env["shell"]["sha256"])
+            self.assertIsNone(row["extension_sha256"])
+            self.assertGreater(row["budget"]["compared"], 0)
+            self.assertIn("cpu_repeat_run", row["accounting"])
+            self.assertNotIn("gpu_run", row["accounting"])
 
     def test_startup_crash_does_not_exhaust_query_restart_budget(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -444,6 +485,19 @@ class ToolTests(unittest.TestCase):
             (pathlib.Path(tmp) / "partial.json.tmp").write_text('{"unfinished":')
             box.put({"type": "result", "record": "complete"})
             self.assertEqual(box.get_nowait()["record"], "complete")
+
+    def test_mailbox_drains_queued_events_before_new_arrivals(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            box = Mailbox(pathlib.Path(tmp))
+            for event in ("begin", "baseline_compared", "result"):
+                box.put({"type": event})
+            with patch.object(pathlib.Path, "glob", wraps=box.directory.glob) as scan:
+                self.assertEqual(box.get_nowait()["type"], "begin")
+                box.put({"type": "idle"})
+                self.assertEqual(box.get_nowait()["type"], "baseline_compared")
+                self.assertEqual(box.get_nowait()["type"], "result")
+                self.assertEqual(scan.call_count, 1)
+                self.assertEqual(box.get_nowait()["type"], "idle")
 
     def test_cancellation_kills_the_workers_shell(self):
         with tempfile.TemporaryDirectory() as tmp:

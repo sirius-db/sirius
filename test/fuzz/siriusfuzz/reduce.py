@@ -79,7 +79,12 @@ def select_edits(sel: Select) -> list[Edit]:
     edits: list[Edit] = []
     if sel.limit is not None or sel.offset is not None:
         edits.append(("drop_limit",))
-    if sel.order_by and sel.limit is None and sel.offset is None:
+    if (
+        sel.order_by
+        and not sel.distinct_on
+        and sel.limit is None
+        and sel.offset is None
+    ):
         edits.append(("drop_order",))
     if sel.where is not None:
         edits.append(("drop_where",))
