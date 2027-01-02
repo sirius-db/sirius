@@ -1,0 +1,20 @@
+{
+  "version" : 3,
+  "id" : 0,
+  "fields" : [ {
+    "id" : 0,
+    "name" : "id",
+    "type" : "BIGINT NOT NULL"
+  } ],
+  "highestFieldId" : 0,
+  "partitionKeys" : [ ],
+  "primaryKeys" : [ ],
+  "options" : {
+    "bucket" : "-1",
+    "write-only" : "true",
+    "manifest.format" : "avro",
+    "file.format" : "parquet",
+    "manifest.compression" : "zstd"
+  },
+  "timeMillis" : 1797607179920
+}

@@ -562,6 +562,92 @@ TEST_CASE("Results keep backing after plan and attempt owners finish", "[scan_pr
   CHECK(provider.outstanding() == 0);
   CHECK(provider.seen->allocated_bytes == 0);
 }
+TEST_CASE("A reservation can outlive consumption without taking a permit",
+          "[scan_preparation][ledger]")
+{
+  test_reservation_provider provider;
+  bool returned_after_grant = false;
+  auto ledger               = std::make_unique<preparation_ledger>(provider);
+  CHECK_FALSE(ledger->reservation_lifetime());
+  auto decision = ledger->admit(sample(), host);
+  REQUIRE(decision.deferred);
+  auto held = ledger->reservation_lifetime();
+  REQUIRE(held);
+  auto permit = std::shared_ptr<void>(
+    &returned_after_grant, [&](void*) { returned_after_grant = provider.outstanding() == 0; });
+  CHECK_THROWS_AS(ledger->hold_until_release({}), std::logic_error);
+  ledger->hold_until_release(std::move(permit));
+  CHECK_THROWS_AS(ledger->hold_until_release(std::make_shared<int>()), std::logic_error);
+  preparation_admission admission(std::move(ledger), decision);
+  auto runtime = admission.consume();
+  CHECK(runtime->reservation_lifetime() == held);
+  CHECK(runtime->permits_in_flight() == 0);
+  CHECK(provider.seen->requests == 1);
+  CHECK(provider.seen->allocations == 0);
+  runtime->close();
+  CHECK_FALSE(runtime->reservation_lifetime());
+  CHECK_THROWS_AS(runtime->hold_until_release(std::make_shared<int>()), std::logic_error);
+  runtime.reset();
+  CHECK(provider.outstanding() == 1);
+  CHECK_FALSE(returned_after_grant);
+  held.reset();
+  CHECK(provider.outstanding() == 0);
+  CHECK(returned_after_grant);
+}
+
+TEST_CASE("Admission finish releases the final statement permit outside its lock",
+          "[scan_preparation][ledger]")
+{
+  enum class last_owner { admission, reservation, runtime };
+  auto last = GENERATE(last_owner::admission, last_owner::reservation, last_owner::runtime);
+  CAPTURE(last);
+  test_reservation_provider provider;
+  int releases               = 0;
+  bool grant_returned        = false;
+  bool completed_in_callback = false;
+  std::future<void> nested;
+  std::weak_ptr<preparation_admission> weak;
+  auto ledger   = std::make_unique<preparation_ledger>(provider);
+  auto decision = ledger->admit(sample(), host);
+  REQUIRE(decision.deferred);
+  auto held = last == last_owner::reservation ? ledger->reservation_lifetime() : nullptr;
+  ledger->hold_until_release(std::shared_ptr<void>(&releases, [&](void*) noexcept {
+    ++releases;
+    grant_returned = provider.outstanding() == 0;
+    // A peer avoids recursively locking a nonrecursive mutex on regression.
+    // Keep the future outside the callback so a timeout can unwind finish first.
+    try {
+      auto owner = weak.lock();
+      if (!owner) return;
+      nested                = std::async(std::launch::async, [owner] { owner->finish(); });
+      completed_in_callback = nested.wait_for(sirius::scan_manager::test::cleanup_probe_timeout) ==
+                              std::future_status::ready;
+    } catch (...) {
+      completed_in_callback = false;
+    }
+  }));
+  auto owner   = std::make_shared<preparation_admission>(std::move(ledger), decision);
+  weak         = owner;
+  auto runtime = last == last_owner::runtime ? owner->consume() : nullptr;
+  REQUIRE(provider.outstanding() == 1);
+  owner->finish();
+  CHECK_THROWS_AS(owner->consume(), std::logic_error);
+  if (last != last_owner::admission) {
+    CHECK(provider.outstanding() == 1);
+    CHECK(releases == 0);
+    held.reset();
+    runtime.reset();
+  }
+  REQUIRE(nested.valid());
+  nested.get();
+  CHECK(completed_in_callback);
+  CHECK(grant_returned);
+  owner->finish();
+  owner.reset();
+  CHECK(releases == 1);
+  CHECK(provider.outstanding() == 0);
+}
+
 TEST_CASE("Unexecuted admission releases its grant on finish or destruction",
           "[scan_preparation][ledger]")
 {
