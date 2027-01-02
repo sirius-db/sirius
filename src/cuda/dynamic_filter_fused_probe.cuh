@@ -98,7 +98,34 @@ struct set_lookup {
   SetRef set;
   __device__ __forceinline__ bool operator()(key_type key) const noexcept
   {
-    return set.contains(key) || key == detail::set_sentinel<key_type>::value;
+    return contains(key) || key == detail::set_sentinel<key_type>::value;
+  }
+
+  /// Same probe sequence and result as `SetRef::contains`, but each bucket is read with one
+  /// aligned vector load: cuco's bucket accessor does not tell the compiler that buckets are
+  /// aligned, so it reads every slot with its own scalar load. Once the pinned cuco's
+  /// `bucket_storage_ref::operator[]` asserts that alignment, `SetRef::contains` can replace this.
+  __device__ __forceinline__ bool contains(key_type key) const noexcept
+  {
+    using storage_ref_type     = decltype(set.storage_ref());
+    using bucket_type          = typename storage_ref_type::bucket_type;
+    constexpr auto bucket_size = SetRef::bucket_size;
+    constexpr auto alignment   = storage_ref_type::alignment;
+    auto const storage         = set.storage_ref();
+    auto const empty           = set.empty_key_sentinel();
+    auto probing_iter =
+      set.probing_scheme().template make_iterator<bucket_size>(key, storage.extent());
+    auto const init_idx = *probing_iter;
+    while (true) {
+      auto const bucket_slots = *static_cast<bucket_type const*>(
+        __builtin_assume_aligned(storage.data() + *probing_iter, alignment));
+      for (auto i = 0; i < bucket_size; ++i) {
+        if (bucket_slots[i] == empty) { return false; }
+        if (bucket_slots[i] == key) { return true; }
+      }
+      ++probing_iter;
+      if (*probing_iter == init_idx) { return false; }
+    }
   }
 };
 
