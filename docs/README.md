@@ -1,4 +1,5 @@
 <p align="center">
+  <!-- Follow GitHub's selected theme. Logo geometry and CSS usage: logo/README.md. -->
   <a href="logo/sirius_dark_full.svg#gh-dark-mode-only">
     <img src="logo/sirius_dark_full.svg" alt="Sirius" width="500"/>
   </a>
