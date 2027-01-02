@@ -411,7 +411,7 @@ scan_statistics cached_statistics(duckdb::ClientContext& context,
 }
 
 /// statistics_of for each file \p scan has not resolved. Footers that must be read are read on
-/// DuckDB's worker threads, since each may cost an object-store request. Rethrows the first
+/// DuckDB's async threads, since each may wait for an object-store request. Rethrows the first
 /// failure.
 void read_unresolved(duckdb::ClientContext& context,
                      std::vector<duckdb::OpenFileInfo> const& files,
@@ -424,7 +424,7 @@ void read_unresolved(duckdb::ClientContext& context,
   if (scan.unresolved.size() == 1) {
     read(scan.unresolved.front());
   } else if (!scan.unresolved.empty()) {
-    duckdb::TaskExecutor executor(context);
+    duckdb::TaskExecutor executor(context, duckdb::TaskSchedulerType::ASYNC);
     for (auto i : scan.unresolved) {
       executor.ScheduleTask(duckdb::make_uniq<footer_read_task>(executor, [&read, i] { read(i); }));
     }
