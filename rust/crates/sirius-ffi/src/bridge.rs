@@ -24,6 +24,22 @@ mod ffi {
         kHeader,
     }
 
+    /// Terminal execution status, independent of optional diagnostic text.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    #[repr(u8)]
+    enum ExecutionStatus {
+        #[cxx_name = "kSuccess"]
+        Success,
+        #[cxx_name = "kCancelled"]
+        Cancelled,
+        #[cxx_name = "kAllocationFailure"]
+        AllocationFailure,
+        #[cxx_name = "kSourceError"]
+        SourceError,
+        #[cxx_name = "kFailed"]
+        Failed,
+    }
+
     /// Named fields for building an [`ObjectStoreConfig`] snapshot; see the C++ struct for
     /// the meaning of each field. `Debug` redacts all seven text values; transport and
     /// signing mode remain visible.
@@ -48,6 +64,7 @@ mod ffi {
         // declarations above against them instead of emitting a second definition.
         type Transport;
         type SigningMode;
+        type ExecutionStatus;
 
         /// RAII handle to an initialized Sirius engine context.
         type Context;
@@ -197,6 +214,12 @@ mod ffi {
         /// Execute the fragment and block until its pipelines finish.
         fn run(self: Pin<&mut Fragment>) -> Result<()>;
 
+        type Cancellation;
+        fn cancel(self: &Cancellation);
+        fn start(self: Pin<&mut Fragment>) -> Result<UniquePtr<Cancellation>>;
+        fn wait(self: Pin<&mut Fragment>) -> Result<ExecutionStatus>;
+        fn execution_error(self: &Fragment) -> &CxxString;
+
         /// Write a result fragment's rows into the Arrow C Data Interface stream at
         /// `out_stream_addr`.
         ///
@@ -233,11 +256,11 @@ impl std::fmt::Debug for ffi::ObjectStoreConfigArgs {
 }
 
 pub use ffi::{
-    Context, ObjectStoreConfig, ObjectStoreConfigArgs, SigningMode, Transport,
+    Context, ExecutionStatus, ObjectStoreConfig, ObjectStoreConfigArgs, SigningMode, Transport,
     drop_object_store_prefix, make_context, make_context_from_config,
     make_context_from_config_with_object_store, make_object_store_config,
     object_store_config_for_uri, stream_view_name,
 };
 // A raw fragment keeps a reference to its context, so its constructor is not public: the safe
 // `crate::Fragment` is the only way to make one.
-pub(crate) use ffi::{Fragment, make_fragment};
+pub(crate) use ffi::{Cancellation, Fragment, make_fragment};

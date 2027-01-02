@@ -8,7 +8,10 @@ use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema};
 use parquet::arrow::ArrowWriter;
 use prost::Message;
-use sirius_ffi::{Fragment, SiriusContext, SiriusError, SubstraitResult, stream_view_name};
+use sirius_ffi::{
+    Cancellation, ExecutionStatus, Fragment, SiriusContext, SiriusError, SubstraitResult,
+    stream_view_name,
+};
 use substrait::proto::{NamedStruct, Plan, PlanRel, ReadRel, Rel, RelRoot, Type, plan_rel, rel};
 
 static GPU_CONTEXT_LOCK: Mutex<()> = Mutex::new(());
@@ -460,6 +463,7 @@ fn fragment_is_send_and_context_is_send_and_sync() {
     fn assert_send<T: Send>() {}
     fn assert_send_and_sync<T: Send + Sync>() {}
     assert_send::<Fragment>();
+    assert_send_and_sync::<Cancellation>();
     assert_send_and_sync::<SiriusContext>();
 }
 
@@ -480,6 +484,8 @@ fn fragment_calls_return_sirius_error() {
         takes(fragment.relay_from(source, 2, 1, 0));
         takes(fragment.close_input(1, 0));
         takes(fragment.run());
+        takes(fragment.start());
+        takes(fragment.wait());
         takes(fragment.output_batch_count(2));
         takes(fragment.output_row_count(2));
         takes(fragment.output_types());
@@ -500,4 +506,87 @@ fn unbuilt_run_preserves_the_engine_exception() {
         }
         other => panic!("expected the original engine exception, got {other:?}"),
     }
+}
+
+#[test]
+fn async_rejection_retry_relay_and_late_cancel() {
+    let _guard = gpu_lock();
+    let dir = tempfile::tempdir().unwrap();
+    let (plan, expected) = parquet_fixture(dir.path(), "async.parquet", 5..24);
+    let ctx = SiriusContext::new().unwrap();
+    let mut sender = built_scan_into_stream(&ctx, &plan, 7);
+    let mut receiver = built_stream_reader(&ctx, 7);
+    assert!(matches!(receiver.start(), Err(SiriusError::Submission(_))));
+    assert!(matches!(receiver.wait(), Err(SiriusError::Engine(_))));
+    let stale = sender.start().unwrap();
+    assert!(receiver.relay_from(&mut sender, 7, 7, 0).is_err());
+    assert!(sender.output_row_count(7).is_err());
+    sender.wait().unwrap();
+    assert!(sender.wait().is_err());
+    assert!(receiver.relay_from(&mut sender, 7, 7, 0).unwrap() > 0);
+    drop(sender);
+    drop(ctx);
+    let signal = receiver.start().unwrap();
+    stale.cancel();
+    let result = std::thread::spawn(move || {
+        receiver.wait().unwrap();
+        receiver.result_to_arrow().unwrap()
+    })
+    .join()
+    .unwrap();
+    signal.cancel();
+    assert_eq!(rows(&result), expected);
+}
+
+#[test]
+fn async_execution_failure_is_distinct_from_rejection() {
+    let _guard = gpu_lock();
+    let dir = tempfile::tempdir().unwrap();
+    let (plan, _) = parquet_fixture(dir.path(), "vanished.parquet", 1..100);
+    let ctx = SiriusContext::new().unwrap();
+    let mut reader = ctx.fragment().unwrap();
+    reader.build(&plan).unwrap();
+    std::fs::remove_file(dir.path().join("vanished.parquet")).unwrap();
+    let stop = reader.start().expect("physical read follows submission");
+    let error = reader.wait().expect_err("file removed after binding");
+    assert!(matches!(error, SiriusError::Execution { .. }), "{error:?}");
+    stop.cancel();
+    assert!(reader.result_to_arrow().is_err());
+    let (next, expected) = parquet_fixture(dir.path(), "next.parquet", 5..10);
+    assert_eq!(run_result_fragment(&ctx, &next), expected);
+}
+
+#[test]
+fn async_schema_drift_reports_source_error() {
+    let _guard = gpu_lock();
+    let dir = tempfile::tempdir().unwrap();
+    let (plan, _) = parquet_fixture(dir.path(), "input.parquet", 1..6);
+    let ctx = SiriusContext::new().unwrap();
+    let mut reader = ctx.fragment().unwrap();
+    reader.build(&plan).unwrap();
+
+    // Replace a bound input with a valid file whose projected columns are absent.
+    let path = dir.path().join("replacement.parquet");
+    let batch =
+        RecordBatch::try_from_iter([("other", Arc::new(Int64Array::from(vec![1])) as ArrayRef)])
+            .unwrap();
+    let mut writer =
+        ArrowWriter::try_new(std::fs::File::create(&path).unwrap(), batch.schema(), None).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+    std::fs::rename(path, dir.path().join("input.parquet")).unwrap();
+
+    let _stop = reader.start().unwrap();
+    let error = reader.wait().unwrap_err();
+    assert!(
+        matches!(
+            error,
+            SiriusError::Execution {
+                status: ExecutionStatus::SourceError,
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+    assert!(reader.result_to_arrow().is_err());
 }

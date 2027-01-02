@@ -128,6 +128,7 @@ TEST_CASE("Fragment::build() failure during resolve_inputs() rolls back cleanly"
   auto first = sirius::ffi::make_fragment(*context);
   declare_unresolvable_column(*first, "not_a_real_type_xyz");
   REQUIRE_THROWS(first->build(""));
+  require_build_fails_without_transaction_exception(*first);
 
   auto second = sirius::ffi::make_fragment(*context);
   declare_unresolvable_column(*second, "also_not_a_real_type_xyz");

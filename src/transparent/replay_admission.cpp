@@ -27,6 +27,7 @@
 
 #include <cstdlib>
 #include <new>
+#include <string_view>
 
 namespace sirius::transparent {
 late_failure_trace::~late_failure_trace() noexcept
@@ -98,43 +99,45 @@ replay_admission admit_cpu_replay(duckdb::ClientContext& context,
 failure_cause classify_failure(std::exception_ptr error, late_failure_cause fallback)
 {
   if (!error) return {fallback, {}};
+  // The kind must survive an allocation failure copying optional diagnostics.
+  auto describe = [](late_failure_cause cause,
+                     const char* detail,
+                     std::string_view reason = {}) -> failure_cause {
+    try {
+      return {cause, detail, std::string(reason)};
+    } catch (std::bad_alloc const&) {
+      return {cause, {}};
+    }
+  };
   try {
     std::rethrow_exception(error);
   } catch (classified_execution_error const& e) {
-    return {e.cause, e.what(), e.reason};
+    return describe(e.cause, e.what(), e.reason);
   } catch (arrow_schema_drift_error const& e) {
-    return {late_failure_cause::physical_input, e.what(), kArrowSchemaDrift};
+    return describe(late_failure_cause::physical_input, e.what(), kArrowSchemaDrift);
   } catch (op::scan::unsupported_physical_input const& e) {
-    return {late_failure_cause::physical_input, e.what()};
+    return describe(late_failure_cause::physical_input, e.what());
   } catch (op::scan::certificate_incomplete const& e) {
-    return {late_failure_cause::certificate, e.what()};
+    return describe(late_failure_cause::certificate, e.what());
   } catch (cucascade::io::descriptor_mismatch_error const& e) {
-    return {late_failure_cause::reader_io, e.what()};
+    return describe(late_failure_cause::reader_io, e.what());
   } catch (duckdb::InterruptException const& e) {
-    try {
-      return {late_failure_cause::cancelled, e.what()};
-    } catch (std::bad_alloc const&) {
-      return {late_failure_cause::cancelled, {}};
-    }
+    return describe(late_failure_cause::cancelled, e.what());
   } catch (duckdb::IOException const& e) {
-    return {late_failure_cause::reader_io, e.what()};
+    return describe(late_failure_cause::reader_io, e.what());
   } catch (cucascade::io::credential_error const& e) {
-    return {late_failure_cause::reader_io, e.what()};
+    return describe(late_failure_cause::reader_io, e.what());
   } catch (cucascade::io::object_changed_error const& e) {
-    return {late_failure_cause::object_changed, e.what()};
+    return describe(late_failure_cause::object_changed, e.what());
   } catch (std::bad_alloc const& e) {
     const auto cause = fallback == late_failure_cause::oom_exhausted
                          ? fallback
                          : late_failure_cause::allocation_failure;
-    try {
-      return {cause, e.what()};
-    } catch (std::bad_alloc const&) {
-      return {cause, {}};
-    }
+    return describe(cause, e.what());
   } catch (std::exception const& e) {
-    return {fallback, e.what()};
+    return describe(fallback, e.what());
   } catch (...) {
-    return {fallback, "unknown exception"};
+    return describe(fallback, "unknown exception");
   }
 }
 }  // namespace sirius::transparent

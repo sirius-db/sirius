@@ -26,9 +26,10 @@ Keep the default per-thread reservation tracking mode. The runtime rejects
 even for a single slot. Conversions may change streams, and a per-stream tracker reset cannot safely race allocation
 on another user's stream.
 
-The FFI Context serializes streaming calls. Building an independent fragment does not retain
-a query admission permit. Running one holds a permit through execution and retirement.
-Nested execution windows fail explicitly.
+Each [FFI fragment](streaming-fragments.md#embedder-api-siriusfficontext-plus-fragment)
+has its own connection. Builds serialize with other builds and direct Substrait transactions,
+and retain no execution permit. Both synchronous and asynchronous fragments hold one permit
+each through execution and retirement. Nested execution windows fail explicitly.
 Independent DatabaseInstances sharing the process GPU allocator also require a separate ownership
 contract. Multiple connections to one DatabaseInstance use the shared runtime described here.
 

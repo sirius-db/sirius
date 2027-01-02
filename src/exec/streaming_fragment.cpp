@@ -29,7 +29,9 @@
 
 #include <cudf/types.hpp>
 
+#include <duckdb/common/exception/transaction_exception.hpp>
 #include <duckdb/main/query_result.hpp>
+#include <duckdb/transaction/meta_transaction.hpp>
 
 #include <algorithm>
 #include <memory>
@@ -351,9 +353,25 @@ duckdb::SiriusContext& streaming_fragment::claim_execution(const char* operation
   return sirius_ctx;
 }
 
-void streaming_fragment::run()
+void check_fragment_transaction(duckdb::ClientContext& context)
+{
+  auto& validity = context.ActiveTransaction().transaction_validity;
+  if (validity.IsInvalidated()) {
+    throw duckdb::TransactionException("Cannot commit: %s", validity.InvalidatedMessage());
+  }
+}
+
+void streaming_fragment::run(std::function<void()> commit)
 {
   execute(claim_execution("run()"), std::nullopt);
+  if (commit) {
+    try {
+      commit();
+    } catch (...) {
+      fail(std::current_exception());
+      throw;
+    }
+  }
   _phase = phase::ran;
 }
 
@@ -385,6 +403,7 @@ void streaming_fragment::start(std::function<void(std::exception_ptr)> on_comple
         try {
           transaction.BeginTransaction();
           execute(runtime, local);
+          check_fragment_transaction(_context);
           transaction.Commit();
         } catch (...) {
           if (transaction.HasActiveTransaction()) {
@@ -399,7 +418,7 @@ void streaming_fragment::start(std::function<void(std::exception_ptr)> on_comple
         return {};
       },
       [this, notify = std::move(on_complete)](std::exception_ptr error) noexcept {
-        _error = error;
+        _outcome.error = error;
         if (!error) {
           _phase = phase::ran;
         } else if (_phase != phase::run_failed) {
@@ -424,12 +443,17 @@ void streaming_fragment::start(std::function<void(std::exception_ptr)> on_comple
 
 void streaming_fragment::wait()
 {
-  if (!_worker.joinable()) {
+  if (auto error = join().error) { std::rethrow_exception(error); }
+}
+
+streaming_fragment::execution_outcome streaming_fragment::join()
+{
+  if (!joinable()) {
     throw sirius::invalid_input_exception(
       "streaming_fragment: wait() needs an outstanding start()");
   }
   _worker.join();
-  if (_error) { std::rethrow_exception(_error); }
+  return std::move(_outcome);
 }
 
 void streaming_fragment::fail(std::exception_ptr error) noexcept
@@ -452,7 +476,8 @@ void streaming_fragment::execute(duckdb::SiriusContext& runtime, std::optional<c
                               kFragmentQueryLabel,
                               query_admission::access::query,
                               token,
-                              _spec.admission);
+                              _spec.admission,
+                              &_outcome.open_error);
       },
       [&](auto& active) -> sirius::sirius_engine& {
         if (runtime.get_scan_manager().pin_registry_epoch() != _planned_pin_epoch) {
@@ -467,7 +492,12 @@ void streaming_fragment::execute(duckdb::SiriusContext& runtime, std::optional<c
       [&](auto& engine) {
         if (is_result()) { _result = engine.get_result(); }
       },
-      [](auto&, std::exception_ptr) { throw; });
+      [&](auto& active, std::exception_ptr) {
+        // The promise carries the original exception. Only the live window can tell
+        // e.g. exhausted OOM retries from other retries with the same exception type.
+        _outcome.cause = active.failure().cause;
+        throw;
+      });
     if (_result && _result->HasError()) { _result->ThrowError(); }
   } catch (...) {
     fail(std::current_exception());
@@ -478,7 +508,8 @@ void streaming_fragment::execute(duckdb::SiriusContext& runtime, std::optional<c
 std::size_t streaming_fragment::relay_from(streaming_fragment& source,
                                            stream_id_t source_stream_id,
                                            stream_id_t input_stream_id,
-                                           sender_id_t sender_id)
+                                           sender_id_t sender_id,
+                                           relay_scope scope)
 {
   require_built("relay_from()");
   auto const source_phase = source._phase.load();
@@ -500,9 +531,11 @@ std::size_t streaming_fragment::relay_from(streaming_fragment& source,
     throw sirius::invalid_input_exception(
       "streaming_fragment: relay_from() must run before this fragment's run()");
   }
-  if (&source._context != &_context) {
+  if (&source._context != &_context &&
+      (scope != relay_scope::runtime ||
+       &sirius_context_of(source._context) != &sirius_context_of(_context))) {
     throw sirius::invalid_input_exception(
-      "streaming_fragment: relay_from() requires both fragments to share a ClientContext");
+      "streaming_fragment: relay_from() requires both fragments to share the requested context");
   }
   if (source.is_result()) {
     throw sirius::invalid_input_exception(
