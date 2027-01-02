@@ -25,6 +25,7 @@
 #include "memory/defragmenter_oom_policy.hpp"
 #include "memory/device_transfer.hpp"
 #include "memory/size_arithmetic.hpp"
+#include "op/merge/windowed_merge_input.hpp"
 #include "op/scan/sirius_gpu_scan_operator.hpp"
 #include "op/scan/sirius_gpu_scan_operator_data.hpp"
 #include "pipeline/oom_reschedule_exception.hpp"
@@ -1105,6 +1106,16 @@ pipeline::reservation_size_info gpu_pipeline_task::get_estimated_reservation_siz
       scan_input && target_space
         ? scan_input->get_estimated_working_set_size_in_bytes(target_space->get_device_id())
         : ls._input_data->get_estimated_working_set_size_in_bytes();
+  } else if (input_type == op::operator_data_type::WINDOWED_MERGE && ls._input_data) {
+    // A windowed merge input sizes the window buffers, merge scratch and output its task
+    // allocates, and the batches the task converts whole because they are on another GPU than
+    // the one that runs it.
+    auto const* merge_input =
+      dynamic_cast<const op::merge::windowed_merge_input*>(ls._input_data.get());
+    working_set_bytes =
+      merge_input && target_space
+        ? merge_input->get_estimated_working_set_size_in_bytes(target_space->get_device_id())
+        : ls._input_data->get_estimated_working_set_size_in_bytes();
   }
 
   std::size_t num_batches = 0;
@@ -1132,6 +1143,12 @@ pipeline::reservation_size_info gpu_pipeline_task::get_estimated_reservation_siz
     // pipeline_memory_history may estimate below the current fresh batch's known decode working
     // set.
     if (input_type == op::operator_data_type::GPU_SCAN && !input_resident) {
+      info.peak_memory_estimate = std::max(info.peak_memory_estimate, working_set_bytes);
+    }
+    // The history of a merge pipeline mixes tasks that reuse the windows of a kept merger (a low
+    // peak) with tasks that allocate them and with one-shot partitions, so its estimate may be
+    // below the working set this task's input knows it allocates.
+    if (input_type == op::operator_data_type::WINDOWED_MERGE) {
       info.peak_memory_estimate = std::max(info.peak_memory_estimate, working_set_bytes);
     }
     // pipeline_memory_history keys estimates by input bytes, not carrier layout, so batches with

@@ -19,13 +19,15 @@
  * @brief Planning of `COPY (query) TO … (FORMAT sirius_discard)`: the query's plan ends in
  *        DISCARD_SINK → ungrouped SUM of the per-batch counts → the result collector, the sink's
  *        input port streams (PIPELINE barrier), `check_order` carries the ORDER BY keys into the
- *        sink or is turned off with a WARN, and every other COPY format still declines to DuckDB.
+ *        sink or is turned off with a WARN, the planned MERGE_SORT gets its device-budget provider,
+ *        and every other COPY format still declines to DuckDB.
  */
 
 #include "catch.hpp"
 #include "data/data_batch_utils.hpp"
 #include "helper/type_conversions.hpp"
 #include "op/sirius_physical_discard_sink.hpp"
+#include "op/sirius_physical_merge_sort.hpp"
 #include "operator/operator_test_utils.hpp"
 #include "pipeline/repository_wiring.hpp"
 #include "pipeline/sirius_pipeline.hpp"
@@ -235,6 +237,20 @@ TEST_CASE("sirius_discard COPY of an ORDER BY plans MERGE_SORT into a streaming 
     CHECK_FALSE(sink.input_residency_policy("default").materialize_inputs_on_gpu);
     CHECK_FALSE(sink.is_sink());
     CHECK_FALSE(sink.is_source());
+  }
+
+  SECTION("the MERGE_SORT sizes its windows from the context's device budget")
+  {
+    // Without the provider the operator falls back to a space hint and the default executor
+    // width, so the configured num_threads and the real GPU budget would never reach the sort.
+    auto physical = fixture.plan(sql);
+    REQUIRE(physical);
+    auto* node = physical.get();
+    while (node->type != T::MERGE_SORT) {
+      REQUIRE(node->children.size() == 1);
+      node = node->children.front().get();
+    }
+    CHECK(node->Cast<sirius::op::sirius_physical_merge_sort>().has_device_budget_provider());
   }
 
   SECTION("the MERGE_SORT -> DISCARD_SINK port is a PIPELINE barrier")

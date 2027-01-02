@@ -38,6 +38,8 @@ set(TEST_SOURCES
     test/cpp/compression/test_compression.cpp
     test/cpp/compression/test_decode_reservation.cpp
     test/cpp/compression/test_spill_compression.cpp
+    test/cpp/compression/test_compressed_payload_sources.cpp
+    test/cpp/compression/test_compressed_row_range_readers.cpp
     test/cpp/config/test_c_api_config.cpp
     test/cpp/plan/test_c_api_plan.cpp
     test/cpp/config/test_config.cpp
@@ -49,6 +51,7 @@ set(TEST_SOURCES
     test/cpp/config/test_config_option.cpp
     test/cpp/config/test_config_scan_manager_options.cpp
     test/cpp/config/test_config_user_config.cpp
+    test/cpp/config/test_sort_merge_settings.cpp
     test/cpp/config/test_config_values.cpp
     test/cpp/config/test_config_yaml.cpp
     test/cpp/config/test_context.cpp
@@ -69,6 +72,7 @@ set(TEST_SOURCES
     test/cpp/data/test_spill_io_stats.cpp
     test/cpp/data/test_data_repository_manager_registry.cpp
     test/cpp/data/test_convertible_gpu_pipeline_task.cpp
+    test/cpp/data/test_row_range_reader_registry.cpp
     test/cpp/downgrade/test_downgrade_disk.cpp
     test/cpp/creator/test_task_creator.cpp
     test/cpp/creator/test_admission_clamp.cpp
@@ -207,6 +211,7 @@ set(TEST_SOURCES
     test/cpp/integration/test_gpu_execution_nested_loop_join_batches.cpp
     test/cpp/integration/test_gpu_execution_null_safe_join.cpp
     test/cpp/integration/test_gpu_execution_order_nulls.cpp
+    test/cpp/integration/test_gpu_execution_order_by_windowed.cpp
     test/cpp/integration/test_gpu_execution_outer_join_partitions.cpp
     test/cpp/integration/test_gpu_execution_regexp_replace.cpp
     test/cpp/integration/test_gpu_execution_size_estimation.cpp
@@ -362,6 +367,18 @@ set(TEST_SOURCES
     test/cpp/operator/merge/test_kway_tile_merge.cpp
     test/cpp/operator/merge/test_kway_gather.cpp
     test/cpp/operator/merge/test_bounded_kway_merge.cpp
+    test/cpp/operator/merge/test_merge_config.cpp
+    test/cpp/operator/merge/test_windowed_merge_input.cpp
+    test/cpp/operator/merge/test_window_buffer.cpp
+    test/cpp/operator/merge/test_windowed_merger.cpp
+    test/cpp/operator/merge/test_run_fallback.cpp
+    test/cpp/operator/merge/test_merge_sort_arming.cpp
+    test/cpp/operator/merge/test_windowed_merge_differential.cpp
+    test/cpp/operator/merge/test_merge_sort_continuation.cpp
+    test/cpp/operator/merge/test_merge_sort_faults.cpp
+    test/cpp/operator/merge/test_windowed_merge_compressed.cpp
+    test/cpp/operator/merge/test_merger_stats.cpp
+    test/cpp/operator/merge/test_merge_sort_stats_log.cpp
     test/cpp/operator/test_physical_order.cpp
     test/cpp/operator/test_physical_partition.cpp
     test/cpp/operator/test_physical_projection.cpp

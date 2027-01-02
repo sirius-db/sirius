@@ -240,9 +240,14 @@ std::string describe(const sirius::sirius_config& c, bool in_effect = false)
     "op.fs_sources", o.fused_scan.max_membership_sources)("op.swar", o.like_swar_fastpath)(
     "op.expr", o.expression_strategy)("op.regex", o.enable_regex_jit)(
     "op.scan_batch", o.scan_task_batch_size)("op.sort_bytes", o.max_sort_partition_bytes)(
-    "op.sort_fraction", o.max_sort_partition_memory_fraction)("op.hash", o.hash_partition_bytes)(
-    "op.concat", o.concat_batch_bytes)("op.cross", o.cross_join_task_bytes)(
-    "op.sample", o.sort_sample_bytes)("op.build_table", o.max_build_hash_table_bytes)(
+    "op.sort_fraction", o.max_sort_partition_memory_fraction)(
+    "op.merge_mode", std::string(sirius::to_string(o.sort_merge_mode_setting)))(
+    "op.merge_window", o.sort_merge_window_rows)("op.merge_output", o.sort_merge_output_bytes)(
+    "op.merge_fraction", o.sort_merge_one_shot_max_fraction)(
+    "op.merge_fan_in", o.sort_merge_max_fan_in)("op.merge_rules", o.sort_merge_disabled_rules)(
+    "op.hash", o.hash_partition_bytes)("op.concat", o.concat_batch_bytes)(
+    "op.cross", o.cross_join_task_bytes)("op.sample", o.sort_sample_bytes)(
+    "op.build_table", o.max_build_hash_table_bytes)(
     "op.resident", o.max_build_probe_resident_bytes)("op.broadcast", o.max_broadcast_join_size)(
     "op.mark", o.mark_join_build_switch_ratio)(
     "op.distinct", o.enable_runtime_distinct_build_probe)("op.df", o.enable_dynamic_filter)(
@@ -279,7 +284,9 @@ std::string describe(const sirius::sirius_config& c, bool in_effect = false)
     "z.max", z.max_compressed_fraction)("z.plans", z.input_plan_dir)(
     "z.spill", z.enable_spill_compression)("z.spill_min", z.spill_min_batch_bytes)(
     "z.spill_max", z.spill_max_compressed_fraction)("z.spill_reserve",
-                                                    z.spill_encode_reserve_fraction);
+                                                    z.spill_encode_reserve_fraction)(
+    "z.spill_read_cache", z.spill_read_cache_max_bytes)("z.spill_whole_decode",
+                                                        z.spill_whole_decode_max_bytes);
   return d.str();
 }
 
@@ -594,6 +601,8 @@ TEST_CASE("every key of a configuration reaches its runtime field", "[config][co
   CHECK(z.spill_min_batch_bytes == 32 * MiB);
   CHECK(z.spill_max_compressed_fraction == 0.5);
   CHECK(z.spill_encode_reserve_fraction == 0.25);
+  CHECK(z.spill_read_cache_max_bytes == 4 * MiB);
+  CHECK(z.spill_whole_decode_max_bytes == 8 * MiB);
 
   auto const& o = c.get_operator_params();
   CHECK_FALSE(o.enable_late_materialization);
@@ -611,6 +620,12 @@ TEST_CASE("every key of a configuration reaches its runtime field", "[config][co
   CHECK(o.scan_task_batch_size == 64 * MiB);
   CHECK(o.max_sort_partition_bytes == 128 * MiB);
   CHECK(o.max_sort_partition_memory_fraction == 0.25);
+  CHECK(o.sort_merge_mode_setting == sirius::sort_merge_mode::windowed);
+  CHECK(o.sort_merge_window_rows == 2048);
+  CHECK(o.sort_merge_output_bytes == 64 * MiB);
+  CHECK(o.sort_merge_one_shot_max_fraction == 0.4);
+  CHECK(o.sort_merge_max_fan_in == 16);
+  CHECK(o.sort_merge_disabled_rules == 12);
   CHECK(o.hash_partition_bytes == 96 * MiB);
   CHECK(o.concat_batch_bytes == 48 * MiB);
   CHECK(o.cross_join_task_bytes == 40 * MiB);

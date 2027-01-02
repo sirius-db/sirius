@@ -33,6 +33,7 @@ sort_exchange_options sort_exchange_options::from(operator_params const& params,
   options.sort_sample_bytes             = params.sort_sample_bytes;
   options.max_partition_bytes           = params.max_sort_partition_bytes;
   options.max_partition_memory_fraction = params.max_sort_partition_memory_fraction;
+  options.merge                         = op::merge::merge_settings::from(params);
   return options;
 }
 
@@ -73,6 +74,8 @@ duckdb::unique_ptr<op::sirius_physical_operator> build_sort_exchange(
   partition->children.push_back(std::move(sample));
 
   auto merge = duckdb::make_uniq<op::sirius_physical_merge_sort>(order_ptr);
+  merge->set_merge_settings(options.merge);
+  if (options.device_budget) { merge->set_device_budget_provider(options.device_budget); }
 
   bool is_identity = (original_projections.size() == order_ptr->types.size());
   if (is_identity) {

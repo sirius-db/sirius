@@ -21,6 +21,7 @@
 #include "cucascade/memory/memory_reservation_manager.hpp"
 #include "cuda/gpu_completion.hpp"
 #include "data/sirius_converter_registry.hpp"
+#include "data/sirius_row_range_reader_registry.hpp"
 #include "data/spill_io_stats.hpp"
 #include "duckdb/common/helper.hpp"
 #include "duckdb/main/attached_database.hpp"
@@ -1147,12 +1148,14 @@ void SiriusContext::initialize(const sirius::parsed_sirius_config& config)
   struct initialization_guard {
     SiriusContext* self;
     bool owns_converter_registry = false;
+    bool owns_row_range_registry = false;
     bool committed               = false;
     ~initialization_guard()
     {
       if (committed) { return; }
       self->release_resources();
       if (owns_converter_registry) { sirius::converter_registry::shutdown(); }
+      if (owns_row_range_registry) { sirius::row_range_reader_registry::shutdown(); }
     }
   } rollback{this};
 
@@ -1184,6 +1187,8 @@ void SiriusContext::initialize(const sirius::parsed_sirius_config& config)
 
   rollback.owns_converter_registry = sirius::converter_registry::initialize(
     config_.get_downgrade_executor_config().copy_chunk_bytes);
+  // The windowed merge reads sorted runs by row range, whatever tier they are in.
+  rollback.owns_row_range_registry = sirius::row_range_reader_registry::initialize();
 
   // Discovery is shared by all subsystems; execution GPU ids come from the
   // configured memory manager built below.
