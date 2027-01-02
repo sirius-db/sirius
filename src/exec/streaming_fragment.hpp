@@ -21,6 +21,7 @@
 #include "exec/stream_bind_catalog.hpp"
 #include "exec/stream_session.hpp"
 #include "op/sirius_physical_streaming_sink.hpp"
+#include "transparent/replay_admission.hpp"
 
 #include <duckdb/main/client_context.hpp>
 #include <duckdb/main/prepared_statement_data.hpp>
@@ -71,6 +72,10 @@ struct bound_plan {
 /// stream_bind_catalog, so the plan can bind `sirius_stream_source(<id>)`.
 using logical_plan_source = std::function<bound_plan(duckdb::ClientContext&)>;
 
+/// Check the current transaction before committing a fragment or its bindings.
+/// A connection COMMIT can silently roll back, while a direct commit skips this check.
+void check_fragment_transaction(duckdb::ClientContext& context);
+
 struct fragment_spec {
   logical_plan_source plan_source;
   std::map<stream_id_t, stream_input_spec> inputs;
@@ -113,13 +118,15 @@ class streaming_fragment {
   void build();
 
   /// Open the query window, execute, and block; the window closes before this returns. Every
-  /// input must already be closed. On failure, poisons every output before the window closes.
+  /// input must already be closed. Execution failure poisons outputs before window cleanup.
+  /// An adapter owning the transaction can commit after retirement and before publication.
+  /// A failed commit also poisons outputs and discards any materialized result.
   /// @throws sirius::invalid_input_exception before build(), when an input is still open (the
   ///         fragment stays runnable), when already run, after a failed run() (create a new
   ///         fragment), or when a table was pinned or unpinned since build().
   /// @throws the result's error for a result fragment whose query failed.
   /// @throws whatever the engine's execution raises.
-  void run();
+  void run(std::function<void()> commit = {});
 
   /// Lend an idle connection exclusively from start() through the join in wait() or
   /// destruction. Submission resets the previous query's interrupt state. After acceptance
@@ -137,6 +144,19 @@ class streaming_fragment {
   /// Dropping an outstanding fragment requests stop and joins before destroying either.
   void wait();
 
+  /// Owner-thread access for adapters that distinguish join errors from worker failures.
+  /// The connection remains lent until join() returns, even if the worker has finished.
+  [[nodiscard]] bool joinable() const noexcept { return _worker.joinable(); }
+  struct execution_outcome {
+    std::exception_ptr error;
+    std::exception_ptr open_error;
+    transparent::late_failure_cause cause = transparent::late_failure_cause::other;
+  };
+  [[nodiscard]] execution_outcome join();
+
+  /// Embedders with a private connection per fragment can opt in to relay within one runtime.
+  enum class relay_scope { connection, runtime };
+
   /// Move every parked batch on `source`'s output `source_stream_id` into this fragment's
   /// input `input_stream_id`, then close `sender_id` on it. Checks schema, shared context,
   /// sender, and phase (source ran, this fragment built but not run) before any data moves.
@@ -144,7 +164,8 @@ class streaming_fragment {
   std::size_t relay_from(streaming_fragment& source,
                          stream_id_t source_stream_id,
                          stream_id_t input_stream_id,
-                         sender_id_t sender_id);
+                         sender_id_t sender_id,
+                         relay_scope scope = relay_scope::connection);
 
   /// @throws sirius::invalid_input_exception before build(), or on an unknown id or sender.
   void close_input(stream_id_t id, sender_id_t sender);
@@ -214,7 +235,7 @@ class streaming_fragment {
   // Pinned-table registry epoch the plan was generated against; run() rejects a changed one.
   std::uint64_t _planned_pin_epoch{0};
   duckdb::vector<sirius::logical_type> _sink_types;
-  std::exception_ptr _error;
+  execution_outcome _outcome;
   std::jthread _worker;  // Last so destruction stops and joins before any borrowed state dies.
 };
 

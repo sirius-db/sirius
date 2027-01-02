@@ -42,6 +42,9 @@
 namespace sirius::ffi {
 
 class Fragment;
+namespace testing {
+struct context_access;
+}
 
 /// Wire transport of an object-store snapshot. `kRdma` requires a build that registers an
 /// S3-over-RDMA backend and is refused otherwise.
@@ -174,19 +177,43 @@ class SIRIUS_FFI_EXPORT Context {
     const std::string& config_path, std::shared_ptr<ObjectStoreConfig> cfg);
 };
 
+/// Independent, thread-safe stop signal for one accepted submission. Safe to keep after
+/// wait() or fragment destruction. Dropping the signal alone does not request cancellation.
+class SIRIUS_FFI_EXPORT Cancellation {
+ public:
+  ~Cancellation();
+  void cancel() const noexcept;
+
+ private:
+  friend class Fragment;
+  Cancellation();
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+};
+
+/// Terminal outcomes of accepted executions. The optional diagnostic is never used to classify.
+enum class ExecutionStatus : std::uint8_t {
+  kSuccess,
+  kCancelled,
+  kAllocationFailure,
+  kSourceError,
+  kFailed
+};
+
 /// One plan fragment of a multi-fragment query, executed on this process's [`Context`].
 ///
 /// A fragment is either **intermediate** (declares output streams, rooted in a streaming sink)
 /// or a **result** fragment (no output streams, produces Arrow). Both kinds may declare input
 /// streams fed by other fragments without copying.
 ///
-/// Usage order: declare inputs/outputs → build → relay_from every sender → run →
-/// drain via relay_from or result_to_arrow.
+/// Declare inputs and outputs, build, then relay from every sender. Execute with run() or
+/// start() and wait(). Drain through relay_from() or result_to_arrow() after success.
 ///
 /// Any number of fragments may be built before any runs; run them in any order where each
-/// source runs before its receiver's relay_from. build(), run() and Context::execute_substrait
-/// execute one at a time per Context: a concurrent call waits for the one in progress. run() and
-/// destruction may happen on a thread other than build()'s.
+/// source finishes before its receiver's relay_from. Each fragment owns a connection. Builds
+/// serialize with other builds and Context::execute_substrait. Independent fragments may
+/// execute concurrently, subject to admission. Use one owner at a time for a fragment, including
+/// relay and destruction. Ownership may move between threads.
 class SIRIUS_FFI_EXPORT Fragment {
  public:
   ~Fragment();
@@ -243,11 +270,11 @@ class SIRIUS_FFI_EXPORT Fragment {
 
   /// Move every batch on `source`'s output stream `source_stream_id` into this fragment's
   /// input stream `input_stream_id`, then close `sender_id` on it. Must be called after
-  /// source.run() and before this->run(). Every check below runs before any data moves, except
-  /// an input that already ended: that throws on the first batch, which is lost.
+  /// a successful source run() or wait() and before this fragment starts. Checks precede transfer,
+  /// except an input that already ended: that throws on the first batch, which is lost.
   /// @return number of batches moved.
   /// @throws before either fragment's build(), when the source has not run or its run() failed,
-  /// after this->run(), when the source is a result fragment or on another Context, on an
+  /// after this fragment starts, when the source is a result fragment or on another Context, on an
   /// undeclared input or unknown stream id, on a sender outside the declared set, on a schema
   /// mismatch, or when the input already ended.
   std::size_t relay_from(Fragment& source,
@@ -267,10 +294,22 @@ class SIRIUS_FFI_EXPORT Fragment {
   /// call, or on execution failure.
   void run();
 
+  /// Submit once, returning a cancellation handle without waiting for admission. The worker
+  /// owns its transaction. A throw means no worker was accepted and the fragment is unchanged.
+  /// Until wait(), only destruction is allowed. Destruction stops and joins this worker.
+  [[nodiscard]] std::unique_ptr<Cancellation> start();
+
+  /// Join an outstanding start() once, including transaction cleanup and retirement.
+  /// Throws for an unmatched wait(). Execution failures return a terminal status instead.
+  [[nodiscard]] ExecutionStatus wait();
+  /// Best-effort text available after a failed wait(). May be empty for any status.
+  [[nodiscard]] const std::string& execution_error() const noexcept;
+
   /// Write this result fragment's rows into the caller-owned ArrowArrayStream at
   /// `out_stream_addr` (Arrow C Data Interface). Same contract as Context::execute_substrait.
   /// Callable once.
-  /// @throws on an intermediate fragment, before a successful run(), or when already called.
+  /// @throws on an intermediate fragment, before a successful run() or wait(), or when already
+  /// called.
   void result_to_arrow(std::uintptr_t out_stream_addr);
 
   /// Batches currently parked on output stream `stream_id`. For diagnostics. 0 before build().
@@ -289,6 +328,7 @@ class SIRIUS_FFI_EXPORT Fragment {
 
  private:
   struct Impl;
+  friend struct testing::context_access;
   explicit Fragment(std::unique_ptr<Impl> impl);
   std::unique_ptr<Impl> impl_;
 

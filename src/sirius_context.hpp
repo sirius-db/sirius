@@ -852,7 +852,10 @@ class SiriusContext : public ClientContextState {
         shared_(shared)
     {
     }
-    ActiveQuery open(std::string_view label, ClientContext* host, std::stop_token member = {}) &&;
+    ActiveQuery open(std::string_view label,
+                     ClientContext* host,
+                     std::exception_ptr* open_error = nullptr,
+                     std::stop_token member         = {}) &&;
     SiriusContext& runtime_;
     sirius::exec::query_admission::permit permit_;
     std::function<bool()> interrupted_;
@@ -883,6 +886,8 @@ class SiriusContext : public ClientContextState {
 
   /// DuckDB supplies the connection association and query settings to the same opening path.
   /// An optional token adds cancellation alongside the connection's interrupt.
+  /// open_error is borrowed only during construction. It receives the original failure
+  /// before opening wraps it to prevent CPU fallback.
   class StandaloneQueryScope : private ActiveQuery {
    public:
     StandaloneQueryScope(
@@ -891,7 +896,8 @@ class SiriusContext : public ClientContextState {
       std::string_view label,
       sirius::exec::query_admission::access kind = sirius::exec::query_admission::access::query,
       std::optional<sirius::exec::cancel_token> token = std::nullopt,
-      const std::optional<SharedAdmission>& shared    = std::nullopt);
+      const std::optional<SharedAdmission>& shared    = std::nullopt,
+      std::exception_ptr* open_error                  = nullptr);
     StandaloneQueryScope(StandaloneQueryScope&&) = delete;
     RetiredQuery finish() &&;
     using ActiveQuery::query_id;

@@ -97,8 +97,30 @@ use sirius_ffi::SiriusContext;
 `SiriusContext::fragment()` returns a `Fragment`, the binding of `sirius::ffi::Fragment`: one
 plan fragment of a multi-fragment query, with declared input and output streams, `relay_from`
 between fragments and an Arrow result. A fragment keeps its engine alive and can be moved to
-another thread. Calls into one engine currently run one at a time; that is a limitation of this
-version of the binding, not a guarantee of its API.
+another thread. Each fragment owns a connection. Builds serialize with other builds and
+direct Substrait calls. Execution uses the runtime's configured query limit.
+
+After closing every input, call `run()` or submit asynchronously. The thread that owns the
+fragment waits for retirement. Another thread can share the returned `Cancellation` handle
+and call `cancel()` while the owner waits, even before admission. Dropping the fragment
+requests its own cancellation and joins the worker. Dropping the handle leaves it running.
+
+```rust
+let mut fragment = ctx.fragment()?;
+fragment.build(&plan)?;
+let stop = fragment.start()?;
+let worker = std::thread::spawn(move || {
+    fragment.wait()?;
+    fragment.result_to_arrow()
+});
+// The caller can now request stop.cancel() independently.
+let result = worker.join().expect("fragment owner panicked")?;
+```
+
+A rejected `start()` returns `SiriusError::Submission`. A failed execution returns
+`SiriusError::Execution` from `wait()`. Use the typed status for cancellation, allocation
+failure, source errors and other failures. Diagnostic text can be empty. A successful
+`wait()` permits result collection or relay. Each execution can be joined once.
 
 The raw C++ bridge is available through
 `sirius_ffi::bridge` and re-exported from the `sirius-ffi` crate root, including
