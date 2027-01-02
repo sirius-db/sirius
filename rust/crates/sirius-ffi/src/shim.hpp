@@ -10,6 +10,14 @@
 
 namespace sirius::ffi {
 
+std::unique_ptr<SharedAttempt> make_shared_attempt(const FragmentFactory& factory,
+                                                   std::uint64_t hi,
+                                                   std::uint64_t lo,
+                                                   std::uint64_t attempt,
+                                                   std::int64_t deadline_ns);
+std::int64_t steady_now_ns() noexcept;
+void tighten_shared_deadline(const SharedAttempt& attempt, std::int64_t deadline_ns) noexcept;
+
 struct ObjectStoreConfigArgs;
 
 std::shared_ptr<ObjectStoreConfig> make_object_store_config(const ObjectStoreConfigArgs& args);

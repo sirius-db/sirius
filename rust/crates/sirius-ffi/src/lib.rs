@@ -9,12 +9,14 @@ use sirius_sys as _;
 
 /// Low-level C++ bridge, including object-store configuration.
 pub mod bridge;
+mod shared;
 pub use bridge::{
-    Context, ExecutionStatus, ObjectStoreConfig, ObjectStoreConfigArgs, SigningMode, Transport,
-    drop_object_store_prefix, make_context, make_context_from_config,
-    make_context_from_config_with_object_store, make_object_store_config,
+    ActivateState, BuildState, Context, ExecutionStatus, ObjectStoreConfig, ObjectStoreConfigArgs,
+    SigningMode, Transport, WaitOrigin, drop_object_store_prefix, make_context,
+    make_context_from_config, make_context_from_config_with_object_store, make_object_store_config,
     object_store_config_for_uri,
 };
+pub use shared::{AttemptKey, ExecutionControl, SharedAttempt};
 
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -53,17 +55,27 @@ impl Cancellation {
     }
 }
 
-/// The mutex protects the raw context. C++ serializes binding across connections.
+struct FactoryPtr(UniquePtr<bridge::FragmentFactory>);
+// SAFETY: the factory borrows only the immutable C++ runtime and database, both owned
+// by this Engine. It never enters the primary connection. New connections are private.
+unsafe impl Send for FactoryPtr {}
+unsafe impl Sync for FactoryPtr {}
+
+/// The mutex protects the raw context and its primary connection.
 /// Fragment execution, cancellation and retirement do not require either lock.
 struct Engine {
+    factory: FactoryPtr,
     context: Mutex<ContextPtr>,
 }
 
 impl Engine {
-    fn shared(context: UniquePtr<bridge::Context>) -> Arc<Self> {
-        Arc::new(Self {
+    fn shared(context: UniquePtr<bridge::Context>) -> Result<Arc<Self>, Exception> {
+        // SAFETY: factory drops before context. Every derived owner retains this Arc.
+        let factory = unsafe { context.fragment_factory()? };
+        Ok(Arc::new(Self {
+            factory: FactoryPtr(factory),
             context: Mutex::new(ContextPtr(context)),
-        })
+        }))
     }
 
     /// Enter the engine. A poisoned lock is entered anyway: it guards a pointer, and a panic
@@ -76,17 +88,17 @@ impl Engine {
 /// An initialized Sirius engine context.
 ///
 /// Constructing one brings up the engine (GPU resources included). The engine is torn down
-/// when the context and every [`Fragment`] made from it have been dropped.
+/// when the context, its [`SharedAttempt`] owners and its [`Fragment`]s have been dropped.
 ///
 /// Bring-up is fallible: GPU initialization or parsing a config file can fail,
 /// surfaced here as a [`cxx::Exception`].
 ///
 /// The engine keeps process-global GPU state, so it currently supports a single
 /// live context per process; constructing or holding more than one concurrently
-/// is unsupported and is not prevented by a runtime check. A fragment that outlives
-/// its context counts as a live context.
+/// is unsupported and is not prevented by a runtime check. An attempt or fragment that
+/// outlives its context counts as a live context.
 ///
-/// A context can be shared between threads. Fragment builds serialize with each other and
+/// A context can be shared between threads. Independent builds serialize with each other and
 /// direct Substrait execution. Separate fragments may execute concurrently under admission.
 pub struct SiriusContext {
     engine: Arc<Engine>,
@@ -105,7 +117,7 @@ impl SiriusContext {
     /// built-in defaults.
     pub fn new() -> Result<Self, Exception> {
         Ok(Self {
-            engine: Engine::shared(bridge::make_context()?),
+            engine: Engine::shared(bridge::make_context()?)?,
         })
     }
 
@@ -116,7 +128,7 @@ impl SiriusContext {
         // one from the (lossy) UTF-8 form of the platform path.
         let_cxx_string!(config_path = path.to_string_lossy().as_ref());
         Ok(Self {
-            engine: Engine::shared(bridge::make_context_from_config(&config_path)?),
+            engine: Engine::shared(bridge::make_context_from_config(&config_path)?)?,
         })
     }
 
@@ -207,6 +219,10 @@ pub fn stream_view_name(stream_id: u64) -> String {
 /// moved to another thread. Use [`start`](Self::start) and [`wait`](Self::wait) in place of
 /// [`run`](Self::run) for asynchronous execution. Dropping an unwaited fragment requests only
 /// its own cancellation and joins the worker before releasing the connection.
+///
+/// Fragments created by [`SharedAttempt::fragment`] use [`Self::prepare_shared`] and
+/// [`Self::submit_parked`]. Obtain an [`ExecutionControl`] before submission. The unique
+/// owner must still wait once or drop the fragment.
 pub struct Fragment {
     // Rust drops fields in declaration order. Join and destroy C++ before releasing the engine.
     inner: FragmentPtr,
@@ -304,7 +320,9 @@ impl Fragment {
     /// a successful source `run` or `wait` and before this fragment starts. Returns the number moved.
     ///
     /// A source made from another context is refused with [`SiriusError::InvalidInput`]
-    /// before the engine is entered.
+    /// before the engine is entered. Within the same context both fragments must be
+    /// independent or belong to the same shared attempt. A mismatched attempt returns
+    /// [`SiriusError::Engine`] before moving batches or closing the sender.
     ///
     /// The engine checks the fragments and the streams before it moves a batch, but not whether
     /// this fragment's input has already ended. An ended input refuses the batch after it has
@@ -427,6 +445,8 @@ impl Fragment {
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum SiriusError {
+    /// Failed to bound the offset between host and engine monotonic clocks.
+    ClockSampling,
     /// A C++ exception reported by the engine.
     Engine(Exception),
     /// Submission failed before the execution was accepted.
@@ -458,6 +478,9 @@ impl SiriusError {
 impl std::fmt::Display for SiriusError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::ClockSampling => {
+                f.write_str("unable to sample the shared admission clocks reliably")
+            }
             Self::Engine(err) => write!(f, "sirius engine error: {err}"),
             Self::Submission(err) => write!(f, "fragment submission rejected: {err}"),
             Self::Execution { status, message } => {
@@ -478,7 +501,7 @@ impl std::error::Error for SiriusError {
         match self {
             Self::Engine(err) | Self::Submission(err) => Some(err),
             Self::Arrow(err) => Some(err),
-            Self::InvalidInput(_) | Self::Execution { .. } => None,
+            Self::ClockSampling | Self::InvalidInput(_) | Self::Execution { .. } => None,
         }
     }
 }
@@ -618,6 +641,53 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn shared_lifecycle_does_not_need_the_context_lock() {
+        use super::{ActivateState, AttemptKey, BuildState};
+        let _guard = GPU_CONTEXT_LOCK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shared.parquet");
+        write_multi_row_group_parquet(&path, 100, 50);
+        let plan = local_files_plan(path.to_str().unwrap(), vec!["id".into(), "name".into()]);
+        let ctx = SiriusContext::new().unwrap();
+        let locked = ctx.engine.lock();
+        std::thread::scope(|scope| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let context = &ctx;
+            let worker = scope.spawn(move || {
+                let key = AttemptKey {
+                    query_hi: u64::MAX,
+                    query_lo: 12,
+                    attempt: 4,
+                };
+                let attempt = context.shared_attempt(key, None).unwrap();
+                let mut f = attempt.fragment(9).unwrap();
+                let control = f.execution_control().unwrap();
+                assert_eq!(f.prepare_shared(&plan).unwrap(), BuildState::Built);
+                f.submit_parked().unwrap();
+                let version = control.version();
+                assert_eq!(
+                    control.try_activate().unwrap(),
+                    ActivateState::PendingAdmission
+                );
+                attempt.admit().unwrap();
+                control.wait_for_change(version).unwrap();
+                assert_eq!(control.try_activate().unwrap(), ActivateState::Activated);
+                f.wait().unwrap();
+                attempt.finish().unwrap();
+                tx.send(()).unwrap();
+                f
+            });
+            let completed = rx.recv_timeout(std::time::Duration::from_secs(15));
+            drop(locked);
+            let mut f = worker.join().unwrap();
+            completed.expect("shared lifecycle blocked on the primary connection");
+            assert_eq!(rows(&f.result_to_arrow().unwrap()).len(), 100);
+        });
     }
 
     #[test]

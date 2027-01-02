@@ -9,8 +9,8 @@ use arrow_schema::{DataType, Field, Schema};
 use parquet::arrow::ArrowWriter;
 use prost::Message;
 use sirius_ffi::{
-    Cancellation, ExecutionStatus, Fragment, SiriusContext, SiriusError, SubstraitResult,
-    stream_view_name,
+    ActivateState, AttemptKey, BuildState, Cancellation, ExecutionControl, ExecutionStatus,
+    Fragment, SharedAttempt, SiriusContext, SiriusError, SubstraitResult, stream_view_name,
 };
 use substrait::proto::{NamedStruct, Plan, PlanRel, ReadRel, Rel, RelRoot, Type, plan_rel, rel};
 
@@ -589,4 +589,165 @@ fn async_schema_drift_reports_source_error() {
         "{error:?}"
     );
     assert!(reader.result_to_arrow().is_err());
+}
+
+#[test]
+fn shared_stop_before_submission_and_after_acceptance() {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<SharedAttempt>();
+    assert_send_sync::<ExecutionControl>();
+    let _guard = gpu_lock();
+    let dir = tempfile::tempdir().unwrap();
+    let (plan, _) = parquet_fixture(dir.path(), "parked.parquet", 0..12);
+    let key = AttemptKey {
+        query_hi: 0,
+        query_lo: u64::MAX,
+        attempt: 1,
+    };
+    let ctx = SiriusContext::new().unwrap();
+    let expired = ctx
+        .shared_attempt(key, Some(std::time::Instant::now()))
+        .unwrap();
+    assert!(expired.admit().is_err());
+    let attempt = ctx.shared_attempt(key, None).unwrap();
+    let mut rejected = attempt.fragment(0).unwrap();
+    let early = rejected.execution_control().unwrap();
+    assert!(rejected.prepare_shared(b"invalid").is_err());
+    rejected.prepare_shared(&plan).unwrap();
+    early.cancel();
+    assert!(matches!(
+        rejected.submit_parked(),
+        Err(SiriusError::Submission(_))
+    ));
+    assert!(matches!(rejected.wait(), Err(SiriusError::Engine(_))));
+    drop(rejected);
+
+    let mut accepted = attempt.fragment(1).unwrap();
+    let ctrl = Arc::new(accepted.execution_control().unwrap());
+    assert!(accepted.build(&plan).is_err());
+    assert_eq!(accepted.prepare_shared(&plan).unwrap(), BuildState::Built);
+    assert!(accepted.start().is_err());
+    accepted.submit_parked().unwrap();
+    assert!(attempt.finish().is_err());
+    let waiter = std::thread::spawn(move || accepted.wait());
+    let stop = Arc::clone(&ctrl);
+    std::thread::spawn(move || stop.cancel()).join().unwrap();
+    assert!(matches!(
+        waiter.join().unwrap(),
+        Err(SiriusError::Execution {
+            status: ExecutionStatus::Cancelled,
+            ..
+        })
+    ));
+    attempt.finish().unwrap();
+    drop(attempt);
+    drop(ctx);
+    ctrl.cancel();
+    assert_eq!(ctrl.try_activate().unwrap(), ActivateState::Completed);
+}
+
+#[test]
+fn shared_input_requires_close_and_retries_with_a_private_stream_view() {
+    let _guard = gpu_lock();
+    let dir = tempfile::tempdir().unwrap();
+    let (plan, expected) = parquet_fixture(dir.path(), "input.parquet", 5..24);
+    let ctx = SiriusContext::new().unwrap();
+    let attempt = ctx
+        .shared_attempt(
+            AttemptKey {
+                query_hi: 3,
+                query_lo: 5,
+                attempt: 8,
+            },
+            None,
+        )
+        .unwrap();
+    let mut sender = attempt.fragment(0).unwrap();
+    sender.declare_output(7).unwrap();
+    sender.prepare_shared(&plan).unwrap();
+    let mut receiver = attempt.fragment(1).unwrap();
+    receiver.declare_input_column(7, "id", "BIGINT").unwrap();
+    receiver.declare_input_column(7, "name", "VARCHAR").unwrap();
+    receiver.prepare_shared(&stream_read_plan(7)).unwrap();
+    let receive = receiver.execution_control().unwrap();
+    assert!(matches!(
+        receiver.submit_parked(),
+        Err(SiriusError::Submission(_))
+    ));
+    assert!(receiver.wait().is_err());
+    let send = sender.execution_control().unwrap();
+    sender.submit_parked().unwrap();
+    attempt.admit().unwrap();
+    assert_eq!(send.try_activate().unwrap(), ActivateState::Activated);
+    sender.wait().unwrap();
+    let mut independent = built_stream_reader(&ctx, 7);
+    assert!(matches!(
+        independent.relay_from(&mut sender, 7, 7, 0),
+        Err(SiriusError::Engine(_))
+    ));
+    assert!(independent.start().is_err());
+    drop(independent);
+    assert!(receiver.relay_from(&mut sender, 7, 7, 0).unwrap() > 0);
+    receiver.submit_parked().unwrap();
+    assert_eq!(receive.try_activate().unwrap(), ActivateState::Activated);
+    drop(ctx);
+    receiver.wait().unwrap();
+    attempt.finish().unwrap();
+    assert_eq!(rows(&receiver.result_to_arrow().unwrap()), expected);
+}
+
+#[test]
+fn shared_deadline_only_shrinks_for_this_attempt() {
+    use sirius_ffi::WaitOrigin;
+    use std::time::{Duration, Instant};
+    let _guard = gpu_lock();
+    let dir = tempfile::tempdir().unwrap();
+    let (plan, _) = parquet_fixture(dir.path(), "deadline.parquet", 0..12);
+    let ctx = SiriusContext::new().unwrap();
+    let key = AttemptKey {
+        query_hi: 815,
+        query_lo: 1,
+        attempt: 1,
+    };
+    let old = ctx.shared_attempt(key, None).unwrap();
+    old.tighten_deadline(Instant::now());
+    old.tighten_deadline(Instant::now() + Duration::from_secs(30));
+    assert!(old.admit().is_err());
+    old.finish().unwrap();
+
+    let owner = Arc::new(ctx.shared_attempt(key, None).unwrap());
+    owner.admit().unwrap();
+    let mut f = owner.fragment(0).unwrap();
+    let c = f.execution_control().unwrap();
+    f.prepare_shared(&plan).unwrap();
+    f.submit_parked().unwrap();
+    let seen = c.version();
+    let end = Instant::now() + Duration::from_millis(80);
+    let other = Arc::clone(&owner);
+    let writer = std::thread::spawn(move || {
+        other.tighten_deadline(end + Duration::from_secs(30));
+    });
+    owner.tighten_deadline(end);
+    writer.join().unwrap();
+    assert_ne!(seen, c.version());
+    assert!(matches!(
+        f.wait(),
+        Err(SiriusError::Execution {
+            status: ExecutionStatus::Cancelled,
+            ..
+        })
+    ));
+    assert_eq!(f.wait_origin(), WaitOrigin::ActivationDeadline);
+    owner.finish().unwrap();
+    owner.tighten_deadline(Instant::now());
+    let next = ctx.shared_attempt(key, None).unwrap();
+    next.admit().unwrap();
+    let mut g = next.fragment(1).unwrap();
+    g.prepare_shared(&plan).unwrap();
+    let gate = g.execution_control().unwrap();
+    g.submit_parked().unwrap();
+    assert_eq!(gate.try_activate().unwrap(), ActivateState::Activated);
+    g.wait().unwrap();
+    assert_eq!(g.wait_origin(), WaitOrigin::Other);
+    next.finish().unwrap();
 }

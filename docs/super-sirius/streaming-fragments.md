@@ -405,8 +405,13 @@ It retains the attempt across gaps between submissions and decides which peers t
    caller too. Dropping the owner cancels any unfinished attempt.
 
 When registration reduces the host budget, call `SharedAttempt::tighten_deadline(end)`
-on the original attempt, outside host locks. Supply an absolute
-`steady_clock::time_point` and preserve it across retries.
+on the original attempt, outside host locks. Rust takes an absolute `Instant`, C++ a
+`steady_clock::time_point`. Rust brackets a native reading with two host readings
+and uses the later host reading to avoid extending the original absolute budget.
+The accepted bracket spans at most 100 microseconds. Four unsuccessful samples
+return `SiriusError::ClockSampling` before creating the native attempt. This applies
+even to an initially untimed attempt because subsequent updates use the same offset.
+Keep the original absolute deadline on any retry.
 The host must merge any updates that raced publication of its handle. A change wakes
 the versioned controls and parked workers. A probe already in progress may finish,
 but its answer is rechecked. Running work observes cancellation cooperatively.
@@ -420,8 +425,8 @@ A rethrow may carry another member's stop. The host must use evidence of propaga
 and its own withdrawal decisions to assign blame. Neither a late read nor a failed
 second wait changes the saved fact.
 
-Keep the C++ context alive through factory, attempt and fragment destruction.
-No part of this path counts expected members, propagates
+Keep the C++ context alive through factory, attempt and fragment destruction. Rust performs
+this retention automatically. No part of this path counts expected members, propagates
 a local failure to siblings, supplies a default timeout or imposes a physical window limit.
 
 ## Tests

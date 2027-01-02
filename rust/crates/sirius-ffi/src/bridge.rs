@@ -40,6 +40,52 @@ mod ffi {
         Failed,
     }
 
+    /// Original stop or commit site for the error returned by one wait.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    #[repr(u8)]
+    enum WaitOrigin {
+        #[cxx_name = "kOther"]
+        Other,
+        #[cxx_name = "kActivationDeadline"]
+        ActivationDeadline,
+        #[cxx_name = "kExecutionDeadline"]
+        ExecutionDeadline,
+        #[cxx_name = "kActivationCancelled"]
+        ActivationCancelled,
+        #[cxx_name = "kExecutionCancelled"]
+        ExecutionCancelled,
+        #[cxx_name = "kCommit"]
+        Commit,
+    }
+
+    /// Whether preparation built a plan or should be retried after maintenance or admission.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    #[repr(u8)]
+    enum BuildState {
+        #[cxx_name = "kBuilt"]
+        Built,
+        #[cxx_name = "kPendingMaintenance"]
+        PendingMaintenance,
+    }
+
+    /// Current gate state. Only Activated releases the worker. Use wait for the final result.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    #[repr(u8)]
+    enum ActivateState {
+        #[cxx_name = "kPendingAdmission"]
+        PendingAdmission,
+        #[cxx_name = "kPendingRoute"]
+        PendingRoute,
+        #[cxx_name = "kActivated"]
+        Activated,
+        #[cxx_name = "kAlreadyActivated"]
+        AlreadyActivated,
+        #[cxx_name = "kStopped"]
+        Stopped,
+        #[cxx_name = "kCompleted"]
+        Completed,
+    }
+
     /// Named fields for building an [`ObjectStoreConfig`] snapshot; see the C++ struct for
     /// the meaning of each field. `Debug` redacts all seven text values; transport and
     /// signing mode remain visible.
@@ -65,6 +111,9 @@ mod ffi {
         type Transport;
         type SigningMode;
         type ExecutionStatus;
+        type WaitOrigin;
+        type ActivateState;
+        type BuildState;
 
         /// RAII handle to an initialized Sirius engine context.
         type Context;
@@ -214,6 +263,36 @@ mod ffi {
         /// Execute the fragment and block until its pipelines finish.
         fn run(self: Pin<&mut Fragment>) -> Result<()>;
 
+        type FragmentFactory;
+        type SharedAttempt;
+        type ExecutionControl;
+
+        /// # Safety
+        /// The context must outlive the factory and all derived attempts and fragments.
+        unsafe fn fragment_factory(self: &Context) -> Result<UniquePtr<FragmentFactory>>;
+        unsafe fn make_shared_attempt(
+            factory: &FragmentFactory,
+            hi: u64,
+            lo: u64,
+            attempt: u64,
+            deadline_ns: i64,
+        ) -> Result<UniquePtr<SharedAttempt>>;
+        fn steady_now_ns() -> i64;
+        fn tighten_shared_deadline(attempt: &SharedAttempt, deadline_ns: i64);
+        fn wait_origin(self: &Fragment) -> WaitOrigin;
+        fn admit(self: &SharedAttempt) -> Result<()>;
+        unsafe fn fragment(self: &SharedAttempt, worker: u32) -> Result<UniquePtr<Fragment>>;
+        fn cancel(self: &SharedAttempt);
+        fn finish(self: &SharedAttempt) -> Result<()>;
+        fn execution_control(self: &Fragment) -> Result<UniquePtr<ExecutionControl>>;
+        fn prepare_shared(self: Pin<&mut Fragment>, plan: &CxxString) -> Result<BuildState>;
+        fn submit_parked(self: Pin<&mut Fragment>) -> Result<()>;
+        fn try_activate(self: &ExecutionControl) -> Result<ActivateState>;
+        fn version(self: &ExecutionControl) -> u64;
+        fn wait_for_change(self: &ExecutionControl, seen: u64) -> Result<()>;
+        fn routes_changed(self: &ExecutionControl);
+        fn cancel(self: &ExecutionControl);
+
         type Cancellation;
         fn cancel(self: &Cancellation);
         fn start(self: Pin<&mut Fragment>) -> Result<UniquePtr<Cancellation>>;
@@ -256,11 +335,14 @@ impl std::fmt::Debug for ffi::ObjectStoreConfigArgs {
 }
 
 pub use ffi::{
-    Context, ExecutionStatus, ObjectStoreConfig, ObjectStoreConfigArgs, SigningMode, Transport,
-    drop_object_store_prefix, make_context, make_context_from_config,
-    make_context_from_config_with_object_store, make_object_store_config,
+    ActivateState, BuildState, Context, ExecutionStatus, ObjectStoreConfig, ObjectStoreConfigArgs,
+    SigningMode, Transport, WaitOrigin, drop_object_store_prefix, make_context,
+    make_context_from_config, make_context_from_config_with_object_store, make_object_store_config,
     object_store_config_for_uri, stream_view_name,
 };
 // A raw fragment keeps a reference to its context, so its constructor is not public: the safe
 // `crate::Fragment` is the only way to make one.
-pub(crate) use ffi::{Cancellation, Fragment, make_fragment};
+pub(crate) use ffi::{
+    Cancellation, ExecutionControl, Fragment, FragmentFactory, SharedAttempt, make_fragment,
+    make_shared_attempt, steady_now_ns, tighten_shared_deadline,
+};
