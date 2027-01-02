@@ -106,6 +106,7 @@ class local_inbound {
   inline static std::atomic<unsigned> next_stripe{};
   unsigned const stripe =
     next_stripe.fetch_add(1, std::memory_order_relaxed) % detail::cancellation_word::stripes;
+  std::atomic_flag registering{};
   std::atomic<std::shared_ptr<detail::terminal_record>> terminal;
 };
 }  // namespace sirius::exchange
