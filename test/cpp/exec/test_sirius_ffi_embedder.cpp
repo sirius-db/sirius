@@ -21,6 +21,7 @@
 // that fails after setup, and execute_substrait. Spec errors and failed-build rollback live in
 // test_streaming_fragment.cpp and test_sirius_ffi_fragment.cpp.
 
+#include "ffi_shared_admission.hpp"
 #include "op/scan/table_scan/scan_contract.hpp"
 #include "pipeline/completion_handler.hpp"
 #include "sirius/ffi.hpp"
@@ -885,3 +886,1002 @@ TEST_CASE("FFI restores its connection when rollback also encounters an allocati
   REQUIRE_NOTHROW(fragment->run());
   CHECK(result_i64s(*fragment) == std::vector<std::int64_t>{1, 2, 3, 4, 5});
 }
+
+namespace {
+using namespace std::chrono_literals;
+using namespace sirius::ffi;
+using testing::context_access;
+
+struct shared_ffi_fixture {
+  sirius::test::scratch_dir scratch{"ffi_shared"};
+  std::unique_ptr<Context> ctx = make_context_from_config(isolated_memory_config_path().string());
+  std::unique_ptr<FragmentFactory> factory = ctx->fragment_factory();
+  std::unique_ptr<Fragment> admin          = make_fragment(*ctx);
+  duckdb::shared_ptr<duckdb::SiriusContext> runtime =
+    context_access::client(*admin).registered_state->Get<duckdb::SiriusContext>("sirius_state");
+  std::string plan;
+  const AttemptKey key{0xf123456789abcdefULL, 23, 0xfedcba9876543210ULL};
+  std::unique_ptr<SharedAttempt> attempt = factory->shared_attempt(key);
+
+  shared_ffi_fixture()
+  {
+    REQUIRE(runtime->get_config().max_concurrent_queries() == 1);
+    auto path = scratch.file("ids.parquet");
+    write_ids_parquet(path);
+    plan = local_files_plan(path);
+  }
+
+  bool until(auto condition)
+  {
+    auto end = std::chrono::steady_clock::now() + 5s;
+    while (!condition()) {
+      if (std::chrono::steady_clock::now() >= end) return false;
+      std::this_thread::yield();
+    }
+    return true;
+  }
+
+  auto prepared(std::uint32_t worker)
+  {
+    auto f = attempt->fragment(worker);
+    REQUIRE(f->prepare_shared(plan) == BuildState::kBuilt);
+    return f;
+  }
+};
+
+TEST_CASE_METHOD(shared_ffi_fixture,
+                 "Queued shared submissions cancel and join before admission",
+                 "[isolated_context][sirius_ffi][ffi_shared]")
+{
+  auto& registry        = runtime->get_query_lifecycle_registry();
+  auto before           = registry.completed_count();
+  auto holder           = duckdb::SiriusContext::AdmittedQuery::acquire(*runtime);
+  auto pending          = std::async(std::launch::async, [&] { attempt->admit(); });
+  absl::Cleanup unblock = [&] { attempt->cancel(); };
+  REQUIRE(until([&] { return runtime->admission_counts().queued_queries == 1; }));
+  auto f = prepared(4);
+  auto g = prepared(5);
+  CHECK(f->attempt_key() == key);
+  CHECK(f->worker() == 4);
+  CHECK(&context_access::client(*f) != &context_access::client(*g));
+  auto control = f->execution_control();
+  auto other   = g->execution_control();
+  REQUIRE_THROWS(control->try_activate());
+  f->submit_parked();
+  g->submit_parked();
+  REQUIRE(control->try_activate() == ActivateState::kPendingAdmission);
+  CHECK_THROWS(attempt->finish());
+  auto seen   = control->version();
+  auto waiter = std::async(std::launch::async, [&] { return f->wait(); });
+  control->cancel();
+  control->wait_for_change(seen);
+  CHECK(waiter.get() == ExecutionStatus::kCancelled);
+  CHECK_THROWS(f->wait());
+  CHECK(other->try_activate() == ActivateState::kPendingAdmission);
+  auto abandoned = prepared(6);
+  abandoned->submit_parked();
+  abandoned.reset();
+  CHECK(runtime->admission_counts().queued_queries == 1);
+  attempt->cancel();
+  REQUIRE_THROWS(pending.get());
+  CHECK(g->wait() == ExecutionStatus::kCancelled);
+  CHECK(runtime->admission_counts().queued_queries == 0);
+  CHECK(registry.size() == 0);
+  CHECK(registry.completed_count() == before);
+  CHECK(runtime->admission_counts().active_queries == 1);
+}
+
+TEST_CASE_METHOD(shared_ffi_fixture,
+                 "Planning resumes at maintenance exit while another owner holds the slot",
+                 "[isolated_context][sirius_ffi][ffi_shared][ffi_planning_retry]")
+{
+  using access = sirius::exec::query_admission::access;
+  using guard  = duckdb::SiriusContext::SlotGuard;
+  auto& client = context_access::client(*admin);
+  auto older   = factory->shared_attempt({1, 2, 3});
+  auto f       = attempt->fragment(4);
+  auto control = f->execution_control();
+  std::unique_ptr<guard> exclusive;
+  std::future<void> maintenance, admission, first, resumed;
+  absl::Cleanup cleanup = [&] {
+    client.Interrupt();
+    attempt->cancel();
+    older->cancel();
+    exclusive.reset();
+  };
+
+  SECTION("the last waiter withdraws")
+  {
+    older->admit();
+    maintenance =
+      std::async(std::launch::async, [&] { guard hold(*runtime, client, access::maintenance); });
+    REQUIRE(until([&] { return runtime->admission_counts().maintenance_waiters == 1; }));
+  }
+  SECTION("an older query gets the slot after maintenance")
+  {
+    exclusive = std::make_unique<guard>(*runtime, client, access::maintenance);
+    first     = std::async(std::launch::async, [&] { older->admit(); });
+    REQUIRE(until([&] { return runtime->admission_counts().queued_queries == 1; }));
+  }
+  admission = std::async(std::launch::async, [&] { attempt->admit(); });
+  REQUIRE(until([&] { return runtime->admission_counts().queued_queries == (exclusive ? 2 : 1); }));
+  auto seen = control->version();
+  REQUIRE(f->prepare_shared(plan) == BuildState::kPendingMaintenance);
+  REQUIRE_FALSE(context_access::client(*f).transaction.HasActiveTransaction());
+  resumed = std::async(std::launch::async, [&, seen] { control->wait_for_change(seen); });
+  if (exclusive) {
+    exclusive.reset();
+    first.get();
+  } else {
+    client.Interrupt();
+    REQUIRE(maintenance.wait_for(5s) == std::future_status::ready);
+    REQUIRE_THROWS_AS(maintenance.get(), duckdb::InterruptException);
+  }
+  REQUIRE(resumed.wait_for(5s) == std::future_status::ready);
+  resumed.get();
+  CHECK(control->version() != seen);
+  CHECK(runtime->admission_counts().queued_queries == 1);
+  CHECK(runtime->admission_counts().active_queries == 1);
+  REQUIRE(f->prepare_shared(plan) == BuildState::kBuilt);
+  f->submit_parked();
+  CHECK(control->try_activate() == ActivateState::kPendingAdmission);
+  older->finish();
+  admission.get();
+  REQUIRE(control->try_activate() == ActivateState::kActivated);
+  CHECK(f->wait() == ExecutionStatus::kSuccess);
+  attempt->finish();
+  CHECK(runtime->admission_counts().active_queries == 0);
+}
+
+TEST_CASE_METHOD(shared_ffi_fixture,
+                 "Queued route failure is delivered before a slot becomes available",
+                 "[isolated_context][sirius_ffi][ffi_shared][ffi_queued_route]")
+{
+  auto holder = factory->shared_attempt({9, 4, 3});
+  holder->admit();
+  auto queued        = std::async(std::launch::async, [&] { attempt->admit(); });
+  absl::Cleanup stop = [&] { attempt->cancel(); };
+  REQUIRE(until([&] { return runtime->admission_counts().queued_queries == 1; }));
+  auto before = runtime->get_query_lifecycle_registry().completed_count();
+  auto bad    = prepared(1);
+  auto other  = prepared(2);
+  auto fault  = bad->execution_control();
+  auto peer   = other->execution_control();
+  auto failed = std::make_shared<std::atomic<bool>>(false);
+  bad->require_route([failed] {
+    if (failed->load()) throw duckdb::IOException("route withdrawn before grant");
+    return false;
+  });
+  auto probes = std::make_shared<std::atomic<int>>(0);
+  other->require_route([probes] {
+    ++*probes;
+    return true;
+  });
+  bad->submit_parked();
+  other->submit_parked();
+  CHECK(peer->try_activate() == ActivateState::kPendingAdmission);
+  auto seen = fault->version();
+  CHECK(fault->try_activate() == ActivateState::kPendingAdmission);
+  failed->store(true);
+  fault->routes_changed();
+  fault->wait_for_change(seen);
+  REQUIRE(fault->try_activate() == ActivateState::kStopped);
+  fault->cancel();
+  CHECK(bad->wait() == ExecutionStatus::kSourceError);
+  CHECK(bad->execution_error().find("route withdrawn before grant") != std::string::npos);
+  CHECK(runtime->admission_counts().queued_queries == 1);
+  CHECK(runtime->get_query_lifecycle_registry().completed_count() == before);
+  holder->finish();
+  queued.get();
+  REQUIRE(peer->try_activate() == ActivateState::kActivated);
+  CHECK(probes->load() == 2);
+  CHECK(other->wait() == ExecutionStatus::kSuccess);
+  attempt->finish();
+  CHECK(runtime->admission_counts().active_queries == 0);
+}
+
+TEST_CASE_METHOD(shared_ffi_fixture,
+                 "Shared relay rejects a retired owner even when its key is reused",
+                 "[isolated_context][sirius_ffi][ffi_shared][ffi_relay_owner]")
+{
+  auto run_source = [&](SharedAttempt& owner) {
+    auto f = owner.fragment(1);
+    f->declare_output(7);
+    REQUIRE(f->prepare_shared(plan) == BuildState::kBuilt);
+    f->submit_parked();
+    REQUIRE(f->execution_control()->try_activate() == ActivateState::kActivated);
+    REQUIRE(f->wait() == ExecutionStatus::kSuccess);
+    return f;
+  };
+  auto ordinary = make_fragment(*ctx);
+  ordinary->declare_output(7);
+  ordinary->build(plan);
+  ordinary->run();
+  attempt->admit();
+  auto old = run_source(*attempt);
+  attempt->finish();
+  auto next_key = key;
+  SECTION("next generation") { ++next_key.attempt; }
+  SECTION("distinct owner with the same key") { CHECK(old->attempt_key() == next_key); }
+  auto next = factory->shared_attempt(next_key);
+  next->admit();
+  auto receiver = next->fragment(2);
+  receiver->declare_input_column(7, "a", "BIGINT");
+  REQUIRE(receiver->prepare_shared(stream_read_plan(7)) == BuildState::kBuilt);
+  auto independent = make_fragment(*ctx);
+  independent->declare_input_column(7, "a", "BIGINT");
+  independent->build(stream_read_plan(7));
+  CHECK_THROWS(receiver->relay_from(*old, 7, 7, 0));
+  CHECK_THROWS(receiver->relay_from(*ordinary, 7, 7, 0));
+  CHECK_THROWS(independent->relay_from(*old, 7, 7, 0));
+  CHECK(old->output_row_count(7) == 5);
+  CHECK(ordinary->output_row_count(7) == 5);
+  CHECK_THROWS(receiver->submit_parked());
+  CHECK_THROWS(independent->start());
+  auto valid = run_source(*next);
+  REQUIRE(receiver->relay_from(*valid, 7, 7, 0) > 0);
+  receiver->submit_parked();
+  REQUIRE(receiver->execution_control()->try_activate() == ActivateState::kActivated);
+  CHECK(receiver->wait() == ExecutionStatus::kSuccess);
+  next->finish();
+  CHECK(result_i64s(*receiver) == std::vector<std::int64_t>{1, 2, 3, 4, 5});
+  REQUIRE(independent->relay_from(*ordinary, 7, 7, 0) > 0);
+  independent->run();
+  CHECK(result_i64s(*independent) == std::vector<std::int64_t>{1, 2, 3, 4, 5});
+}
+
+TEST_CASE_METHOD(shared_ffi_fixture,
+                 "Late shared builder bypasses a blocked binder at one slot",
+                 "[isolated_context][sirius_ffi][ffi_shared]")
+{
+  using slot_access = sirius::exec::query_admission::access;
+  auto& registry    = runtime->get_query_lifecycle_registry();
+  const auto before = runtime->admission_counts().completed_queries;
+  auto first        = prepared(0);
+  auto control      = first->execution_control();
+  first->submit_parked();
+  auto seen = control->version();
+  CHECK(control->try_activate() == ActivateState::kPendingAdmission);
+  attempt->admit();
+  control->wait_for_change(seen);
+  CHECK_THROWS(attempt->admit());
+  std::promise<sirius::query_id_t> opened;
+  std::promise<void> release;
+  auto gate = release.get_future();
+  std::optional<sirius::query_id_t> second;
+  std::atomic<int> windows{};
+  std::atomic<bool> overlap{};
+  runtime->window_repository_hook_for_testing = [&](auto id) {
+    if (++windows == 1) {
+      opened.set_value(id);
+      if (gate.wait_for(20s) != std::future_status::ready) throw std::runtime_error("gate timeout");
+    } else {
+      second  = id;
+      auto c  = runtime->admission_counts();
+      overlap = registry.size() == 2 && c.active_queries == 1 && c.maintenance_waiters == 1 &&
+                !c.maintenance_active;
+    }
+  };
+  auto ordinary = make_fragment(*ctx);
+  std::future<void> binder;
+  std::future<sirius::exec::query_admission::counts> maintenance;
+  std::promise<void> binding;
+  std::atomic<bool> captured{};
+  bool released         = false;
+  absl::Cleanup cleanup = [&] {
+    if (!released) release.set_value();
+    attempt->cancel();
+    first.reset();
+    testing::set_capture_pause_hook({});
+    runtime->window_repository_hook_for_testing = {};
+  };
+  REQUIRE(control->try_activate() == ActivateState::kActivated);
+  auto id = opened.get_future();
+  REQUIRE(id.wait_for(5s) == std::future_status::ready);
+  REQUIRE(control->try_activate() == ActivateState::kAlreadyActivated);
+  maintenance = std::async(std::launch::async, [&] {
+    duckdb::SiriusContext::SlotGuard guard(
+      *runtime, context_access::client(*admin), slot_access::maintenance);
+    return runtime->admission_counts();
+  });
+  REQUIRE(until([&] { return runtime->admission_counts().maintenance_waiters == 1; }));
+
+  // Observe a legacy builder inside conn_mutex. It cannot finish planning until
+  // maintenance has run. A shared builder must never take that same lock.
+  testing::set_capture_pause_hook([&] {
+    if (!captured.exchange(true)) binding.set_value();
+  });
+  binder = std::async(std::launch::async, [&] { ordinary->build(plan); });
+  REQUIRE(binding.get_future().wait_for(5s) == std::future_status::ready);
+  testing::set_capture_pause_hook({});
+  CHECK(binder.wait_for(0s) == std::future_status::timeout);
+  auto unrelated = factory->shared_attempt({9, 8, 7});
+  auto early     = unrelated->fragment(3);
+  // Maintenance refusal must precede any host preparation (including a future
+  // receiver attachment that cannot be repeated under the same registration).
+  testing::set_capture_pause_hook([] { throw std::runtime_error("bound before planning"); });
+  REQUIRE(early->prepare_shared(plan) == BuildState::kPendingMaintenance);
+  testing::set_capture_pause_hook({});
+  CHECK_THROWS(early->submit_parked());
+  auto cancelled = factory->shared_attempt({9, 8, 6});
+  auto queued    = std::async(std::launch::async, [&] { cancelled->admit(); });
+  auto waiting   = until([&] { return runtime->admission_counts().queued_queries == 1; });
+  cancelled->cancel();
+  CHECK(waiting);
+  CHECK_THROWS(queued.get());
+  auto late  = prepared(1);
+  auto other = late->execution_control();
+  late->submit_parked();
+  REQUIRE(other->try_activate() == ActivateState::kActivated);
+  REQUIRE(late->wait() == ExecutionStatus::kSuccess);
+  REQUIRE(overlap.load());
+  REQUIRE(second);
+  CHECK(*second != id.get());
+  CHECK_THROWS(attempt->finish());
+  control->cancel();
+  release.set_value();
+  released = true;
+  REQUIRE(first->wait() == ExecutionStatus::kCancelled);
+  gate.get();
+  CHECK(runtime->admission_counts().active_queries == 1);
+  attempt->finish();
+  auto during = maintenance.get();
+  CHECK(during.maintenance_active);
+  CHECK(during.active_queries == 0);
+  CHECK(during.planners == 0);
+  binder.get();
+  CHECK(registry.size() == 0);
+  CHECK(runtime->admission_counts().completed_queries == before + 1);
+  CHECK(result_i64s(*late) == std::vector<std::int64_t>{1, 2, 3, 4, 5});
+  REQUIRE(early->prepare_shared(plan) == BuildState::kBuilt);
+  early.reset();
+  unrelated->finish();
+}
+
+TEST_CASE_METHOD(shared_ffi_fixture,
+                 "Parked activation arbitrates late readiness and local stop",
+                 "[isolated_context][sirius_ffi][ffi_shared]")
+{
+  attempt->admit();
+  auto& registry = runtime->get_query_lifecycle_registry();
+  auto before    = registry.completed_count();
+  auto f         = prepared(10);
+  auto control   = f->execution_control();
+  auto ready     = std::make_shared<std::atomic<bool>>(false);
+  f->require_route([ready] { return ready->load(); });
+  f->submit_parked();
+  CHECK_THROWS(f->require_route([] { return true; }));
+  CHECK(control->try_activate() == ActivateState::kPendingRoute);
+  auto seen = control->version();
+  ready->store(true);
+  control->routes_changed();
+  control->wait_for_change(seen);
+  std::atomic<int> activations{};
+  auto activate = [&] {
+    if (control->try_activate() == ActivateState::kActivated) ++activations;
+  };
+  auto racing = std::async(std::launch::async, activate);
+  activate();
+  racing.get();
+  CHECK(activations == 1);
+  CHECK_THROWS(attempt->finish());
+  REQUIRE(f->wait() == ExecutionStatus::kSuccess);
+  control->cancel();
+  CHECK(control->try_activate() == ActivateState::kCompleted);
+  CHECK(result_i64s(*f) == std::vector<std::int64_t>{1, 2, 3, 4, 5});
+
+  auto failed = prepared(11);
+  auto fault  = failed->execution_control();
+  failed->require_route([]() -> bool { throw duckdb::OutOfMemoryException("route allocation"); });
+  failed->submit_parked();
+  CHECK(fault->try_activate() == ActivateState::kStopped);
+  CHECK(failed->wait() == ExecutionStatus::kAllocationFailure);
+  CHECK(failed->execution_error().find("route allocation") != std::string::npos);
+
+  auto stale   = prepared(12);
+  auto stop    = stale->execution_control();
+  auto entered = std::make_shared<std::promise<void>>();
+  auto resume  = std::make_shared<std::promise<void>>();
+  stale->require_route([entered, resume] {
+    entered->set_value();
+    return resume->get_future().wait_for(10s) == std::future_status::ready;
+  });
+  stale->submit_parked();
+  auto probe = std::async(std::launch::async, [&] { return stop->try_activate(); });
+  REQUIRE(entered->get_future().wait_for(5s) == std::future_status::ready);
+  stop->cancel();
+  REQUIRE(stale->wait() == ExecutionStatus::kCancelled);
+  stale.reset();
+  attempt->finish();
+  auto next = factory->shared_attempt(key);
+  next->admit();
+  resume->set_value();
+  CHECK(probe.get() == ActivateState::kCompleted);
+  CHECK(registry.completed_count() == before + 1);
+  CHECK(runtime->admission_counts().active_queries == 1);
+  next->finish();
+  CHECK(runtime->admission_counts().active_queries == 0);
+}
+
+TEST_CASE_METHOD(shared_ffi_fixture,
+                 "Shared rejection, admission failure and deadline are distinct",
+                 "[isolated_context][sirius_ffi][ffi_shared]")
+{
+  auto f = attempt->fragment(0);
+  CHECK_THROWS(f->build(plan));
+  CHECK_THROWS(f->prepare_shared("invalid"));
+  auto stop = f->execution_control();
+  REQUIRE(f->prepare_shared(plan) == BuildState::kBuilt);
+  CHECK_THROWS(f->run());
+  CHECK_THROWS(f->start());
+  stop->cancel();
+  CHECK_THROWS(f->submit_parked());
+  CHECK_THROWS(f->wait());
+  f.reset();
+  attempt->admit();
+  auto duplicate = factory->shared_attempt(key);
+  auto g         = duplicate->fragment(1);
+  REQUIRE(g->prepare_shared(plan) == BuildState::kBuilt);
+  g->submit_parked();
+  CHECK_THROWS(duplicate->admit());
+  REQUIRE(g->wait() == ExecutionStatus::kFailed);
+  CHECK(g->execution_error().find("duplicate") != std::string::npos);
+  duplicate->finish();
+
+  auto expired = factory->shared_attempt({3, 4, 5}, std::chrono::steady_clock::now() + 1s);
+  auto idle    = expired->fragment(2);
+  auto ctrl    = idle->execution_control();
+  REQUIRE(idle->prepare_shared(plan) == BuildState::kBuilt);
+  idle->submit_parked();
+  ctrl->wait_for_change(ctrl->version());
+  CHECK(idle->wait() == ExecutionStatus::kCancelled);
+  CHECK_THROWS(expired->admit());
+  expired->finish();
+  attempt->finish();
+  CHECK(runtime->admission_counts().active_queries == 0);
+}
+
+TEST_CASE_METHOD(shared_ffi_fixture,
+                 "Shared submit and prepublished stop have one decision",
+                 "[isolated_context][sirius_ffi][ffi_shared]")
+{
+  auto& registry = runtime->get_query_lifecycle_registry();
+  auto before    = registry.completed_count();
+  for (std::uint32_t i = 0; i < 12; ++i) {
+    auto f      = prepared(i);
+    auto signal = f->execution_control();
+    std::promise<void> submit;
+    auto concurrent = std::async(std::launch::async, [&] {
+      submit.get_future().wait();
+      signal->cancel();
+    });
+    submit.set_value();
+    bool accepted = false;
+    try {
+      f->submit_parked();
+      accepted = true;
+    } catch (const duckdb::InterruptException&) {
+    }
+    concurrent.get();
+    if (accepted) {
+      CHECK(f->wait() == ExecutionStatus::kCancelled);
+    } else {
+      CHECK_THROWS(f->wait());
+    }
+    CHECK_THROWS(f->submit_parked());
+  }
+  REQUIRE(registry.completed_count() == before);
+  auto abandoned = prepared(99);
+  auto control   = abandoned->execution_control();
+  abandoned->submit_parked();
+  attempt.reset();
+  CHECK(abandoned->wait() == ExecutionStatus::kCancelled);
+  CHECK(control->try_activate() == ActivateState::kCompleted);
+}
+
+TEST_CASE_METHOD(shared_ffi_fixture,
+                 "Shared preparation isolates stream names and guards failed commits",
+                 "[isolated_context][sirius_ffi][ffi_shared]")
+{
+  struct fail_commit final : duckdb::ClientContextState {
+    void TransactionCommit(duckdb::MetaTransaction&, duckdb::ClientContext&) override
+    {
+      throw std::runtime_error("shared commit failed");
+    }
+  };
+  auto build = [&](std::uint32_t worker) {
+    auto reader = attempt->fragment(worker);
+    reader->declare_input_column(4, "a", "BIGINT");
+    return reader->prepare_shared(stream_read_plan(4));
+  };
+  auto peer = std::async(std::launch::async, [&] { return build(1); });
+  CHECK(build(2) == BuildState::kBuilt);
+  CHECK(peer.get() == BuildState::kBuilt);
+  attempt->admit();
+  auto f       = prepared(3);
+  auto& client = context_access::client(*f);
+  client.registered_state->Insert("ffi_commit", duckdb::make_shared_ptr<fail_commit>());
+  auto control = f->execution_control();
+  f->submit_parked();
+  REQUIRE(control->try_activate() == ActivateState::kActivated);
+  REQUIRE(f->wait() == ExecutionStatus::kFailed);
+  CHECK(f->execution_error().find("shared commit failed") != std::string::npos);
+  CHECK_FALSE(client.transaction.HasActiveTransaction());
+  CHECK_THROWS(result_i64s(*f));
+  attempt->finish();
+  REQUIRE(runtime->admission_counts().active_queries == 0);
+  admin->build(plan);
+  admin->run();
+  CHECK(result_i64s(*admin) == std::vector<std::int64_t>{1, 2, 3, 4, 5});
+}
+TEST_CASE_METHOD(shared_ffi_fixture,
+                 "Shared finish cannot pass preparation or an active window",
+                 "[isolated_context][sirius_ffi][ffi_shared]")
+{
+  auto f       = attempt->fragment(0);
+  auto control = f->execution_control();
+  std::promise<void> binding, resume;
+  testing::set_capture_pause_hook([&] {
+    binding.set_value();
+    resume.get_future().wait_for(10s);
+  });
+  absl::Cleanup reset = [] { testing::set_capture_pause_hook({}); };
+  auto pending        = std::async(std::launch::async, [&] { return f->prepare_shared(plan); });
+  REQUIRE(binding.get_future().wait_for(5s) == std::future_status::ready);
+  CHECK(runtime->admission_counts().planners == 1);
+  CHECK_THROWS(attempt->finish());
+  attempt->admit();
+  control->cancel();
+  resume.set_value();
+  CHECK_THROWS_AS(pending.get(), duckdb::InterruptException);
+  CHECK(runtime->admission_counts().planners == 0);
+  CHECK_FALSE(context_access::client(*f).transaction.HasActiveTransaction());
+  CHECK_THROWS(f->submit_parked());
+  testing::set_capture_pause_hook({});
+
+  std::promise<void> opened, release;
+  runtime->window_repository_hook_for_testing = [&](auto) {
+    opened.set_value();
+    release.get_future().wait_for(10s);
+  };
+  absl::Cleanup clear = [&] { runtime->window_repository_hook_for_testing = {}; };
+  auto live           = prepared(1);
+  auto signal         = live->execution_control();
+  live->submit_parked();
+  REQUIRE(signal->try_activate() == ActivateState::kActivated);
+  REQUIRE(opened.get_future().wait_for(5s) == std::future_status::ready);
+  attempt->cancel();
+  CHECK_THROWS(attempt->finish());
+  CHECK(runtime->admission_counts().active_queries == 1);
+  release.set_value();
+  REQUIRE(live->wait() == ExecutionStatus::kCancelled);
+  CHECK(runtime->admission_counts().active_queries == 0);
+  CHECK(runtime->get_query_lifecycle_registry().size() == 0);
+  attempt->finish();
+}
+
+TEST_CASE_METHOD(shared_ffi_fixture,
+                 "Late route exceptions release their diagnostics outside the control lock",
+                 "[isolated_context][sirius_ffi][ffi_shared][ffi_route_cleanup]")
+{
+  attempt->admit();
+  auto f                                   = prepared(0);
+  std::shared_ptr<ExecutionControl> signal = f->execution_control();
+  struct cleanup_observer {
+    std::promise<void> destroying, observed;
+    std::atomic<bool> responsive{};
+  };
+  auto observer = std::make_shared<cleanup_observer>();
+  f->require_route([signal, observer]() -> bool {
+    signal->cancel();
+    // Losing the race discards the exception. Its last reference can release
+    // external state that needs another control call to complete.
+    throw std::shared_ptr<void>(nullptr, [observer](void*) {
+      observer->destroying.set_value();
+      observer->responsive =
+        observer->observed.get_future().wait_for(2s) == std::future_status::ready;
+    });
+  });
+  f->submit_parked();
+  auto callback     = std::async(std::launch::async, [signal, observer] {
+    if (observer->destroying.get_future().wait_for(5s) == std::future_status::ready) {
+      (void)signal->version();
+      observer->observed.set_value();
+    }
+  });
+  const auto result = signal->try_activate();
+  callback.get();
+  CHECK((result == ActivateState::kStopped || result == ActivateState::kCompleted));
+  CHECK(observer->responsive.load());
+  CHECK(f->wait() == ExecutionStatus::kCancelled);
+  attempt->finish();
+}
+
+TEST_CASE_METHOD(shared_ffi_fixture,
+                 "A late member shortens the only queued grant without host assistance",
+                 "[isolated_context][sirius_ffi][ffi_shared][ffi_deadline]")
+{
+  using clock = std::chrono::steady_clock;
+  auto holder = factory->shared_attempt({1, 2, 3});
+  holder->admit();
+  attempt = factory->shared_attempt(key, clock::now() + 20s);
+  auto f  = prepared(1);
+  f->submit_parked();
+  auto control          = f->execution_control();
+  auto pending          = std::async(std::launch::async, [&] { attempt->admit(); });
+  absl::Cleanup unblock = [&] { attempt->cancel(); };
+  REQUIRE(until([&] { return runtime->admission_counts().queued_queries == 1; }));
+  REQUIRE(control->try_activate() == ActivateState::kPendingAdmission);
+  auto end  = clock::now() + 100ms;
+  auto seen = control->version();
+  attempt->tighten_deadline(end);
+  CHECK(control->version() != seen);
+  attempt->tighten_deadline(end + 1s);
+  // No helper, host stop or second grant. The FIFO and worker each own a timed wait.
+  CHECK(pending.wait_for(2s) == std::future_status::ready);
+  CHECK(clock::now() >= end);
+  CHECK(runtime->admission_counts().queued_queries == 0);
+  CHECK(runtime->admission_counts().completed_queries == 0);
+  holder->finish();
+  REQUIRE_THROWS_AS(pending.get(), duckdb::InterruptException);
+  CHECK_THROWS(attempt->admit());
+  CHECK(control->try_activate() != ActivateState::kActivated);
+  CHECK(f->wait() == ExecutionStatus::kCancelled);
+  CHECK(f->wait_origin() == WaitOrigin::kActivationDeadline);
+  attempt->finish();
+  CHECK(runtime->get_query_lifecycle_registry().completed_count() == 0);
+  CHECK(runtime->admission_counts().completed_queries == 1);
+  auto next = factory->shared_attempt(key);
+  next->admit();
+  next->finish();
+}
+
+TEST_CASE_METHOD(shared_ffi_fixture,
+                 "Deadline changes wake pending maintenance and parked route checks",
+                 "[isolated_context][sirius_ffi][ffi_shared][ffi_deadline]")
+{
+  using clock  = std::chrono::steady_clock;
+  using guard  = duckdb::SiriusContext::SlotGuard;
+  auto f       = attempt->fragment(1);
+  auto control = f->execution_control();
+  SECTION("exclusive maintenance remains held")
+  {
+    guard maintenance(
+      *runtime, context_access::client(*admin), sirius::exec::query_admission::access::maintenance);
+    auto seen = control->version();
+    REQUIRE(f->prepare_shared(plan) == BuildState::kPendingMaintenance);
+    auto waiting = std::async(std::launch::async, [&] { control->wait_for_change(seen); });
+    auto end     = clock::now() + 100ms;
+    attempt->tighten_deadline(end);
+    auto woke = waiting.wait_for(1s);
+    if (woke != std::future_status::ready) attempt->cancel();
+    REQUIRE(woke == std::future_status::ready);
+    CHECK(control->version() != seen);
+    CHECK(runtime->admission_counts().maintenance_active);
+    std::this_thread::sleep_until(end);
+    CHECK_THROWS_AS(f->prepare_shared(plan), duckdb::InterruptException);
+    CHECK_THROWS(f->wait());
+  }
+  SECTION("no further route notification")
+  {
+    attempt->admit();
+    REQUIRE(f->prepare_shared(plan) == BuildState::kBuilt);
+    f->require_route([] { return false; });
+    f->submit_parked();
+    REQUIRE(control->try_activate() == ActivateState::kPendingRoute);
+    auto waiter = std::async(std::launch::async, [&] { return f->wait(); });
+    attempt->tighten_deadline(clock::now() + 60ms);
+    auto ready = waiter.wait_for(2s);
+    if (ready != std::future_status::ready) attempt->cancel();
+    REQUIRE(ready == std::future_status::ready);
+    CHECK(waiter.get() == ExecutionStatus::kCancelled);
+    CHECK(f->wait_origin() == WaitOrigin::kActivationDeadline);
+  }
+  SECTION("a ready route returns after the new deadline")
+  {
+    attempt->admit();
+    REQUIRE(f->prepare_shared(plan) == BuildState::kBuilt);
+    std::promise<void> entered, release;
+    f->require_route([&] {
+      entered.set_value();
+      return release.get_future().wait_for(5s) == std::future_status::ready;
+    });
+    f->submit_parked();
+    auto probe = std::async(std::launch::async, [&] { return control->try_activate(); });
+    REQUIRE(entered.get_future().wait_for(2s) == std::future_status::ready);
+    attempt->tighten_deadline(clock::now());
+    release.set_value();
+    auto gate = probe.get();
+    CHECK((gate == ActivateState::kCompleted || gate == ActivateState::kStopped));
+    CHECK(f->wait() == ExecutionStatus::kCancelled);
+    CHECK(f->wait_origin() == WaitOrigin::kActivationDeadline);
+  }
+  attempt->finish();
+  CHECK(runtime->admission_counts().active_queries == 0);
+  CHECK(runtime->get_query_lifecycle_registry().completed_count() == 0);
+}
+
+TEST_CASE_METHOD(shared_ffi_fixture,
+                 "Only the effective exception determines the late wait origin",
+                 "[isolated_context][sirius_ffi][ffi_shared][ffi_deadline]")
+{
+  using clock = std::chrono::steady_clock;
+  enum class mode { before_open, control, attempt_stop, commit };
+  struct hook final : duckdb::ClientContextState {
+    mode fault{};
+    std::promise<void> entered, release;
+    void pause()
+    {
+      entered.set_value();
+      if (release.get_future().wait_for(10s) != std::future_status::ready)
+        throw std::runtime_error("transaction watchdog");
+    }
+    void TransactionBegin(duckdb::MetaTransaction&, duckdb::ClientContext&) override
+    {
+      if (fault != mode::commit) pause();
+    }
+    void TransactionCommit(duckdb::MetaTransaction&, duckdb::ClientContext&) override
+    {
+      if (fault == mode::commit) {
+        pause();
+        throw duckdb::InterruptException();
+      }
+    }
+  };
+  for (auto fault : {mode::before_open, mode::control, mode::attempt_stop, mode::commit}) {
+    CAPTURE(fault);
+    auto before     = runtime->get_query_lifecycle_registry().completed_count();
+    auto observer   = duckdb::make_shared_ptr<hook>();
+    observer->fault = fault;
+    attempt         = factory->shared_attempt(key, clock::now() + 30s);
+    attempt->admit();
+    auto f       = prepared(4);
+    auto& client = context_access::client(*f);
+    client.registered_state->Insert("wait_origin", observer);
+    auto control = f->execution_control();
+    f->submit_parked();
+    REQUIRE(control->try_activate() == ActivateState::kActivated);
+    REQUIRE(observer->entered.get_future().wait_for(5s) == std::future_status::ready);
+    if (fault == mode::control) control->cancel();
+    if (fault == mode::attempt_stop) attempt->cancel();
+    if (fault != mode::commit) attempt->tighten_deadline(clock::now());
+    observer->release.set_value();
+    REQUIRE(until([&] { return control->try_activate() == ActivateState::kCompleted; }));
+    // Neither a late cancellation nor a late reader may relabel the worker's error.
+    attempt->tighten_deadline(clock::now());
+    attempt->cancel();
+    REQUIRE(f->wait() == ExecutionStatus::kCancelled);
+    auto expected = fault == mode::commit        ? WaitOrigin::kCommit
+                    : fault == mode::before_open ? WaitOrigin::kExecutionDeadline
+                                                 : WaitOrigin::kExecutionCancelled;
+    CHECK(f->wait_origin() == expected);
+    CHECK_FALSE(client.transaction.HasActiveTransaction());
+    CHECK(runtime->get_query_lifecycle_registry().completed_count() ==
+          before + (fault == mode::commit ? 1 : 0));
+    CHECK(runtime->admission_counts().active_queries == 0);
+  }
+}
+
+TEST_CASE_METHOD(shared_ffi_fixture,
+                 "A delivered credential observes withdrawal without a callback or another wait",
+                 "[isolated_context][sirius_ffi][ffi_shared][ffi_deadline][member_stop]")
+{
+  namespace bridge = sirius::ffi::detail;
+  using clock      = std::chrono::steady_clock;
+  auto owner       = std::make_shared<bridge::attempt_state>(
+    key, runtime->make_shared_deadline(clock::time_point::max()));
+  owner->admit(*runtime);
+  bridge::execution_state member(owner, 1);
+  member.submitted = member.activated = true;
+  auto delivered                      = member.await_activation({});
+  auto peer                           = *owner->credential;
+  {
+    std::lock_guard lock(owner->mutex);
+    member.withdraw();
+    REQUIRE(member.stopped());
+    CHECK(delivered.stop_reason() == bridge::admission::shared_stop::cancelled);
+    CHECK_FALSE(peer.interrupted());
+    member.withdraw();
+    CHECK(delivered.interrupted());
+  }
+  REQUIRE(owner->deadline->tighten(clock::now()));
+  CHECK(delivered.stop_reason() == bridge::admission::shared_stop::cancelled);
+  CHECK(peer.stop_reason() == bridge::admission::shared_stop::deadline);
+  CHECK(runtime->admission_counts().active_queries == 0);
+}
+
+TEST_CASE_METHOD(shared_ffi_fixture,
+                 "Two controls preserve the first stop before window publication",
+                 "[isolated_context][sirius_ffi][ffi_shared][ffi_deadline_race][member_stop]")
+{
+  for (bool deadline_first : {false, true}) {
+    CAPTURE(deadline_first);
+    attempt        = factory->shared_attempt(key);
+    auto& registry = runtime->get_query_lifecycle_registry();
+    auto before    = registry.completed_count();
+    attempt->admit();
+    auto f      = prepared(1);
+    auto first  = f->execution_control();
+    auto second = f->execution_control();
+    std::promise<void> entered, release;
+    auto gate                                      = release.get_future();
+    runtime->before_shared_publication_for_testing = [&] {
+      entered.set_value();
+      if (gate.wait_for(10s) != std::future_status::ready) throw std::runtime_error("gate timeout");
+    };
+    bool released         = false;
+    absl::Cleanup cleanup = [&] {
+      if (!released) release.set_value();
+      f.reset();
+      runtime->before_shared_publication_for_testing = {};
+    };
+    f->submit_parked();
+    REQUIRE(first->try_activate() == ActivateState::kActivated);
+    REQUIRE(entered.get_future().wait_for(5s) == std::future_status::ready);
+    auto seen = second->version();
+    if (deadline_first) attempt->tighten_deadline(std::chrono::steady_clock::now());
+    auto cancel = std::async(std::launch::async, [&] { first->cancel(); });
+    REQUIRE(until([&] { return second->version() != seen; }));
+    second->cancel();
+    REQUIRE(second->try_activate() == ActivateState::kStopped);
+    if (!deadline_first) attempt->tighten_deadline(std::chrono::steady_clock::now());
+    release.set_value();
+    released = true;
+    CHECK(f->wait() == ExecutionStatus::kCancelled);
+    CHECK(f->wait_origin() ==
+          (deadline_first ? WaitOrigin::kExecutionDeadline : WaitOrigin::kExecutionCancelled));
+    cancel.get();
+    attempt->finish();
+    CHECK(registry.completed_count() == before);
+    CHECK(registry.size() == 0);
+    CHECK(runtime->admission_counts().active_queries == 0);
+  }
+}
+
+TEST_CASE_METHOD(shared_ffi_fixture,
+                 "A withdrawn member cannot open or inherit a later timeout",
+                 "[isolated_context][sirius_ffi][ffi_shared][ffi_deadline]")
+{
+  auto& registry = runtime->get_query_lifecycle_registry();
+  for (bool expire : {false, true}) {
+    CAPTURE(expire);
+    attempt = factory->shared_attempt(key);
+    attempt->admit();
+    auto before         = registry.completed_count();
+    auto f              = prepared(1);
+    auto control        = f->execution_control();
+    bool reached        = false;
+    absl::Cleanup reset = [&] { runtime->before_shared_publication_for_testing = {}; };
+    runtime->before_shared_publication_for_testing = [&] {
+      reached = true;
+      control->cancel();
+      if (expire) attempt->tighten_deadline(std::chrono::steady_clock::now());
+    };
+    f->submit_parked();
+    REQUIRE(control->try_activate() == ActivateState::kActivated);
+    REQUIRE(f->wait() == ExecutionStatus::kCancelled);
+    REQUIRE(reached);
+    CHECK(f->wait_origin() == WaitOrigin::kExecutionCancelled);
+    CHECK(registry.completed_count() == before);
+    CHECK(registry.size() == 0);
+    std::move(reset).Invoke();
+    if (!expire) {
+      auto peer = prepared(2);
+      auto next = peer->execution_control();
+      peer->submit_parked();
+      REQUIRE(next->try_activate() == ActivateState::kActivated);
+      REQUIRE(peer->wait() == ExecutionStatus::kSuccess);
+      CHECK(registry.completed_count() == before + 1);
+    }
+    attempt->finish();
+    CHECK(runtime->admission_counts().active_queries == 0);
+  }
+}
+
+TEST_CASE_METHOD(shared_ffi_fixture,
+                 "An expired open window blocks maintenance through retirement",
+                 "[isolated_context][sirius_ffi][ffi_shared][ffi_deadline]")
+{
+  auto f       = prepared(1);
+  auto control = f->execution_control();
+  std::promise<void> open, release;
+  auto gate                                   = release.get_future();
+  runtime->window_repository_hook_for_testing = [&](auto) {
+    open.set_value();
+    if (gate.wait_for(10s) != std::future_status::ready)
+      throw std::runtime_error("window watchdog");
+  };
+  auto& client = context_access::client(*admin);
+  std::future<bool> maintenance;
+  bool released         = false;
+  absl::Cleanup cleanup = [&] {
+    if (!released) release.set_value();
+    attempt->cancel();
+    f.reset();
+    runtime->window_repository_hook_for_testing = {};
+  };
+  attempt->admit();
+  f->submit_parked();
+  REQUIRE(control->try_activate() == ActivateState::kActivated);
+  REQUIRE(open.get_future().wait_for(5s) == std::future_status::ready);
+  maintenance = std::async(std::launch::async, [&] {
+    duckdb::SiriusContext::SlotGuard hold(
+      *runtime, client, sirius::exec::query_admission::access::maintenance);
+    auto counts = runtime->admission_counts();
+    return counts.maintenance_active && !counts.active_queries &&
+           runtime->get_query_lifecycle_registry().size() == 0;
+  });
+  REQUIRE(until([&] { return runtime->admission_counts().maintenance_waiters == 1; }));
+  attempt->tighten_deadline(std::chrono::steady_clock::now());
+  CHECK(runtime->admission_counts().active_queries == 1);
+  CHECK(maintenance.wait_for(0s) == std::future_status::timeout);
+  attempt->cancel();
+  release.set_value();
+  released = true;
+  REQUIRE(f->wait() == ExecutionStatus::kCancelled);
+  CHECK(f->wait_origin() == WaitOrigin::kExecutionDeadline);
+  CHECK(maintenance.get());
+}
+
+TEST_CASE_METHOD(shared_ffi_fixture,
+                 "A delayed FIFO notification cannot replace the close decision",
+                 "[isolated_context][sirius_ffi][ffi_shared][ffi_deadline][delayed_signal]")
+{
+  namespace bridge = sirius::ffi::detail;
+  using clock      = std::chrono::steady_clock;
+  auto holder      = factory->shared_attempt({9, 4, 3});
+  holder->admit();
+  auto state =
+    std::make_shared<bridge::attempt_state>(key, runtime->make_shared_deadline(clock::now() + 1s));
+  auto pending = std::async(std::launch::async, [&] {
+    try {
+      state->admit(*runtime);
+    } catch (...) {
+      return bridge::shared_wait_origin(std::current_exception());
+    }
+    return WaitOrigin::kOther;
+  });
+  REQUIRE(until([&] { return runtime->admission_counts().queued_queries == 1; }));
+  // The waiter already copied its token. Delay delivery until after the
+  // deadline, as if close were descheduled after unlocking and before stop.
+  auto deferred = std::move(state->stop);
+  state->close(true);
+  REQUIRE(state->closed == bridge::admission::shared_stop::cancelled);
+  auto outcome = pending.get();
+  deferred.request_stop();
+  CHECK(outcome == WaitOrigin::kActivationCancelled);
+  CHECK(runtime->admission_counts().queued_queries == 0);
+  CHECK(runtime->admission_counts().active_queries == 1);
+  holder->finish();
+  CHECK(runtime->admission_counts().active_queries == 0);
+}
+
+TEST_CASE_METHOD(shared_ffi_fixture,
+                 "Tightening competes with close and cannot revive a retired attempt",
+                 "[isolated_context][sirius_ffi][ffi_shared][ffi_deadline_race]")
+{
+  using clock = std::chrono::steady_clock;
+  auto before = runtime->admission_counts().completed_queries;
+  for (int i = 0; i < 24; ++i) {
+    auto a = factory->shared_attempt(key);
+    a->admit();
+    std::promise<void> start;
+    auto race = std::async(std::launch::async, [&] {
+      start.get_future().wait();
+      a->tighten_deadline(clock::now());
+    });
+    start.set_value();
+    if (i % 2)
+      a->cancel();
+    else
+      a->finish();
+    race.get();
+    a->tighten_deadline(clock::now() + 1h);
+    REQUIRE_THROWS(a->admit());
+    REQUIRE_THROWS(a->fragment(0));
+    CHECK(runtime->admission_counts().active_queries == 0);
+    ++before;
+    CHECK(runtime->admission_counts().completed_queries == before);
+  }
+}
+}  // namespace

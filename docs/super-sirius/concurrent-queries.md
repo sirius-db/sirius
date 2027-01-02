@@ -27,15 +27,17 @@ even for a single slot. Conversions may change streams, and a per-stream tracker
 on another user's stream.
 
 Each [FFI fragment](streaming-fragments.md#embedder-api-siriusfficontext-plus-fragment)
-has its own connection. Builds serialize with other builds and direct Substrait transactions,
-and retain no execution permit. Both synchronous and asynchronous fragments hold one permit
-each through execution and retirement. Nested execution windows fail explicitly.
+has its own connection. Independent builds serialize with each other and direct Substrait
+transactions. Independent executions hold one permit each through retirement. A host using
+[shared admission through the FFI](streaming-fragments.md#shared-admission-through-the-ffi)
+prepares on private connections and explicitly activates each execution against the same
+logical slot. Nested execution windows fail explicitly.
 Independent DatabaseInstances sharing the process GPU allocator also require a separate ownership
 contract. Multiple connections to one DatabaseInstance use the shared runtime described here.
 
 ## Sharing one admission across local fragments
 
-An internal C++ host can explicitly reserve one slot per query attempt on one runtime.
+A C++ host can explicitly reserve one slot per query attempt on one runtime.
 The first request follows the same FIFO rules as an ordinary query. Only a handle issued by
 its live owner can authorize more planning or execution on that slot. The runtime rejects
 duplicate queued or active keys. Reusing a key after release cannot revive an old handle.

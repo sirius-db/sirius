@@ -227,7 +227,29 @@ duckdb::unique_ptr<op::sirius_physical_operator> streaming_fragment::make_result
                                                                             _context);
 }
 
-void streaming_fragment::build()
+std::unique_ptr<streaming_fragment> streaming_fragment::prepare_parked(
+  duckdb::ClientContext& context,
+  const std::optional<query_admission::shared_handle>& admission,
+  const std::function<fragment_spec()>& make_spec,
+  const std::function<void()>& validate,
+  activation_gate activate)
+{
+  if (!activate || !validate)
+    throw sirius::invalid_input_exception(
+      "parked preparation requires a validator and activation gate");
+  duckdb::SiriusContext::SharedPlanningScope guard(sirius_context_of(context), context, admission);
+  validate();
+  auto spec           = make_spec();
+  spec.admission      = admission;
+  auto fragment       = std::make_unique<streaming_fragment>(context, std::move(spec));
+  fragment->_activate = std::move(activate);
+  fragment->build_impl(validate);
+  return fragment;
+}
+
+void streaming_fragment::build() { build_impl({}); }
+
+void streaming_fragment::build_impl(const std::function<void()>& validate_preparation)
 {
   if (_phase == phase::build_failed) {
     throw sirius::invalid_input_exception(
@@ -252,15 +274,18 @@ void streaming_fragment::build()
 
   try {
     auto& sirius_ctx = sirius_context_of(_context);
-    // A recursive build could otherwise overwrite the outer source's bindings
-    // before reaching its own planning admission.
-    duckdb::SiriusContext::SharedPlanningScope::reject_reentry(sirius_ctx);
-    // The callback may hand the connection to another thread and wait for it.
-    // Reject that case before even arming erase_declared() for the outer ids.
-    auto state = duckdb::get_sirius_connection_state(_context);
-    if (state && state->shared_planning_active)
-      throw duckdb::InvalidInputException(
-        "Cannot request nested admission during shared fragment planning");
+    // Only prepare_parked can enter with the scope already held.
+    if (!validate_preparation) {
+      // A recursive build could otherwise overwrite the outer source's bindings
+      // before reaching its own planning admission.
+      duckdb::SiriusContext::SharedPlanningScope::reject_reentry(sirius_ctx);
+      // The callback may hand the connection to another thread and wait for it.
+      // Reject that case before even arming erase_declared() for the outer ids.
+      auto state = duckdb::get_sirius_connection_state(_context);
+      if (state && state->shared_planning_active)
+        throw duckdb::InvalidInputException(
+          "Cannot request nested admission during shared fragment planning");
+    }
     catalog = catalog_for(_context);
     // declare() replaces any earlier binding of the id.
     for (const auto& [id, input] : _spec.inputs) {
@@ -276,7 +301,9 @@ void streaming_fragment::build()
     // A binder may itself request maintenance. Mark the shared build before
     // invoking the host so that such an admission fails instead of waiting on us.
     std::optional<duckdb::SiriusContext::SharedPlanningScope> shared_plan;
-    if (_spec.admission) shared_plan.emplace(sirius_ctx, _context, *_spec.admission);
+    if (_spec.admission && !validate_preparation)
+      shared_plan.emplace(sirius_ctx, _context, _spec.admission);
+    if (validate_preparation) validate_preparation();
     auto bound = _spec.plan_source(_context);
     if (!bound.plan) {
       throw sirius::invalid_input_exception("streaming_fragment: plan source produced no plan");
@@ -288,12 +315,13 @@ void streaming_fragment::build()
       // run() rechecks the epoch for changes between planning and execution.
       std::optional<duckdb::SiriusContext::SlotGuard> independent_plan;
       auto check_planning = [&] {
+        if (validate_preparation) validate_preparation();
         if (sirius_ctx.get_runtime_health() == duckdb::SiriusContext::runtime_health::UNAVAILABLE)
           sirius_ctx.throw_runtime_unavailable();
         if (_context.IsInterrupted() || (_spec.admission && _spec.admission->interrupted()))
           throw duckdb::InterruptException();
       };
-      if (shared_plan) {
+      if (shared_plan || validate_preparation) {
         // Recheck after binding without queuing behind pending maintenance.
         check_planning();
       } else {
@@ -363,6 +391,8 @@ void check_fragment_transaction(duckdb::ClientContext& context)
 
 void streaming_fragment::run(std::function<void()> commit)
 {
+  if (_activate)
+    throw sirius::invalid_input_exception("parked fragments require asynchronous submission");
   execute(claim_execution("run()"), std::nullopt);
   if (commit) {
     try {
@@ -398,13 +428,19 @@ void streaming_fragment::start(std::function<void(std::exception_ptr)> on_comple
         auto cancel = [&local]() noexcept { local.cancel(); };
         std::stop_callback on_host_cancel(host, cancel);
         std::stop_callback on_drop(stop, cancel);
+        if (_activate) _spec.admission = _activate(stop);
         // Unlike RunFunctionInTransaction, BeginTransaction preserves pending interrupts.
         auto& transaction = _context.transaction;
         try {
           transaction.BeginTransaction();
           execute(runtime, local);
           check_fragment_transaction(_context);
-          transaction.Commit();
+          try {
+            transaction.Commit();
+          } catch (...) {
+            _outcome.commit_failed = true;
+            throw;
+          }
         } catch (...) {
           if (transaction.HasActiveTransaction()) {
             try {

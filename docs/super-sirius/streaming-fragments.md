@@ -326,7 +326,7 @@ and drops the C++ fragment first.
 
 `build()` parses types and declares streams before creating the catalog views and lowering
 the Substrait plan. It publishes the built fragment and object-store capture after commit.
-A failed build rolls back and can be retried. The binding mutex covers a full build or
+A failed build rolls back and can be retried. The binding mutex covers an independent build or
 the single transaction of `execute_substrait()`, including its inline execution. This
 serializes changes to shared views through commit. Fragment execution and destruction do
 not need this mutex.
@@ -355,12 +355,74 @@ executions still queue. Build and submission can proceed while another fragment 
    connection or captured resources.
 4. After successful completion use `result_to_arrow()` for results or `relay_from()`
    for intermediate output. The FFI checks that both fragments belong to the same
-   `Context` before requesting a same-runtime relay. The default internal relay still
-   requires a single `ClientContext`.
+   `Context` before requesting a same-runtime relay. If either uses shared admission,
+   both must have been created by the same `SharedAttempt`. A reused key cannot
+   authorize a relay. An ownership mismatch is rejected before moving any batch
+   or closing the target sender.
+   The default internal relay still requires a single `ClientContext`.
 
 The fragment itself has one owner at a time. While the worker owns the connection, the
-owner can wait or destroy the fragment. Only the independent cancellation handle can
-be shared with a concurrent waiter.
+owner can wait or destroy the fragment. Share a separate signal with a concurrent waiter.
+
+### Shared admission through the FFI
+
+Use this path when several local fragments need to run together under one logical slot.
+The host supplies the complete query ID, a generation, stable workers and any deadline.
+It retains the attempt across gaps between submissions and decides which peers to stop.
+
+1. Create one `FragmentFactory` with the context before lending its primary connection.
+   Call `shared_attempt()` once per attempt. Run `admit()` exactly once on a
+   separate blocking path. It can wait for a slot while other threads prepare fragments.
+2. Create each fragment through the attempt. Obtain `execution_control()` before
+   submission so an early cancellation has a destination. Declare streams and call
+   `prepare_shared()`. A private connection, temporary views and a per-build snapshot
+   let this path avoid the primary connection mutex. Catalog and file access can block.
+   Before admission, planning excludes maintenance without charging an execution slot.
+   Read the control version before preparation. Pending maintenance rolls back the
+   preparation and returns `kPendingMaintenance`. Use `wait_for_change()` with the
+   saved version. The last maintenance release or withdrawal wakes the control
+   even if another query still owns the only slot. A new request may intervene.
+   Retry after admission or maintenance changes. An admitted owner can continue through
+   pending maintenance. The usual pin epoch check still runs at window entry.
+3. Close ordinary inputs and install any independent route probe before `submit_parked()`.
+   A throw rejects submission. Success transfers the connection to one joinable worker.
+   It holds no transaction or window while parked. This is the point at which the host
+   can acknowledge deployment, even if admission and the route are pending.
+4. On a scheduler thread, read `version()` before calling `try_activate()`.
+   On pending admission or route, call `wait_for_change()` with that version and
+   recheck. Notify with `routes_changed()` after publishing a route. An independent
+   probe retains its own state and runs outside the control mutex. A concurrent stop
+   defeats a stale ready answer. Even while admission is pending, a thrown probe
+   error reaches the worker without acquiring a slot. A ready answer still requires
+   a grant and is checked again on retry. Only one activation can release the worker. Stops and deadlines can also wake a parked worker.
+   A member's control and its execution credential observe the same withdrawal signal.
+   A repeated cancel cannot report a stopped control while the signal is still in transit.
+   A window already published observes cancellation cooperatively.
+5. Join once with `wait()` to obtain the terminal status. Dropping the fragment
+   stops and joins its own worker. Controls can outlive the engine. They own no query
+   permits. `finish()` seals the attempt after all preparations and submissions
+   are dropped or joined. It can withdraw an empty queued attempt. Join that admission
+   caller too. Dropping the owner cancels any unfinished attempt.
+
+When registration reduces the host budget, call `SharedAttempt::tighten_deadline(end)`
+on the original attempt, outside host locks. Supply an absolute
+`steady_clock::time_point` and preserve it across retries.
+The host must merge any updates that raced publication of its handle. A change wakes
+the versioned controls and parked workers. A probe already in progress may finish,
+but its answer is rechecked. Running work observes cancellation cooperatively.
+
+Read `Fragment::wait_origin()` after the single `wait()`. ActivationDeadline and
+ActivationCancelled precede worker credential delivery. ExecutionDeadline and
+ExecutionCancelled can arise before window publication or during execution. Commit
+identifies an exception thrown by the worker's commit. Other includes success and
+untagged errors. These facts belong to the effective exception (opening error first).
+A rethrow may carry another member's stop. The host must use evidence of propagation
+and its own withdrawal decisions to assign blame. Neither a late read nor a failed
+second wait changes the saved fact.
+
+Keep the C++ context alive through factory, attempt and fragment destruction.
+No part of this path counts expected members, propagates
+a local failure to siblings, supplies a default timeout or imposes a physical window limit.
 
 ## Tests
 
@@ -370,7 +432,7 @@ be shared with a concurrent waiter.
 | `test/cpp/exec/test_streaming_fragment.cpp` | `[integration][streaming_fragment]`, `[integration][streaming_fragment_control]` | Spec errors; relay preconditions (FRAG-7); failed runs and single-use calls (FRAG-8); hash partitioning (FRAG-9), with INTEGER and BIGINT senders (FRAG-9b); out-of-order builds and runs (FRAG-10); a window between `build()` and `run()` (FRAG-11); `run()` guards (FRAG-12); runs from two threads (FRAG-13) |
 | `test/cpp/exec/test_streaming_fragment.cpp` | `[isolated_context][streaming_fragment]` | Build during execution on another connection with the same input stream ID and different data (FRAG-19); unpin waits for planning, invalidates the plan, and a rebuilt fragment returns the expected rows (FRAG-20) |
 | `test/cpp/integration/test_pin_table_mvcc_update.cpp` | `[pin_table_mvcc_update]` | A guarded writer builds a fragment while maintenance waits for the writer to finish |
-| `test/cpp/exec/test_sirius_ffi_embedder.cpp` | `[isolated_context][sirius_ffi]` | Public FFI with Substrait built in the test: leaf result, `relay_from` chain, builds before runs (one and two threads), `build()` and `run()` on different threads, drop after `build()`, a failed `build()`, a hash key on one output, concurrent `run()` and `execute_substrait`. The `[ffi_async]` subset covers queued cancellation and drop, rollback, two-slot overlap and asynchronous relay |
+| `test/cpp/exec/test_sirius_ffi_embedder.cpp` | `[isolated_context][sirius_ffi]` | Public FFI with Substrait built in the test: leaf result, `relay_from` chain, builds before runs (one and two threads), `build()` and `run()` on different threads, drop after `build()`, a failed `build()`, a hash key on one output, concurrent `run()` and `execute_substrait`. The `[ffi_shared]` subset covers parked submission, cancellation races, late routes, maintenance and overlapping windows on one slot. The `[ffi_async]` subset covers queued cancellation and drop, rollback, two-slot overlap and asynchronous relay |
 | `test/cpp/exec/test_sirius_ffi_fragment.cpp` | `[isolated_context][sirius_ffi]` | Rollback of a `build()` that fails while resolving input types |
 
 `[isolated_context]` tests bring up their own `SiriusContext` and GPU pools; the listener in

@@ -3142,6 +3142,60 @@ TEST_CASE("Shared publication rechecks the member even when the owner remains li
   }
 }
 
+TEST_CASE("Pre-admission planning parks a worker until its own credential arrives",
+          "[isolated_context][streaming_fragment][shared_fragment][ffi_planning_retry]")
+{
+  auto db = open_fragment_db();
+  duckdb::Connection con(*db), admin(*db);
+  auto runtime   = sirius::test::get_registered_sirius_context(con);
+  auto& registry = runtime->get_query_lifecycle_registry();
+  auto before    = registry.completed_count();
+  std::promise<void> parked;
+  std::promise<query_admission::shared_handle> deliver;
+  auto grant = deliver.get_future();
+  std::unique_ptr<streaming_fragment> fragment;
+  unsigned binds = 0;
+  auto build     = [&] {
+    fragment = streaming_fragment::prepare_parked(
+      *con.context,
+      std::nullopt,
+      [&] {
+        ++binds;
+        CHECK(runtime->admission_counts().planners == 1);
+        return values_leaf();
+      },
+      [] {},
+      [&](std::stop_token) {
+        parked.set_value();
+        if (grant.wait_for(10s) != std::future_status::ready)
+          throw std::runtime_error("credential watchdog");
+        return grant.get();
+      });
+  };
+  {
+    duckdb::SiriusContext::SlotGuard maintenance(
+      *runtime, *admin.context, query_access::maintenance);
+    REQUIRE_THROWS_AS(build(), query_admission::maintenance_pending);
+    CHECK(binds == 0);
+  }
+  con.context->RunFunctionInTransaction(build);
+  REQUIRE(binds == 1);
+  REQUIRE_THROWS(fragment->run());
+  fragment->start();
+  REQUIRE(parked.get_future().wait_for(5s) == std::future_status::ready);
+  CHECK(registry.size() == 0);
+  CHECK(runtime->admission_counts().active_queries == 0);
+  CHECK(runtime->admission_counts().planners == 0);
+  constexpr query_admission::attempt_key key{9, 8, 7};
+  auto owner = runtime->acquire_shared_admission({key});
+  deliver.set_value(owner.bind(key));
+  fragment->wait();
+  CHECK(drain_values(*fragment, 0) == std::vector<std::int32_t>{1, 2, 3, 4, 5});
+  CHECK(registry.completed_count() == before + 1);
+  owner.finish();
+  check_idle(*runtime, *con.context);
+}
+
 TEST_CASE("Shared fragments build and execute behind pending maintenance at one slot",
           "[isolated_context][streaming_fragment][shared_fragment]")
 {

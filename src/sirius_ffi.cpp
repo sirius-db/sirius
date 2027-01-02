@@ -37,9 +37,10 @@
 #include "exec/stream_bind_catalog.hpp"   // sirius::exec::stream_bind_catalog
 #include "exec/stream_plan_bindings.hpp"  // sirius::exec::register_stream_source_function
 #include "exec/streaming_fragment.hpp"    // sirius::exec::streaming_fragment, fragment_spec
-#include "from_substrait.hpp"             // duckdb::SubstraitToDuckDB (compiled into libsirius)
-#include "helper/type_conversions.hpp"    // sirius::from_duckdb
-#include "log/logging.hpp"                // SIRIUS_LOG_INFO
+#include "ffi_shared_admission.hpp"
+#include "from_substrait.hpp"           // duckdb::SubstraitToDuckDB (compiled into libsirius)
+#include "helper/type_conversions.hpp"  // sirius::from_duckdb
+#include "log/logging.hpp"              // SIRIUS_LOG_INFO
 #include "object_store_scope/registry.hpp"
 #include "object_store_scope/scope.hpp"
 #include "object_store_scope/settings.hpp"
@@ -536,8 +537,23 @@ struct Fragment::Impl {
   explicit Impl(Context::Impl& ctx) : ctx(ctx), conn(ctx.open_connection()) {}
 
   Context::Impl& ctx;
+  std::shared_ptr<detail::execution_state> shared;
+
+  ~Impl()
+  {
+    // Join before retiring a shared reservation. The control can outlive this connection.
+    fragment.reset();
+    if (shared) shared->release(true);
+  }
+
+  detail::execution_state& shared_state() const
+  {
+    if (!shared) throw std::logic_error("requires a shared fragment");
+    return *shared;
+  }
   duckdb::unique_ptr<duckdb::Connection> conn;
   std::string error;
+  WaitOrigin origin{WaitOrigin::kOther};
 
   void require_idle() const
   {
@@ -610,7 +626,10 @@ struct Fragment::Impl {
   {
     for (const auto& [id, _] : inputs) {
       const auto view_name = stream_view_name_of(id);
-      const auto sql       = "CREATE OR REPLACE VIEW main." + view_name + " AS SELECT * FROM " +
+      // A shared builder must not hold the primary connection lock while waiting on
+      // another attempt. Keep its stream names local even for identical stream ids.
+      const auto sql = (shared ? "CREATE OR REPLACE TEMP VIEW " : "CREATE OR REPLACE VIEW main.") +
+                       view_name + " AS SELECT * FROM " +
                        std::string(sirius::exec::kStreamSourceFunctionName) + "(" +
                        std::to_string(id) + ")";
       auto res = conn->Query(sql);
@@ -622,6 +641,83 @@ struct Fragment::Impl {
 Fragment::Fragment(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
 
 Fragment::~Fragment() = default;
+
+std::unique_ptr<SharedAttempt> FragmentFactory::shared_attempt(
+  AttemptKey key, std::chrono::steady_clock::time_point deadline) const
+{
+  return std::unique_ptr<SharedAttempt>(
+    new SharedAttempt(context_,
+                      std::make_shared<detail::attempt_state>(
+                        key, context_.context->make_shared_deadline(deadline))));
+}
+
+void SharedAttempt::admit() const { state_->admit(*context_.context); }
+
+std::unique_ptr<Fragment> SharedAttempt::fragment(std::uint32_t worker) const
+{
+  {
+    std::lock_guard lock(state_->mutex);
+    state_->check();
+  }
+  auto impl    = std::make_unique<Fragment::Impl>(context_);
+  impl->shared = std::make_shared<detail::execution_state>(state_, worker);
+  return std::unique_ptr<Fragment>(new Fragment(std::move(impl)));
+}
+
+AttemptKey Fragment::attempt_key() const { return impl_->shared_state().attempt->key; }
+std::uint32_t Fragment::worker() const { return impl_->shared_state().worker; }
+
+std::unique_ptr<ExecutionControl> Fragment::execution_control() const
+{
+  impl_->shared_state();
+  return std::unique_ptr<ExecutionControl>(new ExecutionControl(impl_->shared));
+}
+
+void Fragment::require_route(std::function<bool()> ready)
+{
+  auto& state = impl_->shared_state();
+  if (!ready) throw std::invalid_argument("missing route readiness probe");
+  auto route = std::make_shared<const detail::execution_state::probe>(std::move(ready));
+  std::lock_guard lock(state.attempt->mutex);
+  state.check();
+  if (state.route || state.submitted) throw std::logic_error("route already fixed");
+  state.route = std::move(route);
+}
+
+BuildState Fragment::prepare_shared(const std::string& substrait_plan)
+{
+  auto& state = impl_->shared_state();
+  impl_->require_not_built("prepare_shared");
+  state.reserve();
+  try {
+    build_impl(substrait_plan);
+    return BuildState::kBuilt;
+  } catch (const detail::admission::maintenance_pending& pending) {
+    // Late registration fires immediately if maintenance ended during rollback.
+    state.planning_watch.emplace(pending.retry,
+                                 detail::execution_state::planning_wake{*state.attempt});
+    state.release(false);
+    return BuildState::kPendingMaintenance;
+  } catch (...) {
+    state.release(false);
+    throw;
+  }
+}
+
+void Fragment::submit_parked()
+{
+  auto state = impl_->shared;
+  auto& a    = *impl_->shared_state().attempt;
+  impl_->require_built("submit_parked()");
+  // The new worker first takes this same mutex. Its stop source, callback and gate
+  // are all installed before publication. A synchronous rejection owns no worker.
+  std::lock_guard lock(a.mutex);
+  state->check();
+  if (state->submitted) throw std::logic_error("shared fragment already submitted");
+  impl_->fragment->start([state](std::exception_ptr) noexcept { state->complete(); });
+  state->submitted = true;
+  a.notify();
+}
 
 void Fragment::declare_input_column(std::uint64_t stream_id,
                                     const std::string& name,
@@ -678,6 +774,12 @@ void Fragment::declare_output_hash_key(std::uint32_t column_index)
 
 void Fragment::build(const std::string& substrait_plan)
 {
+  if (impl_->shared) throw std::logic_error("use prepare_shared for a shared fragment");
+  build_impl(substrait_plan);
+}
+
+void Fragment::build_impl(const std::string& substrait_plan)
+{
   impl_->require_not_built("build");
 
   std::unique_ptr<sirius::exec::streaming_fragment> fragment;
@@ -687,7 +789,7 @@ void Fragment::build(const std::string& substrait_plan)
   std::shared_ptr<const sirius::object_store_scope::scope_set> captured;
   // Type-name parsing, CREATE VIEW, and Substrait lowering all need an active transaction. A
   // failure rolls back the views, so a half-declared fragment leaves nothing behind.
-  impl_->ctx.bind_transaction(*impl_->conn, [&] {
+  auto make_spec = [&] {
     // Captured once the transaction is held and before any binding consumes credentials.
     captured = impl_->ctx.object_store.capture();
     run_capture_pause_hook();
@@ -711,10 +813,26 @@ void Fragment::build(const std::string& substrait_plan)
       spec.partitioning = std::move(hash);
     }
 
-    fragment =
-      std::make_unique<sirius::exec::streaming_fragment>(*impl_->conn->context, std::move(spec));
-    fragment->build();
-  });
+    return spec;
+  };
+  if (auto state = impl_->shared) {
+    in_transaction(*impl_->conn, [&](auto commit) {
+      fragment = sirius::exec::streaming_fragment::prepare_parked(
+        *impl_->conn->context,
+        state->planning_handle(),
+        make_spec,
+        [&] { state->planning_handle(); },
+        [state](std::stop_token stop) { return state->await_activation(stop); });
+      state->planning_handle();
+      commit();
+    });
+  } else {
+    impl_->ctx.bind_transaction(*impl_->conn, [&] {
+      fragment =
+        std::make_unique<sirius::exec::streaming_fragment>(*impl_->conn->context, make_spec());
+      fragment->build();
+    });
+  }
   impl_->object_store = std::move(captured);
   impl_->fragment     = std::move(fragment);
 }
@@ -728,6 +846,13 @@ std::size_t Fragment::relay_from(Fragment& source,
   source.impl_->require_idle();
   if (&source.impl_->ctx != &impl_->ctx) {
     throw sirius::invalid_input_exception("Fragment: relay_from() requires the same Context");
+  }
+  // Independent fragments have no owner. Compare live identities before
+  // consuming any batch or closing the sender, even if the host reused a key.
+  auto owner = [](const auto& state) { return state ? state->attempt.get() : nullptr; };
+  if (owner(impl_->shared) != owner(source.impl_->shared)) {
+    throw sirius::invalid_input_exception(
+      "Fragment: relay_from() requires the same shared attempt");
   }
   if (!source.impl_->fragment) {
     throw sirius::invalid_input_exception(
@@ -748,6 +873,7 @@ void Fragment::close_input(std::uint64_t stream_id, std::uint32_t sender_id)
 
 void Fragment::run()
 {
+  if (impl_->shared) throw std::logic_error("use submit_parked for a shared fragment");
   impl_->require_built("run()");
   // Scans read DuckDB MVCC state through the active transaction.
   run_transaction_entry_hook();
@@ -756,6 +882,7 @@ void Fragment::run()
 
 std::unique_ptr<Cancellation> Fragment::start()
 {
+  if (impl_->shared) throw std::logic_error("use submit_parked for a shared fragment");
   impl_->require_built("start()");
   // Thread creation commits submission. Only nonthrowing operations may follow it.
   auto handle = std::unique_ptr<Cancellation>(new Cancellation());
@@ -787,9 +914,13 @@ ExecutionStatus Fragment::wait()
   if (!impl_->fragment) {
     throw sirius::invalid_input_exception("Fragment: wait() needs an outstanding start()");
   }
-  auto [error, open_error, cause] = impl_->fragment->join();
-  if (!error) { return ExecutionStatus::kSuccess; }
+  auto [error, open_error, commit_failed, cause] = impl_->fragment->join();
+  if (impl_->shared) impl_->shared->release(false);
+  impl_->origin = detail::shared_wait_origin(open_error ? open_error : error);
+  if (!open_error && commit_failed && impl_->origin == WaitOrigin::kOther)
+    impl_->origin = WaitOrigin::kCommit;
   if (open_error) error = std::move(open_error);
+  if (!error) { return ExecutionStatus::kSuccess; }
   try {
     std::rethrow_exception(error);
   } catch (const std::exception& e) {
@@ -812,6 +943,8 @@ ExecutionStatus Fragment::wait()
     default: return ExecutionStatus::kFailed;
   }
 }
+
+WaitOrigin Fragment::wait_origin() const noexcept { return impl_->origin; }
 
 const std::string& Fragment::execution_error() const noexcept { return impl_->error; }
 

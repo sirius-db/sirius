@@ -25,6 +25,7 @@ target_sources(
           sirius_context.cpp
           sirius_engine.cpp
           sirius_extension.cpp
+          ffi_shared_admission.cpp
           sirius_ffi.cpp
           sirius_interface.cpp
           sirius_sql_rewrite.cpp)

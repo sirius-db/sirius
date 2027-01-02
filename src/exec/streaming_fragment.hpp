@@ -117,6 +117,18 @@ class streaming_fragment {
   /// @throws whatever the plan source, binder, or plan generator raises.
   void build();
 
+  /// A gate must wake on stop and return a real continuation or throw.
+  using activation_gate = std::function<query_admission::shared_handle(std::stop_token)>;
+
+  /// Acquire planning protection before any binding side effects. Without a
+  /// credential, pending maintenance rejects this attempt before make_spec.
+  static std::unique_ptr<streaming_fragment> prepare_parked(
+    duckdb::ClientContext& context,
+    const std::optional<query_admission::shared_handle>& admission,
+    const std::function<fragment_spec()>& make_spec,
+    const std::function<void()>& validate,
+    activation_gate activate);
+
   /// Open the query window, execute, and block; the window closes before this returns. Every
   /// input must already be closed. Execution failure poisons outputs before window cleanup.
   /// An adapter owning the transaction can commit after retirement and before publication.
@@ -150,6 +162,8 @@ class streaming_fragment {
   struct execution_outcome {
     std::exception_ptr error;
     std::exception_ptr open_error;
+    // The worker records the throwing boundary without wrapping the exception.
+    bool commit_failed{};
     transparent::late_failure_cause cause = transparent::late_failure_cause::other;
   };
   [[nodiscard]] execution_outcome join();
@@ -205,6 +219,7 @@ class streaming_fragment {
  private:
   enum class phase : std::uint8_t { declared, build_failed, built, running, ran, run_failed };
 
+  void build_impl(const std::function<void()>& validate_preparation);
   duckdb::SiriusContext& claim_execution(const char* operation);
   void execute(duckdb::SiriusContext& runtime, std::optional<cancel_token> token);
   void fail(std::exception_ptr error) noexcept;
@@ -219,6 +234,8 @@ class streaming_fragment {
 
   duckdb::ClientContext& _context;
   fragment_spec _spec;
+  // Fixed during preparation. The worker calls it before opening a transaction.
+  activation_gate _activate;
 
   // Declaration order is the lifetime contract (destroyed in reverse): repositories outlive the
   // plan, and `_session` dies before the operators it borrows. A RESULT_COLLECTOR owns its

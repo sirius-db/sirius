@@ -782,16 +782,24 @@ SiriusContext::SlotGuard::~SlotGuard() noexcept = default;
 thread_local SiriusContext::SharedPlanningScope* SiriusContext::SharedPlanningScope::current_ =
   nullptr;
 
-SiriusContext::SharedPlanningScope::SharedPlanningScope(SiriusContext& runtime,
-                                                        ClientContext& context,
-                                                        const SharedAdmission& handle)
-  : previous_(current_),
-    runtime_(runtime),
-    connection_(get_sirius_connection_state(context)),
-    permit_(runtime.acquire_query_lifecycle_slot(
-      &context, sirius::exec::query_admission::access::planning, nullptr, handle))
+SiriusContext::SharedPlanningScope::SharedPlanningScope(
+  SiriusContext& runtime, ClientContext& context, const std::optional<SharedAdmission>& handle)
+  : previous_(current_), runtime_(runtime), connection_(get_sirius_connection_state(context))
 {
   if (!connection_) throw InvalidInputException("Shared planning requires a Sirius connection");
+  if (handle) {
+    permit_ = runtime.acquire_query_lifecycle_slot(
+      &context, sirius::exec::query_admission::access::planning, nullptr, handle);
+  } else {
+    reject_reentry(runtime);
+    if (connection_->shared_planning_active || connection_->execution_window_active ||
+        connection_->has_pinned_update_guard())
+      throw InvalidInputException("Shared preparation requires an idle connection");
+    if (runtime.get_runtime_health() == runtime_health::UNAVAILABLE)
+      runtime.throw_runtime_unavailable();
+    if (context.IsInterrupted()) throw InterruptException();
+    permit_ = runtime.admission_.try_planning();
+  }
   connection_->shared_planning_active = true;
   current_                            = this;
 }

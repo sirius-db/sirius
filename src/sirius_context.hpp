@@ -776,7 +776,7 @@ class SiriusContext : public ClientContextState {
    public:
     SharedPlanningScope(SiriusContext& runtime,
                         ClientContext& context,
-                        const SharedAdmission& handle);
+                        const std::optional<SharedAdmission>& handle);
     ~SharedPlanningScope() noexcept;
     SharedPlanningScope(const SharedPlanningScope&)            = delete;
     SharedPlanningScope& operator=(const SharedPlanningScope&) = delete;
