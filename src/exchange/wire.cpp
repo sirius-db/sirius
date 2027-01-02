@@ -252,6 +252,233 @@ batch_header decode_header(std::span<std::uint8_t const> in)
   return header;
 }
 
+namespace {
+
+// Stable scalar tags. The table index is part of the wire format. A cuDF enum
+// renumbering must never change a tag or silently make another type sendable.
+using id = cudf::type_id;
+constexpr std::array scalar_types{id::EMPTY,
+                                  id::INT8,
+                                  id::INT16,
+                                  id::INT32,
+                                  id::INT64,
+                                  id::UINT8,
+                                  id::UINT16,
+                                  id::UINT32,
+                                  id::UINT64,
+                                  id::FLOAT32,
+                                  id::FLOAT64,
+                                  id::BOOL8,
+                                  id::TIMESTAMP_DAYS,
+                                  id::TIMESTAMP_SECONDS,
+                                  id::TIMESTAMP_MILLISECONDS,
+                                  id::TIMESTAMP_MICROSECONDS,
+                                  id::TIMESTAMP_NANOSECONDS,
+                                  id::DURATION_DAYS,
+                                  id::DURATION_SECONDS,
+                                  id::DURATION_MILLISECONDS,
+                                  id::DURATION_MICROSECONDS,
+                                  id::DURATION_NANOSECONDS,
+                                  id::EMPTY,
+                                  id::STRING,
+                                  id::EMPTY,
+                                  id::DECIMAL32,
+                                  id::DECIMAL64,
+                                  id::DECIMAL128};
+constexpr auto tags = [] {
+  std::array<std::uint16_t, static_cast<std::size_t>(id::NUM_TYPE_IDS)> table{};
+  for (std::size_t i = 0; i < scalar_types.size(); ++i) {
+    if (scalar_types[i] != id::EMPTY) {
+      table[static_cast<std::size_t>(scalar_types[i])] = 0x100 + i;
+    }
+  }
+  return table;
+}();
+constexpr std::array<char, 4> compact_magic{'S', 'X', 'C', '2'};
+constexpr std::size_t prefix_bytes         = 24;
+constexpr std::size_t scalar_bytes         = 8;
+constexpr std::uint8_t unknown_nullability = 2;
+constexpr std::uint8_t mask_flag           = 1;
+constexpr std::uint8_t offsets64_flag      = 2;
+
+bool decimal(id type)
+{
+  return type == id::DECIMAL32 || type == id::DECIMAL64 || type == id::DECIMAL128;
+}
+
+std::uint16_t scalar_tag(column_metadata const& c)
+{
+  auto const index = static_cast<std::size_t>(c.type_id);
+  require(index < tags.size() && tags[index], "unsupported scalar type");
+  return tags[index];
+}
+
+// Reconstruct exactly the layout produced by plan_stream. No offsets are
+// accepted from the peer. Check both padding and size before advancing.
+struct layout {
+  std::uint64_t bytes;
+  std::size_t cursor{};
+
+  std::size_t place(std::size_t size)
+  {
+    if (!size) { return 0; }
+    require(cursor <= std::numeric_limits<std::size_t>::max() - (stream_alignment - 1),
+            "alignment overflow");
+    auto const at = align(cursor);
+    require_inside(at, size, bytes);
+    cursor = at + size;
+    return at;
+  }
+};
+
+void check_dimensions(std::uint64_t rows, std::uint64_t bytes, std::size_t count)
+{
+  require(rows && rows < std::numeric_limits<cudf::size_type>::max(), "row count out of range");
+  require(count && count <= std::numeric_limits<cudf::size_type>::max() && bytes &&
+            count - 1 <= (bytes - 1) / stream_alignment,
+          "column count out of range");
+}
+
+void check_compact_column(column_metadata const& c, std::uint64_t rows, layout& out)
+{
+  auto const type = static_cast<id>(c.type_id);
+  require(c.num_rows == static_cast<cudf::size_type>(rows), "column rows differ");
+  require(c.null_count >= 0 && c.null_count <= c.num_rows && (!c.null_count || c.has_null_mask),
+          "invalid null count");
+  require(!c.scale || decimal(type), "unexpected scale");
+  auto const mask = c.has_null_mask ? cudf::bitmask_allocation_size_bytes(c.num_rows) : 0;
+  require(c.null_mask_size == mask && c.null_mask_offset == out.place(mask), "invalid null mask");
+  auto const size = type == id::STRING ? c.data_size : rows * cudf::size_of(cudf::data_type{type});
+  require(c.has_data == (size != 0) && c.data_size == size && c.data_offset == out.place(size),
+          "invalid data layout");
+  if (type != id::STRING) {
+    require(c.children.empty(), "unexpected child");
+    return;
+  }
+  require(c.children.size() == 1, "missing STRING offsets");
+  auto const& child  = c.children.front();
+  auto const wide    = child.type_id == static_cast<std::int32_t>(id::INT64);
+  auto const offsets = (rows + 1) * (wide ? 8 : 4);
+  require((wide || child.type_id == static_cast<std::int32_t>(id::INT32)) &&
+            size <= (wide ? INT64_MAX : INT32_MAX) && child.num_rows == c.num_rows + 1 &&
+            !child.null_count && !child.has_null_mask && !child.null_mask_offset &&
+            !child.null_mask_size && !child.scale && child.children.empty() && child.has_data &&
+            child.data_size == offsets && child.data_offset == out.place(offsets),
+          "invalid STRING offsets");
+}
+
+}  // namespace
+
+std::vector<std::uint8_t> encode_compact_header(batch_header const& header, std::size_t budget)
+{
+  check_dimensions(header.rows, header.stream_bytes, header.columns.size());
+  auto const limit = std::min<std::size_t>(budget, UINT32_MAX);
+  require(limit >= prefix_bytes && header.columns.size() <= (limit - prefix_bytes) / scalar_bytes,
+          "notification budget exceeded");
+  auto length = prefix_bytes + scalar_bytes * header.columns.size();
+  layout out{header.stream_bytes};
+  for (auto const& c : header.columns) {
+    auto const type = scalar_types[scalar_tag(c) - 0x100];
+    check_compact_column(c, header.rows, out);
+    if (type == id::STRING) {
+      length += c.children.front().type_id == static_cast<std::int32_t>(id::INT64) ? 8 : 4;
+    } else if (decimal(type)) {
+      length += 6;
+    }
+  }
+  require(out.cursor == header.stream_bytes, "wrong stream length");
+  require(length <= limit, "notification budget exceeded");
+
+  std::vector<std::uint8_t> bytes;
+  bytes.reserve(length);
+  put(bytes, compact_magic);
+  put(bytes, header.rows);
+  put(bytes, header.stream_bytes);
+  put(bytes, static_cast<std::uint32_t>(header.columns.size()));
+  for (auto const& c : header.columns) {
+    auto const type = static_cast<id>(c.type_id);
+    bool const wide =
+      type == id::STRING && c.children.front().type_id == static_cast<std::int32_t>(id::INT64);
+    put(bytes, tags[c.type_id]);
+    put(bytes, unknown_nullability);
+    put(bytes,
+        static_cast<std::uint8_t>((c.has_null_mask ? mask_flag : 0) | (wide ? offsets64_flag : 0)));
+    put(bytes, c.null_count);
+    if (type == id::STRING) {
+      if (wide) {
+        put(bytes, static_cast<std::uint64_t>(c.data_size));
+      } else {
+        put(bytes, static_cast<std::uint32_t>(c.data_size));
+      }
+    } else if (decimal(type)) {
+      // Physical tables do not carry SQL precision or logical scale. Reserve both.
+      put(bytes, std::uint16_t{0});
+      put(bytes, c.scale);
+    }
+  }
+  return bytes;
+}
+
+batch_header decode_compact_header(std::span<std::uint8_t const> in, std::size_t budget)
+{
+  require(in.size() <= budget && in.size() <= UINT32_MAX, "notification budget exceeded");
+  require(take<std::array<char, 4>>(in) == compact_magic, "bad compact magic");
+  batch_header header;
+  header.rows         = take<std::uint64_t>(in);
+  header.stream_bytes = take<std::uint64_t>(in);
+  auto const count    = take<std::uint32_t>(in);
+  check_dimensions(header.rows, header.stream_bytes, count);
+  require(count <= in.size() / scalar_bytes, "column count out of range");
+  header.columns.reserve(count);
+  layout out{header.stream_bytes};
+  for (std::uint32_t i = 0; i < count; ++i) {
+    auto const tag = take<std::uint16_t>(in);
+    require(
+      tag >= 0x100 && tag < 0x100 + scalar_types.size() && scalar_types[tag - 0x100] != id::EMPTY,
+      "unknown scalar tag");
+    auto const type = scalar_types[tag - 0x100];
+    require(take<std::uint8_t>(in) == unknown_nullability, "invalid nullability");
+    auto const flags = take<std::uint8_t>(in);
+    bool const wide  = flags & offsets64_flag;
+    require(flags <= (mask_flag | offsets64_flag) && (!wide || type == id::STRING),
+            "invalid column flags");
+    auto& c         = header.columns.emplace_back();
+    c.type_id       = static_cast<std::int32_t>(type);
+    c.num_rows      = static_cast<cudf::size_type>(header.rows);
+    c.null_count    = take<std::int32_t>(in);
+    c.has_null_mask = flags & mask_flag;
+    require(c.null_count >= 0 && c.null_count <= c.num_rows && (!c.null_count || c.has_null_mask),
+            "invalid null count");
+    if (c.has_null_mask) {
+      c.null_mask_size   = cudf::bitmask_allocation_size_bytes(c.num_rows);
+      c.null_mask_offset = out.place(c.null_mask_size);
+    }
+    if (type == id::STRING) {
+      c.data_size = wide ? take<std::uint64_t>(in) : take<std::uint32_t>(in);
+      require(c.data_size <= (wide ? INT64_MAX : INT32_MAX), "chars overflow offsets");
+      c.has_data    = c.data_size != 0;
+      c.data_offset = out.place(c.data_size);
+      auto& o       = c.children.emplace_back();
+      o.type_id     = static_cast<std::int32_t>(wide ? id::INT64 : id::INT32);
+      o.num_rows    = c.num_rows + 1;
+      o.has_data    = true;
+      o.data_size   = (header.rows + 1) * (wide ? 8 : 4);
+      o.data_offset = out.place(o.data_size);
+    } else {
+      if (decimal(type)) {
+        require(!take<std::uint16_t>(in), "unsupported logical decimal attributes");
+        c.scale = take<std::int32_t>(in);
+      }
+      c.has_data    = true;
+      c.data_size   = header.rows * cudf::size_of(cudf::data_type{type});
+      c.data_offset = out.place(c.data_size);
+    }
+  }
+  require(in.empty(), "trailing bytes");
+  require(out.cursor == header.stream_bytes, "wrong stream length");
+  return header;
+}
+
 std::vector<stream_buffer> stream_map(std::vector<column_metadata> const& columns)
 {
   std::vector<stream_buffer> out;

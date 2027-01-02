@@ -22,6 +22,7 @@
 #include "data/spill_io_stats.hpp"
 #include "exchange/batch_io.hpp"
 #include "exchange/exchange_test_utils.hpp"
+#include "exchange/protocol.hpp"
 #include "sirius/exception.hpp"
 
 #include <cudf/copying.hpp>
@@ -58,21 +59,43 @@ using sirius::exchange::encode_header;
 using sirius::exchange::incoming_batch;
 using sirius::exchange::outgoing_batch;
 
+enum class header_format { legacy, compact };
+
 /// Sends @p batch to a landing through @p frame_bytes frames, as the protocol would: the header
 /// decoded from its bytes, each frame staged, written to a receive frame, copied in, and the
 /// receive frame overwritten once its copy is done.
 std::shared_ptr<cucascade::data_batch> ship(std::shared_ptr<cucascade::data_batch> batch,
                                             std::size_t frame_bytes,
-                                            Tier expect_tier)
+                                            Tier expect_tier,
+                                            header_format format)
 {
   rmm::cuda_stream send_stream;
   rmm::cuda_stream recv_stream;
   auto out = outgoing_batch::make(std::move(batch), ::cuda::stream_ref{send_stream.value()});
   REQUIRE(out.has_value());
-  auto landing = incoming_batch::land(decode_header(encode_header(out->header())),
-                                      *env().gpu,
-                                      env().host,
-                                      ::cuda::stream_ref{recv_stream.value()});
+  auto const legacy = encode_header(out->header());
+  auto rebuilt      = decode_header(legacy);
+  if (format == header_format::compact) {
+    namespace protocol = sirius::exchange::protocol;
+    auto const total   = out->stream_bytes();
+    protocol::frame first{{{1, 2}, 3, 0, 1},
+                          0,
+                          0,
+                          0,
+                          std::min(frame_bytes, total),
+                          1,
+                          total,
+                          {2, {}},
+                          9,
+                          sirius::exchange::encode_compact_header(out->header())};
+    auto const message   = protocol::decode(protocol::encode(first));
+    auto const& received = std::get<protocol::frame>(message);
+    rebuilt              = sirius::exchange::decode_compact_header(received.header);
+    REQUIRE(rebuilt.stream_bytes == received.stream_bytes);
+    REQUIRE(encode_header(rebuilt) == legacy);
+  }
+  auto landing = incoming_batch::land(
+    std::move(rebuilt), *env().gpu, env().host, ::cuda::stream_ref{recv_stream.value()});
   REQUIRE(landing != nullptr);
   CHECK(landing->tier() == expect_tier);
 
@@ -192,12 +215,14 @@ bool wait_for_flag(std::atomic<bool> const& flag,
 
 TEST_CASE("a GPU batch lands on the GPU frame by frame", "[exchange][batch_io]")
 {
+  auto const format = GENERATE(header_format::legacy, header_format::compact);
+  CAPTURE(format);
   auto batch          = gpu_batch(sample_table(20'000));
   auto const expected = digest(batch);
   auto const before   = sirius::spill::io_stats::get().snapshot();
   // A frame size that is not a multiple of the stream alignment cuts buffers anywhere.
   for (std::size_t frame : {64 * KiB, 100'000ul, MiB}) {
-    auto received = ship(batch, frame, Tier::GPU);
+    auto received = ship(batch, frame, Tier::GPU, format);
     CHECK(received->to_read_only().get_current_tier() == Tier::GPU);
     CHECK(digest(received) == expected);
   }
@@ -208,6 +233,8 @@ TEST_CASE("a GPU batch lands on the GPU frame by frame", "[exchange][batch_io]")
 
 TEST_CASE("a batch lands on host when the GPU has no room", "[exchange][batch_io]")
 {
+  auto const format = GENERATE(header_format::legacy, header_format::compact);
+  CAPTURE(format);
   auto batch          = gpu_batch(sample_table(20'000));
   auto const expected = digest(batch);
   auto& stats         = sirius::spill::io_stats::get();
@@ -216,7 +243,7 @@ TEST_CASE("a batch lands on host when the GPU has no room", "[exchange][batch_io
   {
     // Hold every free GPU byte, so the landing cannot reserve any.
     auto const hold = hold_gpu();
-    received        = ship(batch, 64 * KiB, Tier::HOST);
+    received        = ship(batch, 64 * KiB, Tier::HOST, format);
   }
   std::size_t host_bytes = 0;
   {
@@ -240,6 +267,8 @@ TEST_CASE("a batch lands on host when the GPU has no room", "[exchange][batch_io
 TEST_CASE("a host landing spread over several host blocks keeps every value and NULL",
           "[exchange][batch_io]")
 {
+  auto const format = GENERATE(header_format::legacy, header_format::compact);
+  CAPTURE(format);
   auto const* host_mr =
     env().host->get_memory_resource_as<cucascade::memory::fixed_size_host_memory_resource>();
   REQUIRE(host_mr != nullptr);
@@ -257,7 +286,7 @@ TEST_CASE("a host landing spread over several host blocks keeps every value and 
   std::shared_ptr<cucascade::data_batch> received;
   {
     auto const hold = hold_gpu();
-    received        = ship(batch, frame, Tier::HOST);
+    received        = ship(batch, frame, Tier::HOST, format);
   }
   {
     auto ro = received->to_read_only();
@@ -404,6 +433,8 @@ TEST_CASE("a batch no tier could ever hold fails at once, naming its size", "[ex
 
 TEST_CASE("a sliced batch is sent as its rows only", "[exchange][batch_io]")
 {
+  auto const format = GENERATE(header_format::legacy, header_format::compact);
+  CAPTURE(format);
   auto table          = sample_table(1000);
   auto slices         = cudf::slice(table->view(), {100, 350});
   auto sliced         = std::make_unique<cudf::table>(slices.front());
@@ -415,7 +446,7 @@ TEST_CASE("a sliced batch is sent as its rows only", "[exchange][batch_io]")
                                                  *env().gpu,
                                                  utils::default_stream(),
                                                  sirius::telemetry::batch_telemetry_info{});
-  CHECK(digest(ship(batch, 64 * KiB, Tier::GPU)) == expected);
+  CHECK(digest(ship(batch, 64 * KiB, Tier::GPU, format)) == expected);
 }
 
 TEST_CASE("an empty batch is not sent; a range outside the stream is refused",
