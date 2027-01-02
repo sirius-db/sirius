@@ -1,5 +1,10 @@
 # Pinned reader dependency downloads
 
+This inventory applies only to the CPU reader built by `source-build.json`.
+The [Integration workflow](../../../../../.github/workflows/integration.yml)
+uses a separate SDK for Sirius (Apache Paimon C++ `cf6f98e9`, Arrow `26.0.1`)
+and verifies a signed Community extension. See [SDK controls](README.md#stock-sdk-controls-on-linux).
+
 This inventory covers the enabled Linux x86_64 local-filesystem recipe in
 [source-build.json](source-build.json). It is a map of checksum enforcement in
 fixed upstream build sources, not a cold-build result, endpoint availability
@@ -9,7 +14,7 @@ pins or enabled build options change.
 ## Top-level sources
 
 The recipe records full commits, archive sizes and SHA256 values for DuckDB
-`d54cbbe3df17e8e5ce68312f483b4155836112aa`, duckdb-paimon
+`8d78114e90a53823803660bf821f6073ac87da8c`, duckdb-paimon
 `307fc34c04623fe18f0ac39125b6319ea0013c0f`, and paimon-cpp
 `53f9c86d45aabb0a6f1a379271da07d7a9f27a3d`. The extension comes from maintainer mrdrivingduck's v2 adaptation; the native
 Paimon pin and enabled native dependencies remain unchanged. The Python builder checks size and SHA256

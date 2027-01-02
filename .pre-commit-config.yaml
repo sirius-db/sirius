@@ -16,7 +16,7 @@
 # .patch files are verbatim diffs: formatters (trailing-whitespace, end-of-file-fixer)
 # strip the leading context space on blank lines and corrupt `git apply`.
 # Paimon warehouse files are verbatim writer output, checked by corpus hashes.
-exclude: \.csv$|\.patch$|^experimental/.*|^src/include/third_party/.*|^test/cpp/integration/data/paimon_conformance/warehouse/
+exclude: \.csv$|\.patch$|^experimental/.*|^src/include/third_party/.*|^test/cpp/integration/data/paimon_conformance/warehouse/|^test/cpp/integration/data/paimon_keyed/tpch\.db/
 
 repos:
   # Standard hooks

@@ -14,11 +14,42 @@ from corpus_checks import (
     validate_table_metadata,
 )
 from run_conformance import compare_rows
+from partition_cases import expected, projections_for
 
 HERE = Path(__file__).resolve().parent
 
 
 class CorpusTests(unittest.TestCase):
+    def test_partition_answers(self):
+        rows = expected("append_multi", 2)
+        self.assertEqual(len(rows), 8)
+        selected = [
+            (7, 101, None, 10),
+            (8, 108, None, 10),
+            (11, 111, None, 10),
+            (7, 102, None, 10),
+        ]
+        cases = {
+            case: result
+            for case, _, _, result in projections_for(
+                "append_multi", "kvpq", rows, True
+            )
+        }
+        for key in ("outside", "distinct", "null_partition"):
+            self.assertEqual(cases[key], selected)
+        self.assertEqual(cases["unknown"], [])
+        self.assertCountEqual(cases["either"], selected + [(9, 209, 0, 20)])
+        for name, snapshot in (("mor", 2), ("dv", 4), ("first", 4)):
+            updates = [row for row in expected(name, snapshot) if row[0] == 7]
+            self.assertEqual(
+                updates,
+                (
+                    [(7, 101, 10), (7, 201, 20)]
+                    if name == "first"
+                    else [(7, 102, 10), (7, 202, 20)]
+                ),
+            )
+
     def setUp(self):
         self.manifest = json.loads((HERE / "manifest.json").read_text())
         self.spec = json.loads((HERE / "expectations.json").read_text())

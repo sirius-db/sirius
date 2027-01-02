@@ -451,20 +451,25 @@ TEST_CASE("Qualified Arrow preserves independent cancellation before and during 
     if (original_failure) q->fail(std::make_exception_ptr(std::runtime_error("original failure")));
     q->cancel();
     if (token_stopped) stop.request_stop();
+    // A sibling finishing after cancellation must not replace or re-report the first failure.
+    if (original_failure) q->fail(std::make_exception_ptr(std::runtime_error("late failure")));
   };
   std::exception_ptr error;
   if (during) {
     sirius::test::preparation::hold allocating;
     h.backing.seen->before_allocate = [&] { allocating.wait(); };
-    auto consuming                  = std::async(std::launch::async, [&] {
+    auto claim                      = h.driver->try_claim_split({});
+    REQUIRE(std::holds_alternative<sm::preparation_job>(claim));
+    auto consuming = std::async(std::launch::async, [&] {
       try {
-        (void)h.next(sm::preparation_stop_token{stop.get_token()});
+        (void)std::get<sm::preparation_job>(std::move(claim))
+          .run(sm::preparation_stop_token{stop.get_token()});
       } catch (...) {
         return std::current_exception();
       }
       return std::exception_ptr{};
     });
-    bool entered                    = allocating.await();
+    bool entered   = allocating.await();
     cancel();
     allocating.release();
     error = consuming.get();
@@ -486,6 +491,7 @@ TEST_CASE("Qualified Arrow preserves independent cancellation before and during 
   REQUIRE(error);
   if (original_failure) {
     CHECK_THROWS_WITH(std::rethrow_exception(error), "original failure");
+    CHECK_THROWS_WITH(q->check_status(), "original failure");
   } else if (token_stopped) {
     try {
       std::rethrow_exception(error);
@@ -2479,7 +2485,9 @@ TEST_CASE("Arrow in-flight reads preserve coordinator stop intent", "[arrow_driv
   auto reason = GENERATE(
     sm::stop_reason::normal_eos, sm::stop_reason::user_cancel, sm::stop_reason::failure_induced);
   auto read_fails = GENERATE(false, true);
+  CAPTURE(kind, static_cast<int>(reason), read_fails);
   sirius::test::preparation::hold reading;
+  std::atomic<bool> read_wait_failed{false};
   std::atomic<int> failures{0};
   auto pull     = std::make_shared<pull_producer>();
   pull->rows    = {3, 3};
@@ -2491,10 +2499,15 @@ TEST_CASE("Arrow in-flight reads preserve coordinator stop intent", "[arrow_driv
     push ? std::static_pointer_cast<arrow_batch_producer>(q)
          : std::static_pointer_cast<arrow_batch_producer>(pull);
   harness h(counters, producer, program);
-  int allocations = 0;
-  auto pause      = [&] {
-    reading.wait();
-    if (read_fails) throw std::runtime_error("read failed after stop");
+  std::atomic<int> allocations{0};
+  constexpr auto late_read_error = "read failed after stop";
+  auto pause                     = [&] {
+    // Leave scheduling slack beyond the coordinator polling deadline.
+    if (!reading.wait_for_release(30s)) {
+      read_wait_failed = true;
+      throw std::runtime_error("test hold expired");
+    }
+    if (read_fails) throw std::runtime_error(late_read_error);
   };
   pull->before_next = [&] {
     if (pull->calls == 2) pause();
@@ -2525,19 +2538,19 @@ TEST_CASE("Arrow in-flight reads preserve coordinator stop intent", "[arrow_driv
   std::atomic<int> publications{0};
   coordinator.after_publication_for_testing([&](auto, auto const&, auto) { ++publications; });
   coordinator.add_source(std::move(source));
-  if (push)
+  if (kind == 2) {
+    // Both slots fit before the first dequeue. Keep Catch assertions on the test thread.
+    for (int i = 0; i < 2; ++i) {
+      auto slot = q->acquire_offered_slot();
+      fill_slot(slot);
+      REQUIRE(q->offer(slot) == arrow_push_queue::offer_outcome::accepted);
+    }
+  } else if (push) {
     submitting = std::async(std::launch::async, [&] {
-      if (kind == 2) {
-        for (int i = 0; i < 2; ++i) {
-          auto slot = q->acquire_offered_slot();
-          fill_slot(slot);
-          REQUIRE(q->offer(slot) == arrow_push_queue::offer_outcome::accepted);
-        }
-      } else {
-        auto owner = std::make_shared<integer_tree>();
-        if (q->offer(owner->offer(owner))) (void)q->offer(owner->offer(owner));
-      }
+      auto owner = std::make_shared<integer_tree>();
+      if (q->offer(owner->offer(owner))) (void)q->offer(owner->offer(owner));
     });
+  }
   coordinator.arm();
   coordinator.start();
   bool entered  = false;
@@ -2549,10 +2562,13 @@ TEST_CASE("Arrow in-flight reads preserve coordinator stop intent", "[arrow_driv
       std::lock_guard lock(reading.mutex);
       entered = reading.entered;
     }
-    // The second read can start before the first batch is published, and
-    // request_stop closes publication.
-    if ((entered && publications == 1) || completion.has_error()) break;
+    // The second read can enter while the first batch is still queued for publication.
+    // Make the first commit part of the fixture before stopping the in-flight read.
+    if ((entered && publications.load() == 1) || completion.has_error()) break;
   }
+  auto const publications_before_stop = publications.load();
+  auto const error_before_stop        = completion.has_error();
+  CAPTURE(entered, publications_before_stop, error_before_stop);
   if (reason == sm::stop_reason::failure_induced)
     completion.report_error(std::make_exception_ptr(std::runtime_error("original failure")));
   coordinator.request_stop(reason);
@@ -2561,17 +2577,36 @@ TEST_CASE("Arrow in-flight reads preserve coordinator stop intent", "[arrow_driv
   q->cancel();
   if (submitting.valid()) submitting.get();
   REQUIRE(entered);
+  // Only the release after request_stop may end the held read.
+  CHECK_FALSE(read_wait_failed.load());
+  CHECK_FALSE(error_before_stop);
+  CHECK(publications_before_stop == 1);
   CHECK(publications == 1);
-  CHECK(completion.has_error() == (read_fails || reason != sm::stop_reason::normal_eos));
+  bool const expect_error = read_fails || reason != sm::stop_reason::normal_eos;
+  CHECK(completion.has_error() == expect_error);
+  auto terminal = completion.terminal_error();
+  REQUIRE(static_cast<bool>(terminal) == expect_error);
   if (reason == sm::stop_reason::user_cancel)
-    CHECK_THROWS_AS(std::rethrow_exception(completion.terminal_error()), sirius::query_interrupted);
+    CHECK_THROWS_AS(std::rethrow_exception(terminal), sirius::query_interrupted);
   if (reason == sm::stop_reason::failure_induced)
-    CHECK_THROWS_WITH(std::rethrow_exception(completion.terminal_error()), "original failure");
+    CHECK_THROWS_WITH(std::rethrow_exception(terminal), "original failure");
   CHECK(failures == (push && read_fails ? 1 : 0));
   CHECK_FALSE(h.gate->active.load());
   CHECK(h.ledger->permits_in_flight() == 0);
   CHECK(h.ledger->tracked_units() == 0);
   CHECK(h.backing.seen->allocated_bytes == 0);
+  if (reason == sm::stop_reason::normal_eos && read_fails) {
+    if (push) {
+      try {
+        std::rethrow_exception(terminal);
+      } catch (sm::preparation_resource_error const& error) {
+        CHECK_FALSE(error.bound_exceeded);
+        terminal = error.original;
+      }
+      REQUIRE(terminal);
+    }
+    CHECK_THROWS_WITH(std::rethrow_exception(terminal), late_read_error);
+  }
 }
 
 TEST_CASE("Arrow independent cancellation survives a later coordinator normal stop",

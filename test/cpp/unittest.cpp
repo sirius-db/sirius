@@ -21,6 +21,7 @@
 #include "util/segfault_backtrace.hpp"
 #include "utils/s3_backend.hpp"
 #include "utils/sirius_test_env.hpp"
+#include "utils/test_paths.hpp"
 
 #include <cuda_runtime.h>
 
@@ -208,12 +209,14 @@ int main(int argc, char* argv[])
   auto log_sink = sirius::log::make_spdlog_owning_sink({Config::LOG_DIR, flush});
   sirius::log::set_sink(std::move(log_sink), lvl);
 
+  Catch::Session session;
+  if (auto result = session.applyCommandLine(argc, argv)) { return result; }
+  if (session.configData().listTests) { return session.run(); }
+
   // This child must register a replacement before the first Sirius load. Even creating a
   // paused shared_test_env below would initialize the process-wide callback cache too early.
   auto const* preload_child = std::getenv("SIRIUS_REGISTRY_PRELOAD_CHILD");
   if (preload_child && std::string(preload_child) == "1") {
-    Catch::Session session;
-    session.applyCommandLine(argc, argv);
     return exit_code_after_compile_failures(session.run());
   }
 
@@ -225,7 +228,7 @@ int main(int argc, char* argv[])
   auto scan_config_path =
     child_config_override != nullptr
       ? std::filesystem::path(child_config_override)
-      : std::filesystem::path(SIRIUS_PROJECT_ROOT) / "test" / "cpp" / "scan" / "memory.yaml";
+      : sirius::test::test_project_root() / "test" / "cpp" / "scan" / "memory.yaml";
   sirius::test::shared_test_env scan_env(scan_config_path);
   scan_env.pause();
   sirius::test::g_shared_env = &scan_env;
@@ -239,8 +242,8 @@ int main(int argc, char* argv[])
 
   // 2-GPU integration env. The listener activates it for [integration][multi_gpu]
   // cases and keeps it active across adjacent cases.
-  auto integration_config_2gpu_path = std::filesystem::path(SIRIUS_PROJECT_ROOT) / "test" / "cpp" /
-                                      "integration" / "integration-2gpu.yaml";
+  auto integration_config_2gpu_path =
+    sirius::test::test_project_root() / "test" / "cpp" / "integration" / "integration-2gpu.yaml";
   int _dev_count = 0;
   cudaGetDeviceCount(&_dev_count);
   std::optional<sirius::test::shared_test_env> integration_env_2gpu_holder;
@@ -263,8 +266,6 @@ int main(int argc, char* argv[])
     return EXIT_FAILURE;
   }
 
-  Catch::Session session;
-  session.applyCommandLine(argc, argv);
   int result = exit_code_after_compile_failures(session.run());
 
   sirius::test::shutdown_s3_test_env();
@@ -275,5 +276,15 @@ int main(int argc, char* argv[])
 
   std::fflush(stdout);
   std::fflush(stderr);
+  // The SDK closes its process trace in a static destructor. Only the isolated
+  // Paimon qualification runs need normal teardown to collect that evidence.
+  if (auto const* counters = std::getenv("SIRIUS_TEST_SDK_EXIT_COUNTERS");
+      counters && std::string(counters) == "1") {
+    auto const& filters = session.config().getTestsOrTags();
+    if (filters.size() == 1 &&
+        (filters.front() == "[paimon_e2e]" || filters.front() == "[paimon_e2e_history]")) {
+      return result;
+    }
+  }
   std::quick_exit(result);
 }
