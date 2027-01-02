@@ -24,6 +24,7 @@
 #include <duckdb/planner/expression/bound_function_expression.hpp>
 #include <duckdb/planner/expression/expression_barrier.hpp>
 #include <duckdb/planner/expression_iterator.hpp>
+#include <duckdb/planner/logical_operator.hpp>
 #include <duckdb/planner/logical_operator_visitor.hpp>
 #include <duckdb/planner/operator/logical_aggregate.hpp>
 #include <duckdb/planner/operator/logical_comparison_join.hpp>
@@ -32,6 +33,8 @@
 #include <duckdb/planner/operator/logical_materialized_cte.hpp>
 #include <duckdb/planner/operator/logical_recursive_cte.hpp>
 
+#include <cstddef>
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -80,7 +83,7 @@ bool has_partitioned_recursive_keys(duckdb::LogicalRecursiveCTE& cte)
     return false;
   }
   auto const offset = cte.column_count - cte.correlated_columns.size();
-  for (duckdb::idx_t i = offset; i < cte.column_count; i++) {
+  for (std::size_t i = offset; i < cte.column_count; i++) {
     bool found = false;
     for (auto const& key : cte.key_targets) {
       if (key->GetExpressionClass() == duckdb::ExpressionClass::BOUND_COLUMN_REF &&
@@ -98,7 +101,7 @@ bool has_partitioned_recursive_keys(duckdb::LogicalRecursiveCTE& cte)
 // DuckDB's CanRestrictCorrelationDomain (delim_join_cte_rewriter.cpp), with Parquet scans counted
 // as repeatable.
 bool can_restrict_domain(LogicalOperator& op,
-                         std::unordered_set<duckdb::idx_t>& local_ctes,
+                         std::unordered_set<std::uint64_t>& local_ctes,
                          duckdb::ClientContext& context)
 {
   switch (op.type) {
@@ -156,7 +159,7 @@ LogicalOperator* skip_projections(LogicalOperator* op)
   return op;
 }
 
-duckdb::LogicalCTERef* as_ref_of(LogicalOperator* op, duckdb::idx_t cte_table_index)
+duckdb::LogicalCTERef* as_ref_of(LogicalOperator* op, std::uint64_t cte_table_index)
 {
   if (op == nullptr || op->type != LogicalOperatorType::LOGICAL_CTE_REF) { return nullptr; }
   auto& ref = op->Cast<duckdb::LogicalCTERef>();
@@ -218,7 +221,7 @@ bool can_restrict(delim_cte_parts const& parts, duckdb::ClientContext& context)
   bool const requires_left_row = type == JoinType::INNER || type == JoinType::LEFT ||
                                  type == JoinType::SEMI || type == JoinType::ANTI ||
                                  type == JoinType::MARK;
-  std::unordered_set<duckdb::idx_t> local_ctes{parts.dedup->table_index.index};
+  std::unordered_set<std::uint64_t> local_ctes{parts.dedup->table_index.index};
   return requires_left_row &&
          can_restrict_domain(*parts.join_back->children[1], local_ctes, context);
 }

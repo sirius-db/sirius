@@ -18,10 +18,8 @@
 
 #include "op/cte_reader_role.hpp"
 
-#include <duckdb/common/common.hpp>
-#include <duckdb/planner/logical_operator.hpp>
-
 #include <cstddef>
+#include <cstdint>
 #include <optional>
 #include <unordered_map>
 
@@ -30,6 +28,7 @@ class ClientContext;
 class LogicalComparisonJoin;
 class LogicalCTERef;
 class LogicalMaterializedCTE;
+class LogicalOperator;
 }  // namespace duckdb
 
 namespace sirius::planner {
@@ -62,9 +61,9 @@ bool can_restrict(delim_cte_parts const& parts, duckdb::ClientContext& context);
 /// re-derives it with DuckDB's conditions (`CanRestrictCorrelationDomain`), counting Parquet scans
 /// as repeatable as well.
 struct delim_cte_proofs {
-  std::unordered_map<duckdb::idx_t, sirius::op::cte_reader_role> reader_roles;
+  std::unordered_map<std::uint64_t, sirius::op::cte_reader_role> reader_roles;
 
-  [[nodiscard]] sirius::op::cte_reader_role role_of(duckdb::idx_t cte_ref_table_index) const
+  [[nodiscard]] sirius::op::cte_reader_role role_of(std::uint64_t cte_ref_table_index) const
   {
     auto const found = reader_roles.find(cte_ref_table_index);
     return found == reader_roles.end() ? sirius::op::cte_reader_role::unknown : found->second;
