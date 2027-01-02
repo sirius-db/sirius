@@ -36,3 +36,7 @@
 [submodule "sirius-duckdb/extension-ci-tools"]
 	path = sirius-duckdb/extension-ci-tools
 	url = https://github.com/duckdb/extension-ci-tools.git
+[submodule "meld"]
+	path = meld
+	url = https://github.com/NVIDIA/meld.git
+	branch = main

@@ -65,6 +65,15 @@ pixi run make clang-relwithdebinfo   # Clang RelWithDebInfo
 pixi run make clang-debug            # Clang Debug
 ```
 
+To build with [Meld](https://github.com/NVIDIA/meld)'s execution units and decoders (see
+[Meld Execution Units](super-sirius/configuration.md#meld-execution-units)), check out the `meld`
+submodule and use the `release-meld` preset, which builds into `build/release-meld`:
+
+```bash
+git submodule update --init --depth=1 meld
+pixi run make release-meld
+```
+
 If the build exhausts memory, reduce parallelism:
 
 ```bash
@@ -112,6 +121,13 @@ Run tests by Catch2 tag or name:
 ```bash
 pixi run build/release/test/cpp/sirius_unittest "[path_utils]"
 pixi run build/release/test/cpp/sirius_unittest "strip_file_scheme folds dot, dot-dot and empty segments"
+```
+
+Run the Meld tests (what CI runs on a `release-meld` build):
+
+```bash
+pixi run build/release-meld/test/cpp/sirius_unittest "[meld_units],[meld_plan_writer],[meld_unit]"
+pixi run build/release-meld/simpatico_codegen/test_meld_decode
 ```
 
 ## Using CLion for development
