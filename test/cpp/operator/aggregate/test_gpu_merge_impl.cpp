@@ -20,7 +20,7 @@
 #include "memory/sirius_memory_reservation_manager.hpp"
 #include "op/aggregate/carried_columns.hpp"
 #include "op/aggregate/gpu_aggregate_impl.hpp"
-#include "op/cudf_sort_order.hpp"
+#include "op/cudf_order_modifier.hpp"
 #include "op/merge/gpu_merge_impl.hpp"
 #include "op/order/gpu_order_impl.hpp"
 #include "operator/operator_test_utils.hpp"

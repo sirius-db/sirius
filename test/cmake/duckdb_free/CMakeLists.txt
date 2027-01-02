@@ -7,6 +7,7 @@ add_library(
   logical_type.cpp
   plan_snapshot.cpp
   ${PROJECT_SOURCE_DIR}/src/expression/aggregate_id.cpp
+  cudf_order_modifier.cpp
   ${PROJECT_SOURCE_DIR}/src/expression/function_id.cpp
   ${PROJECT_SOURCE_DIR}/src/output/parquet_session.cpp
   ${PROJECT_SOURCE_DIR}/src/helper/timestamp_semantics.cpp)

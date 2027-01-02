@@ -17,6 +17,7 @@
 #include "catch.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "helper/type_conversions.hpp"
+#include "op/cudf_order_modifier.hpp"
 #include "op/cudf_sort_order.hpp"
 #include "op/sirius_physical_merge_sort.hpp"
 #include "op/sirius_physical_order.hpp"
@@ -28,6 +29,7 @@
 
 #include <stdexcept>
 #include <type_traits>
+#include <utility>
 
 using sirius::op::SiriusPhysicalOperatorType;
 
@@ -78,6 +80,23 @@ static_assert(std::is_invocable_v<decltype(&sort_exchange_options::from),
 
 }  // namespace
 
+TEST_CASE("Sirius order modifiers preserve absolute NULL placement in cuDF",
+          "[planner][sort_exchange]")
+{
+  using sirius::ast::null_placement;
+  using sirius::ast::sort_direction;
+  using sirius::op::to_cudf_sort_order;
+
+  CHECK(to_cudf_sort_order({sort_direction::ascending, null_placement::first}) ==
+        std::pair{cudf::order::ASCENDING, cudf::null_order::BEFORE});
+  CHECK(to_cudf_sort_order({sort_direction::ascending, null_placement::last}) ==
+        std::pair{cudf::order::ASCENDING, cudf::null_order::AFTER});
+  CHECK(to_cudf_sort_order({sort_direction::descending, null_placement::first}) ==
+        std::pair{cudf::order::DESCENDING, cudf::null_order::AFTER});
+  CHECK(to_cudf_sort_order({sort_direction::descending, null_placement::last}) ==
+        std::pair{cudf::order::DESCENDING, cudf::null_order::BEFORE});
+}
+
 TEST_CASE("to_duckdb_order inverts the cuDF order mapping", "[planner][sort_exchange]")
 {
   for (auto type : {duckdb::OrderType::ASCENDING, duckdb::OrderType::DESCENDING}) {
@@ -87,6 +106,26 @@ TEST_CASE("to_duckdb_order inverts the cuDF order mapping", "[planner][sort_exch
       CHECK(back.type == type);
       CHECK(back.null_order == nulls);
     }
+  }
+}
+
+TEST_CASE("cuDF sort adapters preserve the fallback for unspecified order",
+          "[planner][sort_exchange]")
+{
+  using duckdb::OrderByNullType;
+  using duckdb::OrderType;
+  for (auto type : {OrderType::ORDER_DEFAULT, OrderType::INVALID}) {
+    CHECK(sirius::op::to_cudf_order(type) == cudf::order::ASCENDING);
+    CHECK(sirius::op::to_cudf_null_order(type, OrderByNullType::NULLS_FIRST) ==
+          cudf::null_order::BEFORE);
+    for (auto nulls :
+         {OrderByNullType::NULLS_LAST, OrderByNullType::ORDER_DEFAULT, OrderByNullType::INVALID}) {
+      CHECK(sirius::op::to_cudf_null_order(type, nulls) == cudf::null_order::AFTER);
+    }
+  }
+  for (auto nulls : {OrderByNullType::ORDER_DEFAULT, OrderByNullType::INVALID}) {
+    CHECK(sirius::op::to_cudf_null_order(OrderType::ASCENDING, nulls) == cudf::null_order::AFTER);
+    CHECK(sirius::op::to_cudf_null_order(OrderType::DESCENDING, nulls) == cudf::null_order::BEFORE);
   }
 }
 
