@@ -1348,7 +1348,8 @@ listing supplies these, so checking costs no request; a local file listed withou
 file list) costs one `stat`. A scan's merged statistics are kept with the ids of the per-file
 statistics they were made from and reused while the cache still answers every file with those
 statistics, one entry per set of paths a scan is given (at most 128), so a glob that gains files
-replaces its entry; footers that must be read are read in parallel on DuckDB's worker threads.
+replaces its entry; footers that must be read are read in parallel on DuckDB's async threads
+(`async_threads`).
 Scans with `union_by_name`, explicit `column_statistics` or a `schema` are left alone. At TPC-H
 SF1000 this makes the `delim_join_as_cte = true` plan of Q21 build its `NOT EXISTS` anti join on
 the small side (1.34 s to 0.50 s).
