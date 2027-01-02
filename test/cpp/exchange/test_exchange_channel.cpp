@@ -80,6 +80,14 @@ TEST_CASE("a stream key maps to and from distributed Sirius's stream ids", "[exc
   CHECK_THROWS_AS(stream_id_of(execution_id{0, 1}, edge_id{1} << query_stream_bits),
                   sirius::invalid_input_exception);
 
+  auto const last = stream_key_of(max64, 3, 9);
+  CHECK(last == stream_key{{0, query}, (1u << query_stream_bits) - 1, 3, 9});
+  CHECK(stream_id_of(last.execution, last.edge) == max64);
+  CHECK(last.inbox() == stream_key_of(max64, 4, 9).inbox());
+  CHECK(last.inbox() != stream_key_of(max64, 3, 8).inbox());
+  CHECK(last != stream_key_of(max64, 4, 9));
+  CHECK_THROWS_AS(stream_id_of({max64, max64}, last.edge), sirius::invalid_input_exception);
+
   // Executions order by hi, then lo.
   CHECK(execution_id{0, max64} < execution_id{1, 0});
   CHECK(execution_id{1, 0} < execution_id{1, 1});

@@ -19,7 +19,6 @@
 #include "data/batch_positions.hpp"
 #include "exchange/batch_io.hpp"
 #include "exchange/messages.hpp"
-#include "helper/utils.hpp"
 #include "log/logging.hpp"
 #include "sirius/exception.hpp"
 
@@ -33,6 +32,7 @@
 
 #include <algorithm>
 #include <deque>
+#include <limits>
 #include <map>
 #include <optional>
 #include <tuple>
@@ -49,7 +49,11 @@ std::uint32_t slot_of(worker_t from, worker_t to) { return from < to ? from : fr
 
 std::uint32_t frames_for(std::uint64_t stream_bytes, std::size_t frame_bytes)
 {
-  return static_cast<std::uint32_t>(utils::ceil_div<std::uint64_t>(stream_bytes, frame_bytes));
+  if (!stream_bytes ||
+      (stream_bytes - 1) / frame_bytes >= std::numeric_limits<std::uint32_t>::max()) {
+    throw sirius::invalid_input_exception("exchange: batch frame count out of range");
+  }
+  return static_cast<std::uint32_t>(1 + (stream_bytes - 1) / frame_bytes);
 }
 
 /// Consecutive frame numbers [first, first + length).
@@ -158,6 +162,8 @@ struct transport::engine {
 
   struct peer_out {
     std::vector<std::uint32_t> credits;
+    // Indexed relative to this peer's slice. Only posted writes can return credits.
+    std::vector<bool> outstanding;
     std::optional<queued> current;
     std::uint32_t next_k{0};
     std::uint32_t frames{0};
@@ -257,6 +263,7 @@ struct transport::engine {
     for (worker_t peer = 0; peer < world; ++peer) {
       if (peer == fab.worker()) { continue; }
       auto const first = slot_of(fab.worker(), peer) * credits_per_peer;
+      out[peer].outstanding.resize(credits_per_peer);
       for (std::uint32_t i = 0; i < credits_per_peer; ++i) {
         out[peer].credits.push_back(first + i);
       }
@@ -537,6 +544,8 @@ struct transport::engine {
         auto const bytes = w.bytes;
         writes.push_back(
           {fab.write(f.peer, src, dst, bytes, encode(std::move(w))), {f.send_frame, n}});
+        auto const offset = credits.first - slot_of(fab.worker(), f.peer) * credits_per_peer;
+        std::fill_n(p.outstanding.begin() + offset, n, true);
         f.send_frame += n;
         f.message.k += n;
         f.message.frames -= n;
@@ -604,8 +613,15 @@ struct transport::engine {
           throw sirius::invalid_input_exception(
             "exchange: worker {} returned frame {}, not one of ours", from, frame);
         }
-        out[from].credits.push_back(frame);
+        auto& outstanding = out[from].outstanding;
+        if (!outstanding[frame - first]) {
+          throw sirius::invalid_input_exception("exchange: worker {} credit was not outstanding",
+                                                from);
+        }
+        outstanding[frame - first] = false;
       }
+      auto& pool = out[from].credits;
+      pool.insert(pool.end(), c->frames.begin(), c->frames.end());
     } else if (auto* e = std::get_if<end_message>(&m)) {
       auto& end = ends[{from, e->stream}];
       if (end.expected) {
@@ -841,6 +857,9 @@ void transport::run()
       notes.clear();
       e.fab.poll(notes);
       for (auto& n : notes) {
+        if (n.from >= e.fab.world_size() || n.from == e.fab.worker()) {
+          throw invalid_input_exception("exchange: invalid notification sender");
+        }
         e.handle(n.from, decode(n.body));
         progress = true;
       }

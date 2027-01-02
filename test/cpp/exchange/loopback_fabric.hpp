@@ -81,6 +81,13 @@ class loopback_hub {
     return std::make_unique<endpoint>(*this, worker, send);
   }
 
+  /// Inject a notification, including a forged sender for malformed-input tests.
+  void deliver(worker_t to, fabric_notification n)
+  {
+    std::lock_guard lock{_mutex};
+    _inboxes.at(to).push_back(std::move(n));
+  }
+
  private:
   class endpoint : public fabric {
    public:
@@ -210,12 +217,6 @@ class loopback_hub {
     std::uint64_t _posted{0};
     std::uint64_t _polls{0};
   };
-
-  void deliver(worker_t to, fabric_notification n)
-  {
-    std::lock_guard lock{_mutex};
-    _inboxes.at(to).push_back(std::move(n));
-  }
 
   options _opts;
   std::atomic<std::size_t> _largest_write{0};

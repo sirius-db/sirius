@@ -22,6 +22,7 @@
 #include "exchange/exchange_runtime.hpp"
 #include "exchange/loopback_fabric.hpp"
 #include "exchange/messages.hpp"
+#include "exchange/stream_progress.hpp"
 #include "exchange/transport_test_utils.hpp"
 #include "sirius/exception.hpp"
 #include "utils/stream_gate.hpp"
@@ -971,6 +972,19 @@ TEST_CASE("a malformed notification from a peer fails the receiver", "[exchange]
   constexpr stream_id stream = 5;
   // Worker 1 holds worker 0's receive frames 0 to 3 as credits, and worker 0 holds worker 1's 0
   // to 3.
+  SECTION("the fabric reports the local worker or a worker outside the cluster")
+  {
+    auto const from = GENERATE(worker_t{0}, worker_t{2});
+    c.hub.deliver(0, {from, encode(error_message{"forged failure"})});
+    c.fails_with("invalid notification sender");
+  }
+  SECTION("the frame count would wrap before landing")
+  {
+    auto header         = decode_header(many_frame_header());
+    header.stream_bytes = std::uint64_t{UINT32_MAX} * (64 * KiB) + 1;
+    c.forge(frame_message{stream, 0, 0, 0, 64 * KiB, encode_header(header)});
+    c.fails_with("batch frame count out of range");
+  }
   SECTION("bytes that are not a message")
   {
     c.peer->notify(0, std::string(1, '\x09'));
@@ -1023,4 +1037,138 @@ TEST_CASE("sirius_exchange_host_staging takes auto, always, never or remote",
   CHECK(parse_host_staging("remote") == host_staging::remote);
   CHECK_THROWS_AS(parse_host_staging(""), sirius::invalid_input_exception);
   CHECK_THROWS_AS(parse_host_staging("Always"), sirius::invalid_input_exception);
+}
+
+TEST_CASE("delivery requires exactly the ordinals promised by the end", "[exchange][transport]")
+{
+  using namespace sirius::exchange;
+  using sirius::invalid_input_exception;
+  stream_progress p{8};
+  stream_binding const binding{3, {1, 7}};
+  SECTION("only retained ordinals and explicit positions consume tracking capacity")
+  {
+    stream_progress bounded{1};
+    bounded.start(1, {}, binding);
+    CHECK_THROWS_AS(bounded.start(2, {}, binding), invalid_input_exception);
+    bounded.start(0, {}, binding);
+    bounded.start(2, {}, binding);
+    bounded.end(3, binding);
+    for (int i = 0; i < 3; ++i) {
+      bounded.delivered();
+    }
+    CHECK(bounded.complete());
+  }
+  SECTION("a rejected first ordinal cannot bind the stream")
+  {
+    CHECK_THROWS_AS(p.start(UINT64_MAX, {}, {2, {3}}), invalid_input_exception);
+    p.end(0, binding);
+    CHECK(p.complete());
+  }
+  SECTION("a position can replace the out-of-order record released by closing a gap")
+  {
+    stream_progress bounded{2};
+    bounded.end(2, binding);
+    bounded.start(1, 2, binding);
+    bounded.delivered();
+    CHECK_THROWS_AS(bounded.start(0, 2, binding), invalid_input_exception);
+    bounded.start(0, 9, binding);
+    CHECK_FALSE(bounded.complete());
+    bounded.delivered();
+    CHECK(bounded.complete());
+  }
+  SECTION("advancing the prefix without closing a gap still needs space for the position")
+  {
+    stream_progress bounded{2};
+    bounded.start(2, 9, binding);
+    CHECK_THROWS_WITH(bounded.start(0, 2, binding),
+                      Catch::Matchers::ContainsSubstring("stream tracking budget exceeded"));
+  }
+  SECTION("each delivery consumes a pending batch")
+  {
+    CHECK_THROWS_AS(p.delivered(), invalid_input_exception);
+    p.end(1, binding);
+    p.start(0, {}, binding);
+    CHECK_FALSE(p.complete());
+    p.delivered();
+    CHECK(p.complete());
+    CHECK_THROWS_AS(p.delivered(), invalid_input_exception);
+    CHECK(p.complete());
+  }
+  SECTION("an empty end needs no frame")
+  {
+    p.end(0, binding);
+    CHECK(p.complete());
+    CHECK_THROWS_AS(p.start(0, {}, binding), invalid_input_exception);
+  }
+  SECTION("end first, sparse explicit positions, out of order")
+  {
+    p.end(2, binding);
+    p.start(1, 2, binding);
+    CHECK_FALSE(p.complete());
+    p.delivered();
+    CHECK_FALSE(p.complete());
+    CHECK_THROWS_AS(p.start(1, 3, binding), invalid_input_exception);
+    CHECK_THROWS_AS(p.start(2, 3, binding), invalid_input_exception);
+    p.start(0, 9, binding);
+    CHECK_FALSE(p.complete());
+    p.delivered();
+    CHECK(p.complete());
+    CHECK_THROWS_AS(p.end(2, binding), invalid_input_exception);
+  }
+  SECTION("a hole, a duplicate or a mixed mode cannot close a stream")
+  {
+    p.start(1, {}, binding);
+    p.delivered();
+    CHECK_THROWS_AS(p.end(1, binding), invalid_input_exception);
+    CHECK_THROWS_AS(p.start(0, 9, binding), invalid_input_exception);
+    CHECK_THROWS_AS(p.start(UINT64_MAX, {}, binding), invalid_input_exception);
+    p.end(2, binding);
+    CHECK_FALSE(p.complete());
+  }
+  SECTION("schema, partition count and positions must agree")
+  {
+    p.start(0, UINT64_MAX, binding);
+    CHECK_THROWS_AS(p.start(1, UINT64_MAX, binding), invalid_input_exception);
+    CHECK_THROWS_AS(p.start(1, 9, {3, {1, 8}}), invalid_input_exception);
+    CHECK_THROWS_AS(p.end(1, {4, {1, 7}}), invalid_input_exception);
+    CHECK_THROWS_AS(p.start(1, 9, {0, {1, 7}}), invalid_input_exception);
+  }
+  SECTION("the peer cannot force an allocation proportional to the last ordinal")
+  {
+    p.start(UINT64_MAX - 1, {}, binding);
+    p.end(UINT64_MAX, binding);
+    p.delivered();
+    CHECK_FALSE(p.complete());
+  }
+}
+
+TEST_CASE("a posted frame cannot be returned twice before reuse", "[exchange][transport]")
+{
+  using namespace sirius::exchange;
+  forged_peer c;
+  auto const together = GENERATE(false, true);
+  c.t->send(5, 1, gpu_batch(sample_table(10)));
+  std::vector<fabric_notification> in;
+  auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds{30};
+  while (in.empty() && std::chrono::steady_clock::now() < deadline) {
+    c.peer->poll(in);
+    std::this_thread::sleep_for(std::chrono::milliseconds{1});
+  }
+  REQUIRE(in.size() == 1);
+  auto const write = std::get<frame_message>(decode(in.front().body));
+  REQUIRE(write.frames == 1);
+  if (together) {
+    c.forge(credit_message{{write.recv_frame, write.recv_frame}});
+  } else {
+    c.forge(credit_message{{write.recv_frame}});
+    c.forge(credit_message{{write.recv_frame}});
+  }
+  c.fails_with("credit was not outstanding");
+}
+
+TEST_CASE("an unsolicited credit fails on the first return", "[exchange][transport]")
+{
+  forged_peer c;
+  c.forge(sirius::exchange::credit_message{{1, 1}});
+  c.fails_with("credit was not outstanding");
 }
