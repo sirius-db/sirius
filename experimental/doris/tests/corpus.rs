@@ -24,7 +24,7 @@ use doris_proto::{PExecPlanFragmentRequest, PFragmentRequestVersion};
 use doris_thrift::data_sinks::TDataSink;
 use doris_thrift::exprs::TExpr;
 use doris_thrift::exprs::TExprNodeType;
-use doris_thrift::plan_nodes::TPlanNode;
+use doris_thrift::plan_nodes::{TFileRangeDesc, TPlanNode};
 use doris_thrift::types::TPrimitiveType;
 use sirius_doris_be::{FragmentBatch, decode_fragment_params_list};
 
@@ -680,4 +680,114 @@ fn gap_corpus_verdicts() {
         seen.insert(query);
     }
     assert_eq!(seen.len(), 8, "gap probes present: {seen:?}");
+}
+
+/// Splits one whole-file range into three adjacent windows, out of order, the last one "to the
+/// end of the file", the way the FE cuts a file it splits.
+fn split_in_three(desc: &TFileRangeDesc) -> Vec<TFileRangeDesc> {
+    let file_size = desc.file_size.expect("captured ranges carry the file size");
+    let (a, b) = (file_size / 3, 2 * file_size / 3);
+    let window = |start: i64, size: i64| TFileRangeDesc {
+        start_offset: Some(start),
+        size: Some(size),
+        ..desc.clone()
+    };
+    vec![window(b, -1), window(0, a), window(a, b - a)]
+}
+
+/// A backend that gets every split of a file reads it whole: with every captured file cut into
+/// byte ranges, every query that translates today translates to the same Substrait bytes.
+#[test]
+fn split_files_translate_like_whole_files() {
+    let translator = PlanTranslator::new();
+    let mut compared = 0;
+    for (query, payload, _) in captured_batches() {
+        let batch = decode(&payload);
+        let fragments: Vec<_> = batch.fragments.iter().map(|f| &f.params).collect();
+        let stitched = stitch_fragments(&fragments).unwrap_or_else(|err| panic!("{query}: {err}"));
+        let Ok(whole) = translator.translate_fragment(&stitched) else {
+            continue;
+        };
+        let mut split = stitched.clone();
+        let mut windows = 0;
+        for instance in split.local_params.iter_mut().flatten() {
+            for scan_range in instance.per_node_scan_ranges.values_mut().flatten() {
+                let ranges = scan_range
+                    .scan_range
+                    .ext_scan_range
+                    .as_mut()
+                    .and_then(|ext| ext.file_scan_range.as_mut())
+                    .and_then(|file_range| file_range.ranges.as_mut());
+                if let Some(ranges) = ranges {
+                    *ranges = ranges.iter().flat_map(split_in_three).collect();
+                    windows += ranges.len();
+                }
+            }
+        }
+        assert!(windows > 0, "{query}: no file ranges to split");
+        let split = translator
+            .translate_fragment(&split)
+            .unwrap_or_else(|err| panic!("{query}: split ranges: {err}"));
+        assert!(
+            split.to_substrait_bytes() == whole.to_substrait_bytes(),
+            "{query}: the split plan differs:\n{}",
+            split.explain()
+        );
+        compared += 1;
+    }
+    assert_eq!(compared, 22, "every TPC-H query translates today");
+}
+
+fn split_corpus_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tpch-split")
+}
+
+/// The FE's own file splits (`file_split_size_on_fe` at 32 MB, `tests/fixtures/tpch-split`) for
+/// queries that read lineitem once, twice and three times. A single backend gets every split of
+/// a file, so each dispatch translates to the same Substrait plan as the query's whole-file
+/// capture.
+#[test]
+fn fe_split_dispatches_translate_like_whole_file_dispatches() {
+    let translator = PlanTranslator::new();
+    let plan_bytes = |batch: &FragmentBatch, query: &str| {
+        let fragments: Vec<_> = batch.fragments.iter().map(|f| &f.params).collect();
+        let stitched = stitch_fragments(&fragments).unwrap_or_else(|err| panic!("{query}: {err}"));
+        translator
+            .translate_fragment(&stitched)
+            .unwrap_or_else(|err| panic!("{query}: {err}"))
+            .to_substrait_bytes()
+    };
+    let mut compared = 0;
+    for (query, payload, _) in captured_batches_in(&split_corpus_dir()) {
+        let split = decode(&payload);
+        let (mut ranges, mut files) = (0, BTreeSet::new());
+        for fragment in &split.fragments {
+            for instance in fragment.params.local_params.iter().flatten() {
+                for scan_range in instance.per_node_scan_ranges.values().flatten() {
+                    let descs = scan_range
+                        .scan_range
+                        .ext_scan_range
+                        .as_ref()
+                        .and_then(|ext| ext.file_scan_range.as_ref())
+                        .and_then(|file_range| file_range.ranges.as_ref());
+                    for desc in descs.into_iter().flatten() {
+                        ranges += 1;
+                        files.insert(desc.path.clone());
+                    }
+                }
+            }
+        }
+        assert!(
+            ranges > files.len(),
+            "{query}: the capture has no split file"
+        );
+        let whole_payload = corpus_dir().join(&query).join(payload.file_name().unwrap());
+        let whole = decode(&whole_payload);
+        assert!(
+            plan_bytes(&split, &query) == plan_bytes(&whole, &query),
+            "{query}: the split dispatch translates differently"
+        );
+        compared += 1;
+    }
+    assert_eq!(compared, 3, "q06, q18 and q21");
 }

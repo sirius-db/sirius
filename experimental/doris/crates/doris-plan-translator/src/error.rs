@@ -51,7 +51,7 @@ pub enum TranslateError {
         reason: &'static str,
     },
     /// A file scan range is outside the supported slice (e.g. a non-parquet
-    /// format, or byte-range splits that do not tile their file).
+    /// format, or overlapping byte ranges of one file).
     #[error("unsupported scan range at node {node_id}: {reason}")]
     UnsupportedScanRange {
         /// Doris plan-node id of the scan.

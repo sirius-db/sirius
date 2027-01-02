@@ -120,15 +120,23 @@ impl Rewriter {
         match rel_type {
             RelType::Read(read) => {
                 if let Some(ReadType::LocalFiles(files)) = &read.read_type {
+                    // A byte range shows as `path[start+length]`; a whole file as its path.
                     let paths: Vec<String> = files
                         .items
                         .iter()
-                        .map(|item| match &item.path_type {
-                            Some(PathType::UriPath(path))
-                            | Some(PathType::UriPathGlob(path))
-                            | Some(PathType::UriFile(path))
-                            | Some(PathType::UriFolder(path)) => path.clone(),
-                            None => "?".to_string(),
+                        .map(|item| {
+                            let path = match &item.path_type {
+                                Some(PathType::UriPath(path))
+                                | Some(PathType::UriPathGlob(path))
+                                | Some(PathType::UriFile(path))
+                                | Some(PathType::UriFolder(path)) => path.clone(),
+                                None => "?".to_string(),
+                            };
+                            if (item.start, item.length) == (0, 0) {
+                                path
+                            } else {
+                                format!("{path}[{}+{}]", item.start, item.length)
+                            }
                         })
                         .collect();
                     read.read_type = Some(ReadType::NamedTable(NamedTable {
