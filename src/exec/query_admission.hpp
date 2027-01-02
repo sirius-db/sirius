@@ -123,6 +123,19 @@ class query_admission {
     _state->limit = limit;
   }
 
+  /// Opportunistic work may use an idle slot but must never queue or bypass waiters.
+  permit try_acquire_query()
+  {
+    auto s = _state;
+    std::unique_lock lock(s->mutex, std::try_to_lock);
+    if (!lock || !s->waiting.empty() || s->current.closing || s->current.maintenance_active ||
+        s->current.active_queries >= s->limit || s->next_ticket > max_query_id)
+      return {};
+    ++s->current.active_queries;
+    s->current.last_admitted = std::chrono::steady_clock::now();
+    return permit(s, access::query, s->next_ticket++);
+  }
+
   /// check_cancel runs without the monitor mutex and throws the caller's cancellation/health
   /// error. Polling is bounded because
   /// DuckDB interruption does not currently offer a condition-variable notification hook.

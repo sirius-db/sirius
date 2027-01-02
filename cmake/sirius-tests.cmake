@@ -83,6 +83,11 @@ target_compile_definitions(
   sirius_connector_registry_test
   PRIVATE SIRIUS_TEST_CONNECTOR_OVERRIDES
           CCCL_IGNORE_DEPRECATED_STREAM_REF_HEADER)
+# The override object replaces the production registry at link time.
+if(SIRIUS_PAIMON_NATIVE_SCAN)
+  target_compile_definitions(sirius_connector_registry_test
+                             PRIVATE SIRIUS_PAIMON_NATIVE_SCAN=1)
+endif()
 set_target_properties(
   sirius_connector_registry_test
   PROPERTIES CXX_SCAN_FOR_MODULES OFF

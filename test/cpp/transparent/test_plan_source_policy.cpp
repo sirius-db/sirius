@@ -26,6 +26,7 @@
 #include "transparent/physical_sirius_execution.hpp"
 #include "transparent/plan_source_policy.hpp"
 #include "transparent/read_view_registry.hpp"
+#include "utils/dynamic_filter_test_utils.hpp"
 #include "utils/gpu_execution_fixture.hpp"
 #include "utils/isolated_checkpoint_test.hpp"
 #include "utils/parquet_fixture_utils.hpp"
@@ -45,6 +46,7 @@
 #include <duckdb/main/settings.hpp>
 #include <duckdb/parallel/interrupt.hpp>
 #include <duckdb/parallel/thread_context.hpp>
+#include <duckdb/parser/parser.hpp>
 #include <duckdb/planner/operator/logical_dummy_scan.hpp>
 #include <duckdb/planner/operator/logical_get.hpp>
 #include <parquet_extension.hpp>
@@ -371,6 +373,8 @@ TEST_CASE("Source policy treats failed node extraction as incomplete",
   REQUIRE_FALSE(policy.discovery_complete);
   REQUIRE_FALSE(policy.cpu_replay_permitted());
   REQUIRE(policy.reason().find("incomplete") != std::string::npos);
+  REQUIRE(policy.scans.size() == 1);
+  CHECK(policy.scans.front().function_name == "broken");
   REQUIRE(policy.discovery_error);
   std::string discovery_message = !bind.file_list ? "Missing bound file list"
                                   : non_standard  ? "non-standard exception"
@@ -1361,3 +1365,98 @@ TEST_CASE("Runtime failure during lifecycle registration preserves CPU fallback"
   check_runtime_failure_fallback("QueryBegin: transparent_execution");
 }
 #endif
+
+TEST_CASE("A Paimon name can only veto acceleration and cannot override sibling policies",
+          "[transparent][policy][paimon_sql_policy]")
+{
+  plan_source_policy policy;
+  policy.scans.push_back({"paimon_scan_backup", byte_source_class::unclassified, true, ""});
+  CHECK_FALSE(contains_paimon_scan(policy));
+  policy.scans.push_back({"PaImOn_ScAn", byte_source_class::unclassified, true, ""});
+  REQUIRE(contains_paimon_scan(policy));
+  CHECK_NOTHROW(require_bound_paimon_fallback(policy, "", true));
+  CHECK_THROWS_AS(require_bound_paimon_fallback(policy, "", false),
+                  duckdb::NotImplementedException);
+
+  // A discard statement may stay on its original plan only before a GPU attempt.
+  policy.discards_rows = true;
+  CHECK_NOTHROW(require_bound_paimon_fallback(policy, "", true));
+  CHECK_THROWS_AS(require_non_discard_cpu_replay(policy, "failed"), duckdb::ExecutorException);
+
+  policy.scans.push_back({"stream", byte_source_class::stream, false, "no CPU body"});
+  CHECK_THROWS_WITH(require_bound_paimon_fallback(policy, "", true),
+                    Catch::Matchers::ContainsSubstring("stream: no CPU body"));
+  policy.scans.push_back({"remote", byte_source_class::sirius_owned_s3, false, "S3"});
+  CHECK_THROWS_WITH(require_bound_paimon_fallback(policy, "", false),
+                    Catch::Matchers::ContainsSubstring("S3 CPU fallback is not supported"));
+}
+
+TEST_CASE("The replan veto only matches explicit Paimon table functions",
+          "[transparent][policy][paimon_sql_policy]")
+{
+  auto contains = [](std::string const& sql) {
+    auto parser = duckdb::Parser::GetBuiltinParser();
+    parser.ParseQuery(sql);
+    REQUIRE(parser.statements.size() == 1);
+    return contains_paimon_scan(*parser.statements.front());
+  };
+  CHECK(contains("SELECT * FROM main.\"PaImOn_ScAn\"() WHERE FALSE"));
+  CHECK(contains("SELECT * FROM PAIMON_SCAN() WHERE FALSE"));
+  CHECK(contains("PREPARE p AS SELECT * FROM PAIMON_SCAN() WHERE FALSE"));
+  CHECK(contains("SELECT 1 WHERE EXISTS (SELECT * FROM paimon_scan())"));
+  CHECK(contains("WITH x AS (SELECT * FROM paimon_scan()) SELECT * FROM x"));
+  CHECK(contains("COPY (SELECT * FROM paimon_scan()) TO '/dev/null' (FORMAT sirius_discard)"));
+  CHECK_FALSE(contains("SELECT 'paimon_scan()', paimon_scan(1) FROM paimon_scan_backup()"));
+  CHECK_FALSE(contains("SELECT * FROM paimon_scan /* paimon_scan() */"));
+}
+
+TEST_CASE("A failed physical inventory cannot erase a bound Paimon veto",
+          "[integration][paimon_sql_policy]")
+{
+  // This name-only stand-in may veto acceleration, but must never be trusted as a provider.
+  sirius::test::GpuExecutionFixture fixture;
+  duckdb::ExtensionLoader loader(*fixture.con->context->db, "incomplete_paimon");
+  loader.RegisterFunction(duckdb::TableFunction(
+    "paimon_scan",
+    {},
+    [](duckdb::ClientContext&, duckdb::TableFunctionInput&, duckdb::DataChunk&) {
+      FAIL("incomplete discovery must refuse execution");
+    },
+    bind_precedence_source));
+  fixture.run_ok("SET gpu_execution=true");
+  fixture.run_ok("SET enable_duckdb_fallback=true");
+  for (bool optimize : {true, false}) {
+    CAPTURE(optimize);
+    fixture.run_ok(optimize ? "PRAGMA enable_optimizer" : "PRAGMA disable_optimizer");
+    precedence_non_standard = false;
+    precedence_bind_count   = 0;
+    precedence_replan_error = "generic";
+    CHECK(fixture.query_error("SELECT * FROM paimon_scan()").find("inventory extraction failed") !=
+          std::string::npos);
+    CHECK(precedence_bind_count == 1);
+  }
+  fixture.run_ok("PRAGMA enable_optimizer");
+
+  // DuckDB removes this scan. Only the pre-optimization marker can prevent
+  // a second bind after the physical inventory becomes empty.
+  auto const eliminated = "SELECT * FROM paimon_scan() WHERE FALSE";
+  fixture.run_ok("SET enable_duckdb_fallback=false");
+  auto const copy = std::string{"COPY ("} + eliminated + ") TO '/dev/null' (FORMAT sirius_discard)";
+  auto const check_once = [&](std::string const& sql) {
+    CAPTURE(sql);
+    precedence_bind_count = 0;
+    CHECK(fixture.query_error(sql).find(
+            "Table function 'paimon_scan' is not supported in Sirius") != std::string::npos);
+    CHECK(precedence_bind_count == 1);
+  };
+  check_once(eliminated);
+  check_once(copy);
+  check_once("WITH copied AS (" + copy + ") SELECT * FROM copied");
+  {
+    sirius::test::disabled_optimizers_guard no_hooks{*fixture.con, "extension"};
+    check_once(eliminated);
+    check_once(copy);
+  }
+  fixture.run_ok("SET enable_duckdb_fallback=true");
+  fixture.run_ok("SELECT 42");
+}

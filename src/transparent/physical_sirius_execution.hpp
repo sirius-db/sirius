@@ -31,6 +31,7 @@
 
 namespace duckdb {
 class PreparedStatementData;
+class SiriusContext;
 }  // namespace duckdb
 
 namespace sirius::transparent {
@@ -79,6 +80,7 @@ class PhysicalSiriusExecution : public duckdb::PhysicalOperator {
   std::string GetName() const override { return "SIRIUS_GPU_EXECUTION"; }
 
  private:
+  friend class duckdb::SiriusContext;
   /// A reusable copy of the optimized logical plan, for an execution that cannot use
   /// `validated_sirius_plan_`. Null for a parameterless SELECT, which such an execution plans
   /// again from `query_sql_` through the optimizer hooks, and when the plan contains a

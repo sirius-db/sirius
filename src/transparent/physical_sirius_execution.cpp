@@ -23,6 +23,9 @@
 #include "sirius_interface.hpp"
 #include "sirius_sql_rewrite.hpp"
 #include "transparent/read_view_registry.hpp"
+#if defined(SIRIUS_PAIMON_NATIVE_SCAN)
+#include "transparent/paimon_trace.hpp"
+#endif
 #include "transparent/sirius_optimizer_extension.hpp"
 #include "util/duckdb_error_message.hpp"
 
@@ -272,6 +275,28 @@ duckdb::SourceResultType PhysicalSiriusExecution::GetDataInternal(
   auto& state = input.global_state.Cast<SiriusGlobalSourceState>();
   if (state.finished) { return duckdb::SourceResultType::FINISHED; }
 
+#ifdef SIRIUS_PAIMON_NATIVE_SCAN
+  // A failed BEGIN can leave the physical operator alive in an unpolled
+  // Submit result. Own the one-shot native plan on this task's stack.
+  std::optional<duckdb::SiriusContext::AdmittedQuery> admitted;
+  decltype(validated_sirius_plan_) native;
+  if (!state.result && contains_paimon_scan(source_policy_)) {
+    if (!state.sirius_context) throw duckdb::InvalidInputException("Missing Paimon runtime");
+    auto prepared = state.sirius_context->prepare_paimon(context, *this);
+    if (prepared) {
+      admitted.emplace(std::move(*prepared));
+      native = std::move(validated_sirius_plan_);
+    } else {
+      duckdb::SiriusContext::CpuFallbackGuard guard(context.client);
+      state.result.emplace(
+        run_cpu_fallback_plan(context.client, *cpu_fallback_prepared_, state.cpu_executor));
+    }
+  }
+  auto& validated = native ? native : validated_sirius_plan_;
+#else
+  auto& validated = validated_sirius_plan_;
+#endif
+
   // Lazy execution: run the GPU query on first GetData call.
   if (!state.result) {
     SIRIUS_LOG_INFO("Transparent GPU execution: executing query");
@@ -283,6 +308,9 @@ duckdb::SourceResultType PhysicalSiriusExecution::GetDataInternal(
     // cannot duplicate rows.
     duckdb::unique_ptr<duckdb::QueryResult> result;
     duckdb::ErrorData gpu_error;
+#if defined(SIRIUS_PAIMON_NATIVE_SCAN)
+    std::shared_ptr<paimon_trace> events;
+#endif
     bool gpu_failed                = false;
     bool runtime_unavailable_error = false;
     failure_cause failure;
@@ -318,9 +346,16 @@ duckdb::SourceResultType PhysicalSiriusExecution::GetDataInternal(
             !mark_unavailable.IsNull() && mark_unavailable.GetValue<bool>()) {
           state.sirius_context->mark_runtime_unavailable();
         }
-        window.emplace(*state.sirius_context, context.client, "transparent_execution");
+#ifdef SIRIUS_PAIMON_NATIVE_SCAN
+        if (admitted) {
+          window.emplace(std::move(*admitted), context.client, "transparent_execution");
+        } else
+#endif
+        {
+          window.emplace(*state.sirius_context, context.client, "transparent_execution");
+        }
       }
-      if (!validated_sirius_plan_ && !logical_plan_ && query_sql_.empty()) {
+      if (!validated && !logical_plan_ && query_sql_.empty()) {
         throw duckdb::ExecutorException(
           "Transparent GPU execution is missing the logical plan template");
       }
@@ -349,7 +384,7 @@ duckdb::SourceResultType PhysicalSiriusExecution::GetDataInternal(
           !read_view_injection.IsNull()) {
         read_view_injection_stage = read_view_injection.ToString();
       }
-      if (validated_sirius_plan_) {
+      if (validated) {
         duckdb::Value inject_registry_change;
         if (state.sirius_context &&
             context.client.TryGetCurrentSetting("sirius_test_inject_pin_registry_change",
@@ -363,13 +398,13 @@ duckdb::SourceResultType PhysicalSiriusExecution::GetDataInternal(
                                      : planned_epoch;
         if (current_epoch == planned_epoch && read_view_injection_stage != "execute" &&
             read_view_injection_stage != "execute_copy_fails") {
-          sirius_plan = std::move(validated_sirius_plan_);
+          sirius_plan = std::move(validated);
           if (state.sirius_context) {
             state.sirius_context->adopt_distributed_query(context.client,
                                                           validated_distributed_query_);
           }
         } else {
-          validated_sirius_plan_.reset();
+          validated.reset();
           SIRIUS_LOG_INFO(
             "Transparent execution: discarding finalize-validated Sirius plan (pinned registry "
             "changed: epoch {} -> {})",
@@ -380,6 +415,11 @@ duckdb::SourceResultType PhysicalSiriusExecution::GetDataInternal(
       if (sirius_plan) {
         SIRIUS_LOG_INFO("Transparent execution: reusing finalize-validated Sirius plan");
       } else {
+        for (auto const& scan : source_policy_.scans) {
+          if (scan.source == byte_source_class::native_reader)
+            throw duckdb::InvalidInputException(
+              "Paimon validated plan expired; refusing SQL rebind");
+        }
         SIRIUS_LOG_INFO("Transparent execution: rebuilding Sirius plan at execute ({})",
                         logical_plan_ ? "from logical plan template" : "from SQL replan");
       }
@@ -480,6 +520,12 @@ duckdb::SourceResultType PhysicalSiriusExecution::GetDataInternal(
           physical_original_views_);
       }
 
+#if defined(SIRIUS_PAIMON_NATIVE_SCAN)
+      if (std::getenv("SIRIUS_PAIMON_TRACE")) {
+        events = trace_of(*sirius_plan);
+        if (events) events->execution = sirius::value_of(window->query_id());
+      }
+#endif
       auto gpu_prepared = duckdb::make_shared_ptr<sirius::sirius_prepared_statement_data>(
         std::move(prepared), std::move(sirius_plan));
 
@@ -656,8 +702,16 @@ duckdb::SourceResultType PhysicalSiriusExecution::GetDataInternal(
       result = run_cpu_fallback_plan(context.client, *cpu_plan, state.cpu_executor);
     }
 
+#ifdef SIRIUS_PAIMON_NATIVE_SCAN
+    // A successful future may become ready after the last pending poll.
+    // The window is retired and no rows or success trace have been published.
+    if (admitted && !gpu_failed) context.client.BlockingInterruptCheck();
+#endif
     SIRIUS_LOG_INFO("Transparent GPU execution: query completed");
     state.result.emplace(std::move(result));
+#if defined(SIRIUS_PAIMON_NATIVE_SCAN)
+    if (events) events->complete(query_sql_, state.result->collection.Count(), gpu_failed);
+#endif
   }
 
   // Zero-copy is safe because this operator is the plan root, directly under the

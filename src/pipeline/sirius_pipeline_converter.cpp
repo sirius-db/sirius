@@ -409,6 +409,7 @@ char const* dump_source_kind(op::scan::source_kind kind)
     case op::scan::source_kind::parquet_s3: return "parquet_s3";
     case op::scan::source_kind::stream_source: return "stream_source";
     case op::scan::source_kind::generator: return "generator";
+    case op::scan::source_kind::native_reader: return "native_reader";
     case op::scan::source_kind::lake_scan: return "lake_scan";
   }
   return "unknown";

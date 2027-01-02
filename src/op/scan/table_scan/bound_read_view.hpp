@@ -50,6 +50,7 @@ enum class source_kind : uint8_t {
   parquet_s3,
   stream_source,
   generator,
+  native_reader,
   lake_scan
 };
 /// Detail available in captured file observations, not a snapshot guarantee.

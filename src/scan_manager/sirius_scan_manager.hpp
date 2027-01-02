@@ -554,6 +554,13 @@ class sirius_scan_manager {
 
   ~sirius_scan_manager();
 
+  // Resolved once at startup. The placement is borrowed for the manager's lifetime.
+  [[nodiscard]] metadata_placement const& metadata_domains() const noexcept
+  {
+    return _metadata_placement;
+  }
+  [[nodiscard]] size_t metadata_workers() const noexcept { return _thread_pool.num_threads(); }
+
   // Non-copyable and non-movable
   sirius_scan_manager(const sirius_scan_manager&)            = delete;
   sirius_scan_manager& operator=(const sirius_scan_manager&) = delete;

@@ -1014,6 +1014,55 @@ TEST_CASE("HOST reservation failure does not retry or leave a partial grant",
   CHECK(manager.get_active_reservation_count() == 0);
 }
 
+TEST_CASE("Retained-only HOST admission returns whole blocks without dropping its old grant",
+          "[scan_preparation][ledger][host]")
+{
+  constexpr uint64_t block = 1024;
+  cucascade::memory::host_memory_space_config config;
+  config.reservation_limit_fraction = 1;
+  config.numa_id                    = 0;
+  config.memory_capacity            = 8 * block;
+  config.block_size                 = block;
+  config.pool_size                  = 8;
+  config.initial_number_pools       = 1;
+  cucascade::memory::memory_reservation_manager manager({config});
+  auto* space = manager.get_memory_space(cucascade::memory::Tier::HOST, 0);
+  host_reservation_provider provider(manager);
+  auto ledger            = std::make_unique<preparation_ledger>(provider);
+  auto const available   = space->get_available_memory();
+  constexpr auto request = 5 * block - 1;
+  std::array scans{scan_envelope{{}, {request}, true}};
+  auto expected = 5 * block;
+  auto reserve  = block;
+  auto target   = block + 1;
+  SECTION("the replacement fits exactly alongside the old grant and protected headroom")
+  {
+    expected = 2 * block;
+  }
+  SECTION("one byte short of protected headroom") { ++reserve; }
+  SECTION("a smaller grant would only fit after releasing the original")
+  {
+    reserve = 0;
+    target  = 4 * block;
+  }
+  SECTION("a participant needs allocation permits") { scans[0].units.emplace_back(); }
+  auto decision = ledger->admit(scans, host);
+  REQUIRE(decision.deferred);
+  REQUIRE(space->get_available_memory() == available - 5 * block);
+  preparation_admission admission(std::move(ledger), decision);
+  auto actual = admission.try_trim_retained(request, target, reserve);
+  CHECK(space->get_available_memory() == available - expected);
+  CHECK(actual == (decision.n_permits ? 0 : expected));
+  CHECK(manager.get_active_reservation_count() == 1);
+  auto consumed = admission.consume();
+  REQUIRE(consumed);
+  CHECK(consumed->granted_capacity() == expected);
+  CHECK(admission.try_trim_retained(request, block, 0) == 0);
+  consumed.reset();
+  CHECK(space->get_available_memory() == available);
+  CHECK(manager.get_active_reservation_count() == 0);
+}
+
 TEST_CASE("Failure to construct the lowering grant selects the original path once",
           "[scan_preparation][ledger]")
 {

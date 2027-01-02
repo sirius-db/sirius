@@ -269,6 +269,7 @@ class preparation_ledger {
   uint64_t allocation_failures() const;
   void close() noexcept;  // Stops admission; existing backing remains alive through its last user.
  private:
+  friend class preparation_admission;
   reservation_provider* provider_;  // Cleared by admit; runtime owns only reservation backing.
   bool admitted_ = false;
   std::shared_ptr<ledger_state> state_;
@@ -277,6 +278,9 @@ class preparation_ledger {
 class preparation_admission {
  public:
   preparation_admission(std::unique_ptr<preparation_ledger>, admission_decision);
+  // Bind only, for a single retained envelope with no allocation permits.
+  // Return the actual whole-block HOST grant, or zero for other backings.
+  uint64_t try_trim_retained(uint64_t expected, uint64_t target, uint64_t protected_host);
   std::unique_ptr<preparation_ledger> consume();
   void finish() noexcept;
   admission_decision const decision;
