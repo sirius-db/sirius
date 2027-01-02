@@ -1090,3 +1090,40 @@ TEST_CASE("Continuation checks member withdrawal again after its unlocked health
     }
   }
 }
+
+TEST_CASE("A planning retry follows the last maintenance owner and survives late subscription",
+          "[query_admission][ffi_planning_retry]")
+{
+  query_admission monitor;
+  auto pending = [&]() -> std::stop_token {
+    try {
+      (void)monitor.try_planning();
+    } catch (const query_admission::maintenance_pending& blocked) {
+      return blocked.retry;
+    }
+    throw std::logic_error("planning entered maintenance");
+  };
+  auto first  = monitor.acquire(access_kind::maintenance, [] {});
+  auto retry  = pending();
+  auto next   = std::async(std::launch::async,
+                         [&] { return monitor.acquire(access_kind::maintenance, [] {}); });
+  bool queued = await([&] { return monitor.snapshot().maintenance_waiters == 1; });
+  first.reset();
+  auto second = next.get();
+  REQUIRE(queued);
+  CHECK_FALSE(retry.stop_requested());
+  CHECK(pending() == retry);
+  bool unlocked = false;
+  std::stop_callback observer(retry, [&] { unlocked = !monitor.snapshot().maintenance_active; });
+  second.reset();
+  CHECK(unlocked);
+  bool fired = false;
+  std::stop_callback late(retry, [&] { fired = true; });
+  CHECK(fired);
+  auto again    = monitor.acquire(access_kind::maintenance, [] {});
+  auto shutdown = pending();
+  CHECK_FALSE(shutdown.stop_requested());
+  monitor.close();
+  CHECK(shutdown.stop_requested());
+  CHECK_THROWS_AS(monitor.try_planning(), std::runtime_error);
+}

@@ -28,8 +28,10 @@
 
 #pragma once
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -42,6 +44,12 @@
 namespace sirius::ffi {
 
 class Fragment;
+class FragmentFactory;
+class SharedAttempt;
+namespace detail {
+struct attempt_state;
+struct execution_state;
+}  // namespace detail
 namespace testing {
 struct context_access;
 }
@@ -125,6 +133,10 @@ class SIRIUS_FFI_EXPORT Context {
   explicit Context(const std::string& config_path);
   ~Context();
 
+  /// Create once before lending the primary connection to a potentially blocking query.
+  /// As for make_fragment(), this Context must outlive the factory, attempts and fragments.
+  std::unique_ptr<FragmentFactory> fragment_factory() const;
+
   Context(const Context&)            = delete;
   Context& operator=(const Context&) = delete;
 
@@ -172,6 +184,8 @@ class SIRIUS_FFI_EXPORT Context {
   std::unique_ptr<Impl> impl_;
 
   friend class Fragment;
+  friend class FragmentFactory;
+  friend class SharedAttempt;
   friend SIRIUS_FFI_EXPORT std::unique_ptr<Fragment> make_fragment(Context& context);
   friend SIRIUS_FFI_EXPORT std::unique_ptr<Context> make_context_from_config(
     const std::string& config_path, std::shared_ptr<ObjectStoreConfig> cfg);
@@ -189,6 +203,88 @@ class SIRIUS_FFI_EXPORT Cancellation {
   Cancellation();
   struct Impl;
   std::unique_ptr<Impl> impl_;
+};
+
+struct AttemptKey {
+  std::uint64_t query_hi, query_lo, attempt;
+  bool operator==(const AttemptKey&) const = default;
+};
+
+enum class BuildState : std::uint8_t { kBuilt, kPendingMaintenance };
+enum class ActivateState : std::uint8_t {
+  kPendingAdmission,
+  kPendingRoute,
+  kActivated,
+  kAlreadyActivated,
+  kStopped,
+  kCompleted
+};
+
+/// Thread-safe factory. Uses only immutable runtime and database references.
+class SIRIUS_FFI_EXPORT FragmentFactory {
+ public:
+  std::unique_ptr<SharedAttempt> shared_attempt(
+    AttemptKey key,
+    std::chrono::steady_clock::time_point deadline =
+      std::chrono::steady_clock::time_point::max()) const;
+
+ private:
+  friend class Context;
+  explicit FragmentFactory(Context::Impl& context) : context_(context) {}
+  Context::Impl& context_;
+};
+
+/// One host-owned logical admission. All methods may run concurrently. Dropping
+/// the owner stops unfinished work. Do not destroy it during a method call.
+class SIRIUS_FFI_EXPORT SharedAttempt {
+ public:
+  ~SharedAttempt();
+  SharedAttempt(const SharedAttempt&)            = delete;
+  SharedAttempt& operator=(const SharedAttempt&) = delete;
+  /// Blocking, once, on a separate thread. Failure wakes all parked submissions.
+  void admit() const;
+  /// Apply an earlier absolute deadline to this attempt. Never waits for admission or join.
+  void tighten_deadline(std::chrono::steady_clock::time_point end) const noexcept;
+  std::unique_ptr<Fragment> fragment(std::uint32_t worker) const;
+  void cancel() const noexcept;
+  /// Seal after all preparations and submissions are dropped or joined.
+  void finish() const;
+
+ private:
+  friend class FragmentFactory;
+  SharedAttempt(Context::Impl& context, std::shared_ptr<detail::attempt_state> state);
+  Context::Impl& context_;
+  std::shared_ptr<detail::attempt_state> state_;
+};
+
+/// Thread-safe signal for a single fragment. Does not borrow the fragment or engine.
+class SIRIUS_FFI_EXPORT ExecutionControl {
+ public:
+  void cancel() const noexcept;
+  /// Requires an accepted submission. Only the first successful activation releases the worker.
+  ActivateState try_activate() const;
+  /// Read before checking readiness. Wait only on a blocking path, then recheck.
+  std::uint64_t version() const noexcept;
+  void wait_for_change(std::uint64_t seen) const;
+  /// Signal after publishing a route if the activation scheduler is asleep.
+  void routes_changed() const noexcept;
+
+ private:
+  friend class Fragment;
+  explicit ExecutionControl(std::shared_ptr<detail::execution_state> state);
+  std::shared_ptr<detail::execution_state> state_;
+};
+
+/// Facts about the effective error of one wait. A stop records where the
+/// original exception arose, even when another member rethrows it. Other is
+/// also returned for success, untagged errors and before a successful join.
+enum class WaitOrigin : std::uint8_t {
+  kOther,
+  kActivationDeadline,
+  kExecutionDeadline,
+  kActivationCancelled,
+  kExecutionCancelled,
+  kCommit
 };
 
 /// Terminal outcomes of accepted executions. The optional diagnostic is never used to classify.
@@ -210,13 +306,27 @@ enum class ExecutionStatus : std::uint8_t {
 /// start() and wait(). Drain through relay_from() or result_to_arrow() after success.
 ///
 /// Any number of fragments may be built before any runs; run them in any order where each
-/// source finishes before its receiver's relay_from. Each fragment owns a connection. Builds
-/// serialize with other builds and Context::execute_substrait. Independent fragments may
+/// source finishes before its receiver's relay_from. Each fragment owns a connection. Independent
+/// builds serialize with other builds and Context::execute_substrait. Independent fragments may
 /// execute concurrently, subject to admission. Use one owner at a time for a fragment, including
 /// relay and destruction. Ownership may move between threads.
 class SIRIUS_FFI_EXPORT Fragment {
  public:
   ~Fragment();
+
+  /// Shared path only. The control can be published before preparation or submission.
+  std::unique_ptr<ExecutionControl> execution_control() const;
+  BuildState prepare_shared(const std::string& substrait_plan);
+  /// Submission rejection leaves no wait obligation. Success requires exactly one wait or drop.
+  void submit_parked();
+
+  /// For an independent, thread-safe route object. Install once before submission.
+  /// May run before admission. The probe must own its captures, never wait for a peer,
+  /// and tolerate concurrent reads.
+  /// A true result must be stable. A thrown error terminates the parked execution.
+  void require_route(std::function<bool()> ready);
+  AttemptKey attempt_key() const;
+  std::uint32_t worker() const;
 
   Fragment(const Fragment&)            = delete;
   Fragment& operator=(const Fragment&) = delete;
@@ -270,7 +380,8 @@ class SIRIUS_FFI_EXPORT Fragment {
 
   /// Move every batch on `source`'s output stream `source_stream_id` into this fragment's
   /// input stream `input_stream_id`, then close `sender_id` on it. Must be called after
-  /// a successful source run() or wait() and before this fragment starts. Checks precede transfer,
+  /// a successful source run() or wait() and before this fragment starts. Both fragments must
+  /// be independent or belong to the same SharedAttempt object. Checks precede transfer,
   /// except an input that already ended: that throws on the first batch, which is lost.
   /// @return number of batches moved.
   /// @throws before either fragment's build(), when the source has not run or its run() failed,
@@ -302,6 +413,8 @@ class SIRIUS_FFI_EXPORT Fragment {
   /// Join an outstanding start() once, including transaction cleanup and retirement.
   /// Throws for an unmatched wait(). Execution failures return a terminal status instead.
   [[nodiscard]] ExecutionStatus wait();
+  /// Read on the owning thread after wait(). No second join or engine access.
+  [[nodiscard]] WaitOrigin wait_origin() const noexcept;
   /// Best-effort text available after a failed wait(). May be empty for any status.
   [[nodiscard]] const std::string& execution_error() const noexcept;
 
@@ -329,6 +442,8 @@ class SIRIUS_FFI_EXPORT Fragment {
  private:
   struct Impl;
   friend struct testing::context_access;
+  friend class SharedAttempt;
+  void build_impl(const std::string& substrait_plan);
   explicit Fragment(std::unique_ptr<Impl> impl);
   std::unique_ptr<Impl> impl_;
 

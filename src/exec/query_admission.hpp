@@ -154,6 +154,17 @@ class query_admission {
     std::uint64_t maintenance_epoch{};
     // Only admitted attempts need a deadline scan. Queued requests poll their own stop.
     std::map<attempt_key, std::shared_ptr<shared_admission_state>> active_attempts;
+    // Allocated only when a planner actually needs a wake. Keep the same signal
+    // across consecutive maintenance owners until planning becomes eligible.
+    std::stop_source planning_resumed{std::nostopstate};
+
+    // Take under mutex, signal after unlocking. A listener may reenter admission.
+    std::stop_source take_planning_wake() noexcept
+    {
+      if (!current.closing && (current.maintenance_active || current.maintenance_waiters))
+        return std::stop_source(std::nostopstate);
+      return std::move(planning_resumed);
+    }
 
     void return_query() noexcept
     {
@@ -226,6 +237,7 @@ class query_admission {
       auto attempt = std::move(_attempt);
       auto s       = std::move(_state);
       if (!s) return;
+      std::stop_source wake(std::nostopstate);
       {
         std::lock_guard lock(s->mutex);
         if (_kind == access::planning) --s->current.planners;
@@ -236,12 +248,14 @@ class query_admission {
             s->seal(*attempt, cancel);
         } else if (_kind == access::query)
           s->return_query();
-        else if (_kind == access::maintenance)
+        else if (_kind == access::maintenance) {
           s->current.maintenance_active = false;
-        else if (_kind == access::writer)
+          wake                          = s->take_planning_wake();
+        } else if (_kind == access::writer)
           --s->current.writers;
       }
       s->changed.notify_all();
+      wake.request_stop();
     }
 
    private:
@@ -403,6 +417,28 @@ class query_admission {
     return child;
   }
 
+  struct maintenance_pending {
+    // Fired on eligibility or shutdown. A retry must still acquire a fresh permit.
+    std::stop_token retry;
+  };
+
+  /// A pre-admission planner has no continuation rights. Never enqueue it behind
+  /// maintenance that may itself be draining the concurrently granted owner.
+  [[nodiscard]] permit try_planning()
+  {
+    auto s = _state;
+    std::lock_guard lock(s->mutex);
+    if (s->current.closing) throw std::runtime_error("Sirius admission is closed");
+    if (s->current.maintenance_active || s->current.maintenance_waiters) {
+      if (!s->planning_resumed.stop_possible()) s->planning_resumed = std::stop_source{};
+      throw maintenance_pending{s->planning_resumed.get_token()};
+    }
+    if (s->next_ticket > max_query_id)
+      throw std::overflow_error("Sirius admission ID exhausted; restart the runtime");
+    ++s->current.planners;
+    return permit(s, access::planning, s->next_ticket++);
+  }
+
   void configure(std::size_t limit)
   {
     if (limit == 0) throw std::invalid_argument("query admission limit must be positive");
@@ -540,8 +576,10 @@ class query_admission {
     } catch (...) {
       if (!lock.owns_lock()) lock.lock();
       remove();
+      auto wake = s->take_planning_wake();
       lock.unlock();
       s->changed.notify_all();
+      wake.request_stop();
       throw;
     }
   }
@@ -555,12 +593,15 @@ class query_admission {
   }
   void close() noexcept
   {
+    std::stop_source wake(std::nostopstate);
     {
       std::lock_guard lock(_state->mutex);
       _state->current.closing = true;
       _state->expire_attempts();
+      wake = _state->take_planning_wake();
     }
     _state->changed.notify_all();
+    wake.request_stop();
   }
   void wait_until_idle()
   {
