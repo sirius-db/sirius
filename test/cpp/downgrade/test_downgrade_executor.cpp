@@ -1019,10 +1019,44 @@ TEST_CASE("downgrade priority does not reorder repositories across queries",
   auto executor = make_test_executor(lifecycle, repo_registry, gpu_space, *mem_mgr);
   executor.start();
 
-  // Newest query first, whatever the priorities say.
+  // The later ordinary query spills first regardless of local port priorities.
   REQUIRE(executor.request_free_memory_and_wait(one_batch_bytes) == one_batch_bytes);
   REQUIRE(get_batch_tier(*newer_low.batches.front()) == cucascade::memory::Tier::HOST);
   REQUIRE(get_batch_tier(*older_high.batches.front()) == cucascade::memory::Tier::GPU);
 
+  executor.stop();
+}
+
+TEST_CASE("Repository spill honors execution rank and skips quiescing windows",
+          "[downgrade_executor][downgrade_priority][spill_window_order]")
+{
+  using Tier   = cucascade::memory::Tier;
+  auto mem_mgr = make_test_memory_manager();
+  auto* gpu    = get_gpu_space(*mem_mgr);
+  REQUIRE(gpu);
+
+  sirius::exec::query_lifecycle_registry lifecycle;
+  sirius::data::data_repository_manager_registry registry;
+  auto add = [&](sirius::query_id_t id, std::uint32_t rank) {
+    lifecycle.open_query(id);
+    auto manager = registry.create_for_query(id, {.admission_order = 1, .execution_rank = rank});
+    auto repo    = std::make_unique<cucascade::shared_data_repository>();
+    auto batch   = make_gpu_batch(*gpu);
+    repo->add_data_batch(batch);
+    manager->add_new_repository(0, "out", std::move(repo));
+    return batch;
+  };
+  auto const first_id = sirius::make_query_id(2);
+  auto first          = add(first_id, 1);
+  auto second         = add(sirius::make_query_id(3), 0);
+  auto const closing  = GENERATE(false, true);
+  if (closing) lifecycle.quiesce(first_id);
+
+  auto executor = make_test_executor(lifecycle, registry, gpu, *mem_mgr);
+  executor.start();
+  auto const bytes = get_batch_size(*first);
+  REQUIRE(executor.request_free_memory_and_wait(bytes) == bytes);
+  CHECK(get_batch_tier(*first) == (closing ? Tier::GPU : Tier::HOST));
+  CHECK(get_batch_tier(*second) == (closing ? Tier::HOST : Tier::GPU));
   executor.stop();
 }

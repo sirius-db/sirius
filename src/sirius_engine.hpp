@@ -104,7 +104,7 @@ class sirius_engine {
   void initialize(duckdb::unique_ptr<op::sirius_physical_operator>&& plan);
   //! Initialize the sirius engine internally
   void initialize_internal(op::sirius_physical_operator& physical_result_collector);
-  //! Execute the sirius engine
+  //! Execute with the scheduling order registered when this window opened.
   void execute();
   // Cleanup of side-effecting sinks is safe only after all plan users retire.
   [[nodiscard]] bool plan_users_quiescent() const noexcept { return plan_users_quiescent_; }

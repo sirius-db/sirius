@@ -39,7 +39,7 @@ The first request follows the same FIFO rules as an ordinary query. Only a handl
 its live owner can authorize more planning or execution on that slot. The runtime rejects
 duplicate queued or active keys. Reusing a key after release cannot revive an old handle.
 
-Each execution has its own scheduling ID, lifecycle, repositories and retirement. The counters
+Each execution has its own window ID, lifecycle, repositories and retirement. The counters
 `active_queries`, `queued_queries` and `completed_queries` measure logical admissions. A planning
 guard also counts toward `planners`. Use the lifecycle registry to count open execution windows.
 The owner keeps its slot between arrivals, including gaps with no open window.
@@ -61,8 +61,27 @@ progress under memory pressure or across runtimes. See the [fragment host exampl
 
 ## Admission, planning and maintenance
 
-Queries receive scheduling IDs from their arrival tickets. For each ready GPU, the scheduler
-compares pinned and unbound tasks by priority, favoring older queries. A pinned task wins a tie.
+For eligible work, the engine compares admission order, execution rank, window ID and local
+pipeline rank in that order, with smaller values first. An ordinary query uses its own FIFO
+ticket for both admission order and window ID. A shared attempt keeps its original admission
+ticket across gaps between windows. Each child inherits that order and receives a distinct
+window ID. Execution rank is zero for all windows. Within one logical query, windows therefore
+retain FIFO order and each window retains its local pipeline ordering.
+
+If A is admitted before B and windows open in the order A1, B, A2, a ready GPU picks A2
+ahead of B when both have eligible tasks. The scheduler does not wait for A2 to arrive or
+preempt work already dispatched to B. Cancellation, events, repository ownership and
+retirement still use the individual window ID. A new attempt gets a fresh admission ticket
+even if its host reuses the same key.
+
+Repository spill visits windows in reverse scheduling order. In the example above it tries
+B, then A2, then A1. If B is closing or has too little eligible data, the sweep continues
+into A's windows. Within one admission, equal execution ranks preserve the previous
+newest-window-first sweep. [Local repository order](memory-management.md#candidate-selection-strategy)
+still applies separately within each window.
+
+For each ready GPU, the scheduler compares pinned and unbound tasks by priority.
+A pinned task wins a tie.
 When an unbound task wins over pinned work, the [matcher](pipeline-execution.md#ready-device-matching-policy)
 can route it to another ready GPU with no pinned work so both queries make progress.
 Running kernels are not preempted. Blocking GPU reservation and synchronous downgrade
@@ -70,15 +89,13 @@ waits retain reserved worker capacity in this baseline. The later memory-progres
 introduces worker release during reservation retries. Equal GPU shares are not promised.
 IDs fail explicitly at the 31-bit scheduling limit rather than wrapping.
 
-The shared scan metadata/coalescing pool uses strict query-age priority among queued tasks
-eligible for a worker's domain: older queries' tasks run before newer queries' tasks. Within
-each query, the dispatcher preserves FIFO order within each pending work class (metadata or
-coalescing) and alternates classes when both have work. Overall enqueue order across classes
-is not preserved. Workers return to the shared queue after each task; running tasks are not
-preempted. Consequently, a newly admitted query's
-metadata work can wait while older queries continue supplying work to that pool. Admission permits
-concurrent execution but does not guarantee an equal share of metadata workers or bounded metadata
-startup latency for each query.
+The shared scan metadata/coalescing pool uses the same window order among queued tasks
+eligible for a worker's domain. Within each window, the dispatcher preserves FIFO order
+within each pending work class (metadata or coalescing) and alternates classes when both
+have work. Workers return to the shared queue after each task. Running tasks finish without
+preemption. A window can wait while higher-priority windows keep supplying eligible work.
+Admission permits concurrent execution without guaranteeing equal shares of metadata workers
+or bounded metadata startup latency.
 
 Planning takes shared access and stable configuration/pin snapshots. Pin/unpin, cache reset and
 resource-changing index operations take exclusive maintenance access. ANN operations remain

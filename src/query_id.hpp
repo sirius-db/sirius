@@ -30,8 +30,8 @@ namespace sirius {
  * repositories its cleanup drops, its task scheduling priority, and its log/telemetry
  * correlation key.
  *
- * 32-bit because `task_creator` packs it into the high bits of a 64-bit
- * `exec::queue_priority`; see `query_priority_bits()` for the packing contract.
+ * The window id and the local pipeline rank form the 64-bit suffix of a task priority.
+ * See `query_priority_bits()` for the packing contract.
  *
  * A distinct enum type rather than a `uint64_t` alias: operator ids, pipeline ids, connection
  * ids and per-connection query ordinals are all plain integers in this codebase, and letting a
@@ -53,11 +53,10 @@ enum class query_id_t : std::uint32_t {};
 }
 
 /**
- * @brief The task-scheduling priority contribution of a query: its id in the high 32 bits.
+ * @brief The window id occupies the high 32 bits of the window/pipeline suffix.
  *
- * The task priority queue pops the LOWEST value first, so packing the id above the
- * within-query pipeline rank makes every task of an earlier query dispatch before any task of
- * a later one, while the low 32 bits preserve pipeline order within a query.
+ * For equal window scheduling inputs, older windows run first and the low 32 bits
+ * retain the pipeline order within each window.
  *
  * The 31-bit range is enforced explicitly. Exhaustion is an error rather than identity reuse
  * or FIFO inversion in a long-running runtime.

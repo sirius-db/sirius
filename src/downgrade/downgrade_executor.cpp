@@ -20,6 +20,7 @@
 #include "data/convertible_data_batch.hpp"
 #include "data/convertible_gpu_pipeline_task.hpp"
 #include "downgrade/spill_policy.hpp"
+#include "exec/queue_priority.hpp"
 #include "log/logging.hpp"
 
 #include <nvtx3/nvtx3.hpp>
@@ -372,33 +373,28 @@ void downgrade_executor::processing_loop()
       }
 
       // === TIER 1: Data repositories ===
-      // Memory pressure is a global condition, so candidates are drawn from EVERY in-flight
-      // query: outer loop DESCENDING by query id (newest query first), inner loop in the query's
-      // spill order (see pipeline::make_spill_order) — the repositories whose consumer runs
-      // latest go first — or ascending {operator_id, port_id} for a query without one, and
-      // early stop once the reservation is satisfied. Operator ids restart at 0 per query, so
-      // ordering is per query rather than by a global counter.
-      //
-      // Newest-first is the fairness policy: query ids are monotonic, so the newest query is the
-      // one that has made the least progress, and spilling it costs the least re-materialization
-      // work. It also keeps the oldest query's working set resident so it can finish and release
-      // its memory, which is what actually relieves the pressure — spilling the oldest query
-      // instead would slow down the query closest to completing while newer arrivals keep
-      // allocating. This makes the pressure response FIFO: earliest queries keep execution
-      // priority, latest queries pay for the memory.
-      //
-      // get_all() returns ascending by query id, so this iterates the snapshot in reverse.
-      // get_all_convertible() snapshots eligible batches once per repo so a batch isn't
-      // re-scanned before leaving idle. Managers are held by shared_ptr for the duration of the
-      // sweep, so a query ending concurrently cannot pull one out from under this loop.
+      // Spill in reverse scheduling order. A shared window can inherit an earlier admission
+      // than its ID suggests. Ordinary windows and siblings already arrive in order.
+      // Sort only the snapshot, outside the registry lock.
       bool pool_interrupted = false;
-      auto const managers   = can_convert ? _data_repo_registry.candidates()
+      auto managers         = can_convert ? _data_repo_registry.candidates()
                                           : decltype(_data_repo_registry.candidates()){};
-      for (auto const& [victim_id, manager] : std::views::reverse(managers)) {
-        auto borrow = _query_lifecycle.try_acquire_work(victim_id);
+      auto const priority   = [](auto const& window) {
+        return exec::queue_priority::for_window(window.id, window.order);
+      };
+      if (!std::ranges::is_sorted(managers, {}, priority)) {
+        std::ranges::sort(managers, {}, priority);
+      }
+
+      // Pressure is global. Keep looking if a preferred window is closing, has no eligible
+      // batches or cannot satisfy the request. Each borrow protects just that window.
+      for (auto const& window : std::views::reverse(managers)) {
+        auto const victim_id = window.id;
+        auto borrow          = _query_lifecycle.try_acquire_work(victim_id);
         if (!borrow) { continue; }
         if (req->satisfied.load() || pool_interrupted || target_completed()) break;
-        auto repos = manager->get_repositories();
+        // Port priorities and consumer ranks are local to the window.
+        auto repos = window.manager->get_repositories();
         if (auto const order = _data_repo_registry.get_spill_order(victim_id)) { (*order)(repos); }
         for (auto* repo : repos) {
           if (req->satisfied.load() || target_completed()) break;

@@ -45,6 +45,7 @@ void readahead_scan_manager::prepare_for_query(const sirius::planner::query& que
 {
   _query_token     = sirius::value_of(query.query_id());
   _query_id        = query.query_id();
+  _window_priority = query.priority();
   auto scan_orders = query.get_scan_operators();
 
   size_t index = 0;
@@ -531,7 +532,8 @@ shared_scan_budget::token readahead_scan_manager::acquire_shared_ticket(
     }
     requests.push_back({reinterpret_cast<std::uintptr_t>(backend.get()), limit});
   }
-  return _shared_budget->acquire(std::move(requests), _query_id, _stop_source.get_token(), demand);
+  return _shared_budget->acquire(
+    std::move(requests), _window_priority, _stop_source.get_token(), demand);
 }
 
 void readahead_scan_manager::arm_prefetching()

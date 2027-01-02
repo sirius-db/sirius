@@ -113,7 +113,7 @@ TEST_CASE("index_keys_for does not unpack the query id from the priority", "[tas
   // Give the task a priority encoding a different valid query. Ownership comes from the
   // pipeline, so per-query drains must still find this task regardless of scheduling priority.
   const auto query_id = make_query_id(7);
-  const auto priority = sirius::query_priority_bits(make_query_id(3));
+  const auto priority = sirius::exec::queue_priority::for_window(make_query_id(3), {17, 1}, 4);
   auto pipeline       = f.make_pipeline(query_id, priority);
   auto task           = f.make_task(pipeline, priority);
 
@@ -122,6 +122,7 @@ TEST_CASE("index_keys_for does not unpack the query id from the priority", "[tas
   CHECK(keys.query_id == sirius::value_of(query_id));
   CHECK(keys.priority == priority);
   CHECK(keys.query_id != 3U);
+  CHECK(keys.query_id != 17U);
 }
 
 TEST_CASE("index_keys_for reports the pipeline source's operator type", "[task_index_keys]")
@@ -142,7 +143,7 @@ TEST_CASE("index_keys_for gives a non-pipeline task sentinel keys", "[task_index
 
   // Max priority sorts it last; the sentinel query/device keys keep it out of any query's
   // bucket, so a per-query drain can never remove it.
-  CHECK(keys.priority == std::numeric_limits<sirius::exec::queue_priority>::max());
+  CHECK(keys.priority == sirius::exec::queue_priority::last());
   CHECK(keys.operator_type == sirius::op::SiriusPhysicalOperatorType::INVALID);
   CHECK(keys.query_id == 0U);
   CHECK(keys.device_id == sirius::exec::no_preferred_device);

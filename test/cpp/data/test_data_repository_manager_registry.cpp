@@ -125,13 +125,13 @@ TEST_CASE("registry: get_all returns every manager in ascending query order",
 {
   data_repository_manager_registry registry;
   // Registered out of order to prove the ordering comes from the container, not insertion.
-  auto manager_b = registry.create_for_query(kQueryB);
-  auto manager_a = registry.create_for_query(kQueryA);
+  auto manager_b = registry.create_for_query(kQueryB, {.admission_order = 1});
+  auto manager_a = registry.create_for_query(kQueryA, {.admission_order = 1, .execution_rank = 1});
 
   auto all = registry.get_all();
 
   REQUIRE(all.size() == 2);
-  // Ascending query id keeps downgrade spill-candidate selection reproducible across runs.
+  // The manager snapshot is ordered by identity even when spill priorities differ.
   CHECK(all[0].get() == manager_a.get());
   CHECK(all[1].get() == manager_b.get());
 }
@@ -139,9 +139,14 @@ TEST_CASE("registry: get_all returns every manager in ascending query order",
 TEST_CASE("registry: a borrowed manager outlives erase", "[repository_registry]")
 {
   data_repository_manager_registry registry;
-  // Mirrors a downgrade worker holding a manager from get_all() while the query ends.
-  auto borrowed = registry.create_for_query(kQueryA);
-  std::weak_ptr<cucascade::shared_data_repository_manager> observer = borrowed;
+  // The snapshot retains the manager and order without extending the window's lifetime.
+  sirius::exec::window_order const order{.admission_order = 1, .execution_rank = 2};
+  std::weak_ptr<cucascade::shared_data_repository_manager> observer =
+    registry.create_for_query(kQueryA, order);
+  auto snapshot = registry.candidates();
+  REQUIRE(snapshot.size() == 1);
+  CHECK(snapshot.front().id == kQueryA);
+  CHECK(snapshot.front().manager == observer.lock());
 
   registry.erase(kQueryA);
 
@@ -150,7 +155,8 @@ TEST_CASE("registry: a borrowed manager outlives erase", "[repository_registry]"
   // instead of leaving the worker with a dangling reference.
   CHECK_FALSE(observer.expired());
 
-  borrowed.reset();
+  CHECK(snapshot.front().order == order);
+  snapshot.clear();
   CHECK(observer.expired());
 }
 

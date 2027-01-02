@@ -15,7 +15,7 @@
  */
 
 #pragma once
-#include "query_id.hpp"
+#include "exec/queue_priority.hpp"
 
 #include <algorithm>
 #include <condition_variable>
@@ -47,7 +47,7 @@ class shared_scan_budget {
     std::mutex mutex;
     std::condition_variable_any cv;
     std::map<std::uintptr_t, usage> backends;
-    std::list<query_id_t> waiting;
+    std::list<exec::queue_priority> waiting;
   };
 
  public:
@@ -84,7 +84,10 @@ class shared_scan_budget {
   };
   using token = std::shared_ptr<ticket>;
 
-  token acquire(std::vector<request> requests, query_id_t query, std::stop_token stop, bool demand)
+  token acquire(std::vector<request> requests,
+                exec::queue_priority priority,
+                std::stop_token stop,
+                bool demand)
   {
     std::sort(requests.begin(), requests.end(), [](auto const& a, auto const& b) {
       return a.backend < b.backend;
@@ -116,7 +119,7 @@ class shared_scan_budget {
       // The span remains valid when the vector transfers into the returned ticket.
       std::span<const request> requests;
       std::size_t registered{0};
-      std::list<query_id_t>::iterator position;
+      std::list<exec::queue_priority>::iterator position;
       ~pending_guard()
       {
         for (std::size_t i = 0; i < registered; ++i) {
@@ -125,8 +128,7 @@ class shared_scan_budget {
         }
         if (position != owner.waiting.end()) {
           owner.waiting.erase(position);
-          // Removing a waiter can unblock a younger query, even on another backend:
-          // this baseline intentionally retains global oldest-query ordering.
+          // Window order is global. Removing a waiter can unblock another backend.
           if (!owner.waiting.empty()) owner.cv.notify_all();
         }
       }
@@ -137,10 +139,10 @@ class shared_scan_budget {
       ++pending.registered;
     }
     auto available = [&] {
-      bool oldest = std::none_of(shared->waiting.begin(),
-                                 shared->waiting.end(),
-                                 [&](auto const& other) { return other < query; });
-      return oldest && std::all_of(requests.begin(), requests.end(), [&](auto const& r) {
+      bool const first = std::none_of(shared->waiting.begin(),
+                                      shared->waiting.end(),
+                                      [&](auto const& other) { return other < priority; });
+      return first && std::all_of(requests.begin(), requests.end(), [&](auto const& r) {
                auto const& u = shared->backends.at(r.backend);
                return u.active < u.limit;
              });
@@ -149,7 +151,7 @@ class shared_scan_budget {
     // admissible speculative request likewise needs no queue insertion or notification.
     if (!demand) {
       if (!available()) {
-        pending.position = shared->waiting.insert(shared->waiting.end(), query);
+        pending.position = shared->waiting.insert(shared->waiting.end(), priority);
         if (!shared->cv.wait(lock, stop, available)) return {};
       }
       if (stop.stop_requested()) return {};

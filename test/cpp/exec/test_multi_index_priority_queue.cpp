@@ -19,6 +19,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <limits>
 #include <memory>
 #include <thread>
 #include <vector>
@@ -700,4 +701,74 @@ TEST_CASE("multi_index drain runs destructors outside its lock", "[multi_index_p
   SECTION("all queries") { queue.drain(); }
   SECTION("one query") { queue.drain(query_index{7}); }
   CHECK(destroyed);
+}
+
+TEST_CASE("window ordering preserves pipeline order and per-window drains",
+          "[multi_index_priority_queue][window_priority]")
+{
+  multi_index_priority_queue<payload> q(by_keys());
+  auto push = [&](int id, unsigned window, window_order order, unsigned rank, int device = 0) {
+    auto priority = queue_priority::for_window(sirius::make_query_id(window), order, rank);
+    REQUIRE(
+      q.push(task(id, keys_of(priority, SiriusPhysicalOperatorType::FILTER, window, device))));
+  };
+
+  SECTION("one logical query retains window FIFO before pipeline rank and task FIFO")
+  {
+    auto order = GENERATE(window_order{}, window_order{92, 12});
+    push(4, 8, order, 0);
+    push(2, 7, order, 3);
+    push(3, 7, order, 3);
+    push(1, 7, order, 0);
+    CHECK(drain_front(q) == std::vector<int>{1, 2, 3, 4});
+  }
+  SECTION("a late producer can inherit admission order without a distinct execution rank")
+  {
+    // A1, B, A2 open in that order. All three have eligible tasks at selection.
+    auto select = [&](window_order a1, window_order b, window_order a2) {
+      push(1, 7, a1, 0);
+      push(2, 8, b, 0);
+      push(3, 9, a2, 1);
+      return drain_front(q);
+    };
+    CHECK(select({}, {}, {}) == std::vector<int>{1, 2, 3});
+    CHECK(select({1, 0}, {2, 0}, {1, 0}) == std::vector<int>{1, 3, 2});
+    CHECK(select({1, 1}, {2, 0}, {1, 0}) == std::vector<int>{3, 1, 2});
+  }
+  SECTION("admission then execution rank select eligible work including unbound tasks")
+  {
+    push(1, 7, {4, 0}, 0);
+    push(2, 8, {3, 2}, 0);
+    push(3, 9, {3, 1}, 7, no_preferred_device);
+    push(4, 10, {3, 0}, 0, 1);
+    REQUIRE(q.try_pop_for_device(0).value()->id == 3);
+    REQUIRE(q.pop_back()->id == 1);
+    CHECK(drain_front(q) == std::vector<int>{4, 2});
+  }
+  SECTION("same admission, execution rank and local pipeline rank remain distinct levels")
+  {
+    push(1, 10, {3, 2}, 1);
+    push(2, 11, {3, 2}, 1);
+    push(3, 10, {3, 2}, 1);
+    REQUIRE(q.try_pop_from(query_index{11}).value()->id == 2);
+    CHECK(drain_front(q) == std::vector<int>{1, 3});
+  }
+}
+
+TEST_CASE("window priority keeps the full pipeline rank and signed pool ordering",
+          "[window_priority]")
+{
+  constexpr auto max_rank = std::numeric_limits<std::uint32_t>::max();
+  constexpr auto q        = sirius::make_query_id(sirius::max_query_id);
+  constexpr auto a        = queue_priority::for_window(q, {3, max_rank}, max_rank);
+  constexpr auto b        = queue_priority::for_window(sirius::make_query_id(1), {4, 0});
+  CHECK(a < b);
+  CHECK(a.window_pipeline == std::numeric_limits<std::int64_t>::max());
+  CHECK(b < queue_priority::last());
+  CHECK_THROWS_AS(queue_priority::for_window(q, {max_rank, max_rank}, max_rank),
+                  std::overflow_error);
+  CHECK(queue_priority{-1} < queue_priority{0});
+  CHECK_THROWS_AS(queue_priority::for_window(sirius::make_query_id(0x80000000U)),
+                  std::overflow_error);
+  CHECK_THROWS_AS(queue_priority::for_window(q, {}, std::uint64_t{1} << 32), std::overflow_error);
 }

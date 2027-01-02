@@ -67,6 +67,9 @@ class query_admission {
   struct shared_admission_state {
     explicit shared_admission_state(shared_request options) : request(std::move(options)) {}
     shared_request const request;
+    // Set once under the admission mutex before publication. Child permits keep
+    // this ticket for scheduling even when no other window is still open.
+    std::uint64_t admission_ticket{};
     std::atomic<bool> cancelled{false};
     // All remaining fields are protected by the admission mutex.
     enum class phase { open, sealed, released } status{phase::open};
@@ -156,6 +159,13 @@ class query_admission {
     ~permit() { reset(); }
     explicit operator bool() const noexcept { return bool(_state); }
     std::uint64_t ticket() const noexcept { return _ticket; }
+
+    /// Logical FIFO position. Both ticket allocation paths enforce max_query_id.
+    [[nodiscard]] std::uint32_t admission_order() const noexcept
+    {
+      return static_cast<std::uint32_t>(_attempt ? _attempt->admission_ticket : _ticket);
+    }
+
     void reset() noexcept
     {
       auto attempt = std::move(_attempt);
@@ -422,6 +432,7 @@ class query_admission {
       // waiter cleanup path. Nothing after publication can throw before ownership transfers.
       if (shared) {
         if (shared->interrupted()) throw shared_cancelled();
+        shared->admission_ticket = ticket;
         if (!s->active_attempts.emplace(*key, shared).second)
           throw std::logic_error("duplicate shared query attempt");
       }

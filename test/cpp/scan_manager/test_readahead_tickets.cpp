@@ -24,6 +24,7 @@
 // test_explicit_eviction.cpp; their cache-only halves now live in cuCascade.
 
 #include "catch.hpp"
+#include "exec/queue_priority.hpp"
 #include "op/scan/gpu_ingestible_types.hpp"
 #include "op/sirius_physical_operator.hpp"
 #include "pipeline/pipeline_build_context.hpp"
@@ -131,7 +132,9 @@ struct readahead_query {
   using stage     = cucascade::io::cache::scan_stage;
   using outcome   = prefetch_outcome_kind;
 
-  readahead_query(std::shared_ptr<shared_scan_budget> budget, int id)
+  readahead_query(std::shared_ptr<shared_scan_budget> budget,
+                  int id,
+                  sirius::exec::window_order order = {})
     : manager(std::make_shared<readahead_scan_manager>(*publisher, 1, std::move(budget), 1))
   {
     sirius::test::test_scan op;
@@ -145,7 +148,8 @@ struct readahead_query {
                                  telemetry->context(),
                                  query_id,
                                  sirius::telemetry::query_telemetry_info{
-                                   quent::now_v7(), telemetry->worker_id().raw(), query_id});
+                                   quent::now_v7(), telemetry->worker_id().raw(), query_id},
+                                 order);
     manager->prepare_for_query(query);
   }
 
@@ -195,6 +199,61 @@ struct readahead_query {
 // ===========================================================================
 // host tier (upstream #2006)
 // ===========================================================================
+
+TEST_CASE("speculative reads follow window scheduling order when capacity returns",
+          "[cache][readahead][scan-tickets][readahead_order]")
+{
+  using sirius::exec::window_order;
+  window_order early{3, 0};
+  window_order late{4, 0};
+  bool late_first = false;
+  SECTION("ordinary windows retain FIFO") {}
+  SECTION("siblings with equal rank retain window FIFO") { early = late = window_order{1, 0}; }
+  SECTION("a late producer inherits the earlier admission")
+  {
+    late       = window_order{1, 0};
+    late_first = true;
+  }
+  SECTION("execution rank precedes window ID within one admission")
+  {
+    early      = window_order{1, 1};
+    late       = window_order{1, 0};
+    late_first = true;
+  }
+
+  cache_fixture fixture;
+  auto budget = std::make_shared<shared_scan_budget>();
+  auto blocker =
+    budget->acquire({{fixture.backend(), 1}}, sirius::exec::queue_priority{}, {}, true);
+  readahead_query a(budget, 3, early);
+  readahead_query b(budget, 4, late);
+  auto first_split  = a.add_split(fixture.context, "controlled://early");
+  auto second_split = b.add_split(fixture.context, "controlled://late");
+
+  // Queue the lower-priority request first. Neither can issue until both are waiting.
+  auto& preferred = late_first ? b : a;
+  auto& other     = late_first ? a : b;
+  other.manager->start();
+  REQUIRE(await_condition([&] { return budget->pending() == 1; }));
+  preferred.manager->start();
+  REQUIRE(await_condition([&] { return budget->pending() == 2; }));
+  blocker.reset();
+
+  held_request first{fixture.reactor().take_next()};
+  REQUIRE(first);
+  CHECK((*first).obj->object_path() == (late_first ? "controlled://late" : "controlled://early"));
+  CHECK(budget->pending() == 1);
+  CHECK(budget->active(fixture.backend()) == 1);
+  complete_success(*first);
+  held_request second{fixture.reactor().take_next()};
+  REQUIRE(second);
+  CHECK((*second).obj->object_path() == (late_first ? "controlled://early" : "controlled://late"));
+  complete_success(*second);
+  CHECK(await_condition([&] { return budget->active(fixture.backend()) == 0; }));
+  CHECK(budget->pending() == 0);
+  a.manager->stop();
+  b.manager->stop();
+}
 
 TEST_CASE("demand joining prefetch issue spends one ticket and completion frees both budgets",
           "[cache][readahead][scan-tickets]")
@@ -403,7 +462,7 @@ TEST_CASE("demand wins ownership while speculative acquisition waits",
   cache_fixture fixture;
   auto budget  = std::make_shared<shared_scan_budget>();
   auto backend = fixture.backend();
-  auto blocker = budget->acquire({{backend, 1}}, sirius::make_query_id(0), {}, true);
+  auto blocker = budget->acquire({{backend, 1}}, sirius::exec::queue_priority{}, {}, true);
   readahead_query query(budget, 1);
   auto split = query.add_split(fixture.context, "controlled://demand-first");
   query.manager->start();
@@ -607,7 +666,7 @@ TEST_CASE("readahead bounds memory retries and returns capacity on abandonment",
   }
   SECTION("cancellation while waiting leaves another reader's debt intact")
   {
-    auto demand = budget->acquire({{backend, 1}}, sirius::make_query_id(2), {}, true);
+    auto demand = budget->acquire({{backend, 1}}, sirius::exec::queue_priority{}, {}, true);
     readahead->start();
     REQUIRE(await([&] { return budget->pending() == 1; }));
     readahead->stop();
