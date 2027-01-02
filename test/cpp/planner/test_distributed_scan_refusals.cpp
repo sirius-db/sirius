@@ -25,8 +25,10 @@
 #include <duckdb/common/string_util.hpp>
 #include <duckdb/execution/column_binding_resolver.hpp>
 #include <duckdb/planner/logical_operator.hpp>
+#include <ducklake/source_registration.hpp>
 #include <helper/type_conversions.hpp>
 #include <op/scan/parquet_scan_types.hpp>
+#include <op/sirius_physical_table_scan.hpp>
 #include <planner/distributed_plan.hpp>
 #include <planner/sirius_physical_plan_generator.hpp>
 #include <planner/substrait_scan_ranges.hpp>
@@ -387,6 +389,18 @@ TEST_CASE("a scan's record holds every worker's shard, and a follower must make 
     CHECK_THROWS_WITH(scans.bind(record),
                       Catch::Matchers::ContainsSubstring("more scans than the 2"));
   }
+}
+
+TEST_CASE("distributed scan guard refuses the DuckLake connector", "[planner][distributed]")
+{
+  sirius::test::scoped_sirius_disable disable_sirius;
+  duckdb::DuckDB db(nullptr);
+  duckdb::Connection con(db);
+  sirius::op::sirius_physical_table_scan scan(
+    {}, duckdb::BoundTableFunction{}, nullptr, {}, {}, {}, {}, nullptr, 0, {}, {}, {}, 0);
+  CHECK_THROWS_WITH(
+    sirius::planner::check_distributed_scan(scan, sirius::ducklake::scan_connector(), *con.context),
+    Catch::Matchers::ContainsSubstring("a DuckLake scan cannot be split across workers"));
 }
 
 TEST_CASE("assign_files_to_worker takes this worker's share of a table's files",
