@@ -1,28 +1,32 @@
 #!/usr/bin/env bash
-# Builds the pinned pre-v2 Substrait reader as a loadable DuckDB extension and
-# a DuckDB shell with it linked in. The CPU differential feeds translator plans
-# to this consumer without a GPU; Sirius embeds the v2 reader separately.
+# Builds the Substrait reader Sirius embeds as a loadable DuckDB extension, so the CPU
+# differential runs translator plans through the same reader as the GPU path, without a GPU.
+# The extension is defined in scripts/duckdb-substrait/: the reader sources Sirius compiles
+# (cmake/sirius-substrait.cmake) plus a from_substrait table function.
 #
 #   scripts/build-duckdb-substrait.sh            # configure + build (idempotent)
 #   scripts/build-duckdb-substrait.sh --clean    # wipe the build directory first
 #
 # Output (under .duckdb-substrait/, ignored by git):
-#   build/duckdb                                          shell with the extension linked in
 #   build/extension/substrait/substrait.duckdb_extension  loadable extension (unsigned)
 #
-# Keep DUCKDB_TAG in sync with python-duckdb in pixi.toml's check feature:
-# a loadable extension only loads into the exact same version. SUBSTRAIT_COMMIT
-# must also support that DuckDB version.
+# Both pins follow the repo by default, so a DuckDB or reader update cannot leave this behind:
+#   DUCKDB_TAG        v<python-duckdb version in the `check` pixi environment>; a loadable
+#                     extension only loads into the exact DuckDB version it was built for
+#   SUBSTRAIT_COMMIT  the commit the repo-root `substrait` submodule pins (the v2 reader)
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
 ROOT="$(pwd)"
-DUCKDB_TAG="${DUCKDB_TAG:-v1.5.5}"
 WORK="${ROOT}/.duckdb-substrait"
 SRC="${WORK}/duckdb"
 BUILD="${WORK}/build"
 EXT_SRC="${WORK}/substrait"
-SUBSTRAIT_COMMIT=a7e045befd5479569f0a84b241868253cdfde0b3
+if [ -z "${DUCKDB_TAG:-}" ]; then
+    DUCKDB_TAG="v$(pixi run -e check python -c 'import duckdb; print(duckdb.__version__)')"
+fi
+SUBSTRAIT_COMMIT="${SUBSTRAIT_COMMIT:-$(git -C "${ROOT}" rev-parse HEAD:substrait)}"
+echo "==> DuckDB ${DUCKDB_TAG}, Substrait reader ${SUBSTRAIT_COMMIT}"
 
 if [ "${1:-}" = "--clean" ]; then
     rm -rf "${BUILD}"
@@ -37,41 +41,69 @@ if [ "$(git -C "${EXT_SRC}" rev-parse HEAD 2>/dev/null || true)" != "${SUBSTRAIT
     git -C "${EXT_SRC}" fetch -q --depth=1 origin "${SUBSTRAIT_COMMIT}"
     git -C "${EXT_SRC}" checkout -q --detach "${SUBSTRAIT_COMMIT}"
 fi
+if [ -d "${SRC}/.git" ] && [ "$(git -C "${SRC}" describe --tags --exact-match 2>/dev/null || true)" != "${DUCKDB_TAG}" ]; then
+    echo "==> ${SRC} is not at ${DUCKDB_TAG}; cloning it again"
+    rm -rf "${SRC}"
+fi
 if [ ! -d "${SRC}/.git" ]; then
     echo "==> cloning duckdb ${DUCKDB_TAG} into ${SRC}"
     git clone -q --depth=1 --branch "${DUCKDB_TAG}" https://github.com/duckdb/duckdb.git "${SRC}"
 fi
-actual_tag="$(git -C "${SRC}" describe --tags --exact-match 2>/dev/null || git -C "${SRC}" rev-parse --short HEAD)"
-echo "==> duckdb source: ${SRC} (${actual_tag})"
 
-# core_functions and parquet come from DuckDB's base extension config; substrait is ours.
+# A build tree configured for another DuckDB or reader starts over.
+sources="${DUCKDB_TAG} ${SUBSTRAIT_COMMIT}"
+if [ -d "${BUILD}" ] && [ "$(cat "${BUILD}/.sources" 2>/dev/null || true)" != "${sources}" ]; then
+    echo "==> ${BUILD} was configured for other sources; wiping it"
+    rm -rf "${BUILD}"
+fi
+
+# core_functions, parquet, json and icu come from DuckDB's base extension config; substrait is ours.
 cat > "${WORK}/extension_config.cmake" <<EOF
 duckdb_extension_load(substrait
-    SOURCE_DIR ${EXT_SRC}
-    INCLUDE_DIR ${EXT_SRC}/src/include)
+    SOURCE_DIR ${ROOT}/scripts/duckdb-substrait
+    INCLUDE_DIR ${EXT_SRC}/src/include
+    EXTENSION_VERSION ${SUBSTRAIT_COMMIT:0:10})
 EOF
 
+# DUCKDB_EXPLICIT_VERSION: DuckDB takes its release version from here, not from git, and stamps
+# it into the extension; without it a tag checkout builds as a dev version that only the same
+# commit's dev build would load.
 cmake_args=(
     -S "${SRC}" -B "${BUILD}" -G Ninja
     -DCMAKE_BUILD_TYPE=Release
+    -DDUCKDB_EXPLICIT_VERSION="${DUCKDB_TAG}"
     -DDUCKDB_EXTENSION_CONFIGS="${WORK}/extension_config.cmake"
+    -DSUBSTRAIT_READER_DIR="${EXT_SRC}"
     -DBUILD_UNITTESTS=OFF
     -DBUILD_BENCHMARKS=OFF
-    -DBUILD_SHELL=ON
-    -DENABLE_EXTENSION_AUTOLOADING=OFF
-    -DENABLE_EXTENSION_AUTOINSTALL=OFF
+    -DBUILD_SHELL=OFF
 )
 if command -v ccache >/dev/null 2>&1; then
     cmake_args+=(-DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache)
 fi
 
-# The extension's test/c subdirectory needs the unittest tree; it is not part of this build.
-export SKIP_SUBSTRAIT_C_TESTS=1
 echo "==> configuring ${BUILD}"
 cmake "${cmake_args[@]}"
-echo "==> building duckdb shell + substrait loadable extension"
-cmake --build "${BUILD}" --target duckdb substrait_loadable_extension
+echo "${sources}" > "${BUILD}/.sources"
+echo "==> building the substrait loadable extension"
+cmake --build "${BUILD}" --target substrait_loadable_extension
 
-echo "==> done:"
-ls -la "${BUILD}/duckdb" "${BUILD}/extension/substrait/substrait.duckdb_extension"
-"${BUILD}/duckdb" -c "SELECT version() AS duckdb, extension_name, loaded FROM duckdb_extensions() WHERE extension_name = 'substrait'"
+EXTENSION="${BUILD}/extension/substrait/substrait.duckdb_extension"
+echo "==> done: $(ls -la "${EXTENSION}")"
+echo "==> loading it into python-duckdb (the check environment)"
+pixi run -e check python - "${EXTENSION}" <<'EOF'
+import sys
+
+import duckdb
+
+con = duckdb.connect(config={"allow_unsigned_extensions": "true"})
+con.execute(f"LOAD '{sys.argv[1]}'")
+(version,) = con.execute("SELECT version()").fetchone()
+(reader,) = con.execute(
+    "SELECT extension_version FROM duckdb_extensions() WHERE extension_name = 'substrait' AND loaded"
+).fetchone()
+(functions,) = con.execute("SELECT count(*) FROM duckdb_functions() WHERE function_name = 'from_substrait'").fetchone()
+if functions != 1:
+    sys.exit("from_substrait is not registered")
+print(f"loaded into DuckDB {version}: Substrait reader {reader}, from_substrait registered")
+EOF

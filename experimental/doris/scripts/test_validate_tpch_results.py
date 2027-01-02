@@ -2,11 +2,35 @@
 
 import argparse
 import decimal
+import re
 import tempfile
 import unittest
 from pathlib import Path
 
-from validate_tpch_results import Result, Summary, Tolerance, Verdict, cmd_validate, compare, scalars_match
+from validate_tpch_results import (
+    FFI_DISABLED_OPTIMIZERS,
+    Result,
+    Summary,
+    Tolerance,
+    Verdict,
+    cmd_validate,
+    compare,
+    scalars_match,
+)
+
+REPO = Path(__file__).resolve().parents[3]
+
+
+class DisabledOptimizersTest(unittest.TestCase):
+    def test_cpu_differential_disables_what_the_ffi_disables(self):
+        ffi = (REPO / "src/sirius_ffi.cpp").read_text()
+        bring_up = ffi[ffi.index("void bring_up(") : ffi.index("Context::Context()")]
+        disabled = set(re.findall(r"disabled\.insert\(duckdb::OptimizerType::(\w+)\)", bring_up))
+        self.assertIn("unsupported_optimizers", bring_up)
+        unsupported = (REPO / "src/planner/unsupported_optimizers.hpp").read_text()
+        disabled |= set(re.findall(r"duckdb::OptimizerType::(\w+)", unsupported))
+        # DuckDB's disabled_optimizers names are the lowercased OptimizerType values.
+        self.assertEqual(set(FFI_DISABLED_OPTIMIZERS.split(",")), {name.lower() for name in disabled})
 
 
 class ValidatorTest(unittest.TestCase):

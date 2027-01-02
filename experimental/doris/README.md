@@ -29,7 +29,7 @@ Doris FE (official 4.1.4 binary)          sirius-doris-be (this crate)
 | `src/` | the backend: `node.rs`, `backend_service.rs`, `params.rs`, `file_schema.rs`, `result_*.rs`, `fragment_executor.rs`, `engine.rs` |
 | `src/bin/dump-fragments.rs` | pretty-print a captured dispatch payload (`--summary`, `--translate` per fragment, `--stitch` as one plan) |
 | `conf/fe.conf`, `sql/` | FE config, global session defaults, TPC-H views over `local()`, the 22 queries (`sql/tpch`), probes for plan-level semantic gaps (`sql/gaps`) |
-| `scripts/` | `fetch-fe.sh` (official tarball → `.doris-fe/fe`), `fe.sh`, `be.sh`, `run-tpch.sh`; `build-duckdb-substrait.sh`, `validate_tpch_results.py`, `cpu-diff.sh` (the DuckDB baseline and CPU differential, below) |
+| `scripts/` | `fetch-fe.sh` (official tarball → `.doris-fe/fe`), `fe.sh`, `be.sh`, `run-tpch.sh`; `build-duckdb-substrait.sh` with `duckdb-substrait/` (Sirius's Substrait reader as a DuckDB extension), `validate_tpch_results.py`, `cpu-diff.sh` (the DuckDB baseline and CPU differential, below) |
 | `tests/fixtures/tpch/`, `tests/fixtures/gaps/` | captured FE→BE dispatches for all 22 TPC-H queries and for the `sql/gaps` probes (`INDEX.md` has the shapes and coverage) |
 | `tests/snapshots/` | the reviewed translation of every captured query (stitched node tree + `substrait-explain` text, or the refusal); `tests/corpus.rs` diffs against these |
 | `tests/expected/tpch-sf1/`, `tests/expected/gaps-sf1/` | the queries' results on the SF1 dataset, computed by DuckDB from the same parquet files (`INDEX.md` has the row counts); what `run-tpch.sh` and the CPU differential validate against |
@@ -74,19 +74,19 @@ git diff tests/snapshots/
 
 ## CPU differential of the translator (no GPU)
 
-The plans the translator produces can be executed without the engine: DuckDB's substrait
-consumer turns the bytes into a DuckDB plan, and DuckDB runs it on the CPU.
-This helper pins the pre-v2 reader at `a7e045b` separately from Sirius's v2 submodule,
-matching the DuckDB 1.5.5 Python client in the `check` environment. It checks translator
-output against that consumer, not the v2 reader embedded in Sirius.
+The plans the translator produces can be executed without the engine: the Substrait reader
+Sirius embeds (the commit the repo-root `substrait` submodule pins) turns the bytes into a
+DuckDB plan, and DuckDB runs it on the CPU. `scripts/build-duckdb-substrait.sh` builds the
+same reader sources as a loadable extension (`scripts/duckdb-substrait/`, which adds
+`from_substrait`) for the `check` environment's python-duckdb.
 `scripts/cpu-diff.sh` stitches every captured dispatch into one plan,
 runs it that way with the optimizer rules the FFI disables, and validates the rows against
 `tests/expected/tpch-sf1` (22/22 pass):
 
 ```bash
-pixi run -e check duckdb-substrait-build      # once, ~3 min: DuckDB v1.5.5 + substrait extension
-                                              # under .duckdb-substrait/; matches python-duckdb
-                                              # in the `check` environment
+pixi run -e check duckdb-substrait-build      # once, and after a DuckDB or reader update:
+                                              # DuckDB + the reader as an extension under
+                                              # .duckdb-substrait/
 pixi run -e check tpch-cpu-diff               # or: bash scripts/cpu-diff.sh [--data DIR] [--queries 1,6]
 ls log/cpu-diff/q01/                          # result.tsv, duckdb-plan.txt (the optimized logical plan)
 ```
