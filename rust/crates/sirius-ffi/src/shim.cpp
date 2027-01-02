@@ -2,9 +2,41 @@
 
 #include "sirius-ffi/src/bridge.rs.h"  // ObjectStoreConfigArgs (cxx-generated shared struct)
 
+#include <chrono>
+#include <limits>
 #include <utility>
 
 namespace sirius::ffi {
+namespace {
+std::chrono::steady_clock::time_point native_deadline(std::int64_t ns) noexcept
+{
+  using clock = std::chrono::steady_clock;
+  if (ns == std::numeric_limits<std::int64_t>::max()) return clock::time_point::max();
+  return clock::time_point(
+    std::chrono::duration_cast<clock::duration>(std::chrono::nanoseconds(ns)));
+}
+}  // namespace
+
+std::unique_ptr<SharedAttempt> make_shared_attempt(const FragmentFactory& factory,
+                                                   std::uint64_t hi,
+                                                   std::uint64_t lo,
+                                                   std::uint64_t attempt,
+                                                   std::int64_t deadline_ns)
+{
+  return factory.shared_attempt({hi, lo, attempt}, native_deadline(deadline_ns));
+}
+
+std::int64_t steady_now_ns() noexcept
+{
+  return std::chrono::duration_cast<std::chrono::nanoseconds>(
+           std::chrono::steady_clock::now().time_since_epoch())
+    .count();
+}
+
+void tighten_shared_deadline(const SharedAttempt& attempt, std::int64_t deadline_ns) noexcept
+{
+  attempt.tighten_deadline(native_deadline(deadline_ns));
+}
 
 std::shared_ptr<ObjectStoreConfig> make_object_store_config(const ObjectStoreConfigArgs& args)
 {

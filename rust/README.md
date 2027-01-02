@@ -97,7 +97,7 @@ use sirius_ffi::SiriusContext;
 `SiriusContext::fragment()` returns a `Fragment`, the binding of `sirius::ffi::Fragment`: one
 plan fragment of a multi-fragment query, with declared input and output streams, `relay_from`
 between fragments and an Arrow result. A fragment keeps its engine alive and can be moved to
-another thread. Each fragment owns a connection. Builds serialize with other builds and
+another thread. Each fragment owns a connection. Independent builds serialize with each other and
 direct Substrait calls. Execution uses the runtime's configured query limit.
 
 After closing every input, call `run()` or submit asynchronously. The thread that owns the
@@ -127,6 +127,23 @@ The raw C++ bridge is available through
 `ObjectStoreConfigArgs` and its factories. StarRocks and Doris use this crate.
 This API remains supported without deprecation warnings while the public C API
 adds execution support.
+
+### Shared admission
+
+Use a single `Arc<SharedAttempt>` for a local query attempt. Call `admit()` once
+on a dedicated blocking path. On another thread, obtain a fragment from the attempt,
+publish its `ExecutionControl` and call `prepare_shared()`. Only `BuildState::Built` permits
+submission. Read the control version before preparing. On pending maintenance, call
+`wait_for_change` with that version and retry. Admission and the end of maintenance
+both wake this wait. There is no implicit timeout.
+
+A successful `submit_parked()` accepts the execution even if admission is pending.
+Give the unique fragment to a waiter. The scheduler reads the control version and tries
+to activate. If admission or a route is pending, it waits on the observed version and
+rechecks. A route notification alone cannot activate the fragment. Use the typed
+`wait()` result for success or failure. Finish the attempt once all its fragments
+have been joined or dropped. The host owns membership and cancellation policy.
+See [shared admission through the FFI](../docs/super-sirius/streaming-fragments.md#shared-admission-through-the-ffi).
 
 ## Building and testing
 

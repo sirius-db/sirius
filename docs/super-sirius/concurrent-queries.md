@@ -37,7 +37,7 @@ contract. Multiple connections to one DatabaseInstance use the shared runtime de
 
 ## Sharing one admission across local fragments
 
-A C++ host can explicitly reserve one slot per query attempt on one runtime.
+A C++ or Rust host can explicitly reserve one slot per query attempt on one runtime.
 The first request follows the same FIFO rules as an ordinary query. Only a handle issued by
 its live owner can authorize more planning or execution on that slot. The runtime rejects
 duplicate queued or active keys. Reusing a key after release cannot revive an old handle.
