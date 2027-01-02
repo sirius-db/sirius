@@ -17,7 +17,7 @@ use sirius_sys::handles::plan as native;
 /// # Ok::<(), sirius::PlanError>(())
 /// ```
 #[derive(Debug, Clone)]
-pub struct Plan(BuilderPlan);
+pub struct Plan(pub(crate) BuilderPlan);
 
 impl From<BuilderPlan> for Plan {
     fn from(plan: BuilderPlan) -> Self {
@@ -26,6 +26,42 @@ impl From<BuilderPlan> for Plan {
 }
 
 impl Plan {
+    /// Prepare this plan on an engine using default source checks.
+    /// The prepared plan retains this plan independently of the caller.
+    ///
+    /// # Errors
+    ///
+    /// Returns the preparation errors described by [`crate::Context::prepare`].
+    ///
+    /// # Panics
+    ///
+    /// Panics on a native factory contract violation; see [`crate::Context::prepare`].
+    pub fn prepare(
+        &self,
+        context: &mut crate::Context,
+        bindings: crate::Bindings,
+    ) -> Result<crate::PreparedPlan, crate::ExecutionError> {
+        context.prepare(self, bindings)
+    }
+
+    /// Prepare this plan with explicit source-check options.
+    ///
+    /// # Errors
+    ///
+    /// Returns the preparation errors described by [`crate::Context::prepare_with`].
+    ///
+    /// # Panics
+    ///
+    /// Panics on a native factory contract violation; see [`crate::Context::prepare_with`].
+    pub fn prepare_with(
+        &self,
+        context: &mut crate::Context,
+        bindings: crate::Bindings,
+        options: crate::PrepareOptions,
+    ) -> Result<crate::PreparedPlan, crate::ExecutionError> {
+        context.prepare_with(self, bindings, options)
+    }
+
     /// Import a serialized Substrait protobuf as an owned plan.
     ///
     /// The input is borrowed only during translation. Importing a plan does not

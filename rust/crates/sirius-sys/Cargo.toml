@@ -16,6 +16,9 @@ default = ["substrait-import"]
 # Owning import wrapper for consumers of the complete library.
 substrait-import = []
 
+# Owning execution handles and zero-copy host Arrow result import.
+execution = ["dep:arrow-array", "dep:arrow-schema"]
+
 # Link a bundled `libsirius.a` instead of `libsirius.so`; the C++ runtime is
 # linked separately. Point SIRIUS_BUILD_DIR at the build tree with that archive.
 static = []
@@ -31,6 +34,10 @@ unsafe_op_in_unsafe_fn = "deny"
 
 [lints.clippy]
 undocumented_unsafe_blocks = "deny"
+
+[dependencies]
+arrow-array = { version = "60.1", features = ["ffi"], optional = true }
+arrow-schema = { version = "60", optional = true }
 
 [build-dependencies]
 bindgen = { version = "=0.73.2", optional = true, default-features = false, features = ["runtime"] }

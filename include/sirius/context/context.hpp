@@ -24,14 +24,13 @@ namespace sirius {
  * engine. Releasing the last engine owner shuts down the engine on the releasing thread.
  *
  * Only one active Sirius engine is supported per process, including engines
- * managed by other Sirius integrations. Callers must ensure engine lifetimes do not
- * overlap. Before creating another engine, destroy the Context and all of its
- * PreparedPlan, Execution, and BatchReader objects that still own their handles,
- * including readers at end of output. Release any Arrow streams transferred by
- * BatchReader::release() as well. Exported RecordBatch objects and Arrow arrays
- * own independent host memory.
- * Multiple configurations may exist independently of the active context.
- * Destruction does not reset all process-wide settings: changing
+ * managed by other Sirius integrations. Overlapping creation is rejected with
+ * ErrorCode::context_initialization, including during initialization and teardown. Before creating
+ * another engine, destroy the Context and all of its PreparedPlan, Execution, and BatchReader
+ * objects that still own their handles, including readers at end of output. Release any Arrow
+ * streams transferred by BatchReader::release() as well. Exported RecordBatch objects and Arrow
+ * arrays own independent host memory. Multiple configurations may exist independently of the active
+ * context. Destruction does not reset all process-wide settings: changing
  * `sirius.executor.downgrade.copy_chunk_bytes` after a successful creation is unsupported.
  * Spill-compression defaults are process-wide and persist after destruction or
  * failed creation; the next initialization replaces them from its configuration.

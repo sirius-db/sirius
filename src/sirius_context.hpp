@@ -481,6 +481,12 @@ class SiriusBeginWindowFailureException : public ExecutorException {
 
 /// \brief Manages the lifetime of the sirius_context within a DuckDB ClientContext.
 class SiriusContext : public ClientContextState {
+ private:
+  struct ProcessRuntimeLease;
+  // First member, destroyed last: exclude other engines until all runtime members
+  // have been destroyed, including when the final owner is a public API child.
+  std::unique_ptr<ProcessRuntimeLease> process_runtime_lease_;
+
  public:
   struct transparent_execution_stats {
     uint64_t successful_rebinds = 0;
@@ -607,6 +613,7 @@ class SiriusContext : public ClientContextState {
                                             RebindQueryInfo current_rebind) final;
 
   /// \brief Initialize the Sirius context with the given configuration.
+  /// Rejects overlap with another engine, including initialization and teardown.
   void initialize(const sirius::parsed_sirius_config& config);
 
   /// \brief Initialize the Sirius context with the user's configuration: it is resolved against

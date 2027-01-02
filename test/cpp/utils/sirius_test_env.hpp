@@ -50,9 +50,9 @@ std::unique_ptr<duckdb::DuckDB> open_sirius_db(char const* path,
  * All tests in the "shared" phase get connections to this DuckDB instance, avoiding
  * the overhead of repeated SiriusContext creation/destruction.
  *
- * For tests tagged [isolated_context] or [integration] that need their own SiriusContext,
- * the environment is temporarily paused (DuckDB destroyed) via a Catch2
- * listener, then resumed after the isolated test completes.
+ * For tests tagged [isolated_context], the Catch2 listener pauses every shared
+ * environment (DuckDB destroyed), including when the test also has [integration]
+ * or [shared_context] tags. A later shared test resumes the environment it needs.
  */
 class shared_test_env {
  public:

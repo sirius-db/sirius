@@ -14,11 +14,14 @@
 
 #include <sirius/context/config_builder.hpp>
 #include <sirius/context/context.hpp>
+#include <sirius/ffi.hpp>
 #include <unistd.h>
 #include <yaml-cpp/yaml.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <barrier>
 #include <cstddef>
 #include <filesystem>
 #include <fstream>
@@ -106,6 +109,49 @@ TEST_CASE("public context can be recreated", "[public_context][isolated_context]
     INFO("error code: " << (context ? -1 : static_cast<int>(context.error().code)));
     REQUIRE(context.has_value());
   }
+  check_default_allocators();
+}
+
+TEST_CASE("public context rejects concurrent engines across entry points",
+          "[public_context][isolated_context]")
+{
+  auto config = sirius::ContextConfigBuilder{}.build();
+  REQUIRE(config);
+  using result = decltype(sirius::Context::create(*config));
+  std::array<std::optional<result>, 2> results;
+  std::barrier start{3};
+  std::array<std::thread, 2> threads;
+  for (std::size_t i = 0; i < threads.size(); ++i) {
+    threads[i] = std::thread([&, i] {
+      start.arrive_and_wait();
+      results[i].emplace(sirius::Context::create(*config));
+    });
+  }
+  start.arrive_and_wait();
+  for (auto& thread : threads) {
+    thread.join();
+  }
+  REQUIRE(results[0]);
+  REQUIRE(results[1]);
+  CHECK(static_cast<int>(results[0]->has_value()) + static_cast<int>(results[1]->has_value()) == 1);
+  for (auto const& outcome : results) {
+    if (!outcome->has_value()) {
+      CHECK(outcome->error().code == sirius::ErrorCode::context_initialization);
+      CHECK(outcome->error().message.find("Another Sirius engine") != std::string::npos);
+    }
+  }
+  // The older C++/Rust bridge must obey the same exclusion as the public C API.
+  CHECK_THROWS_WITH(sirius::ffi::make_context(),
+                    "Another Sirius engine is already active or initializing");
+  results = {};
+  {
+    auto legacy = sirius::ffi::make_context();
+    REQUIRE(legacy);
+    auto public_context = sirius::Context::create(*config);
+    REQUIRE_FALSE(public_context);
+    CHECK(public_context.error().code == sirius::ErrorCode::context_initialization);
+  }
+  REQUIRE(sirius::Context::create(*config));
   check_default_allocators();
 }
 
@@ -544,8 +590,17 @@ TEST_CASE("public start executes a prepared Parquet scan and filters",
     ArrowArray array{};
     REQUIRE(stream.get_next(&stream, &array) == 0);
     REQUIRE(array.release);
+    context->reset();
+    ArrowArray end{};
+    REQUIRE(stream.get_next(&stream, &end) == 0);
+    CHECK(end.release == nullptr);
+    // A transferred stream at EOF is still the engine's owner.
+    auto rejected = sirius::Context::create(*config);
+    REQUIRE_FALSE(rejected);
+    CHECK(rejected.error().code == sirius::ErrorCode::context_initialization);
     owner.reset();
     CHECK(stream.release == nullptr);
+    REQUIRE(sirius::Context::create(*config));
     CHECK(array.length > 0);
     array.release(&array);
   }
