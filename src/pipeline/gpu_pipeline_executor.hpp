@@ -29,7 +29,14 @@
 #include <cucascade/memory/stream_pool.hpp>
 
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <future>
+#include <list>
 #include <memory>
+#include <mutex>
+#include <optional>
+#include <stop_token>
 #include <thread>
 
 namespace sirius::op {
@@ -51,6 +58,23 @@ class task_creator;
 }
 
 namespace pipeline {
+
+// Owned only by a parked scan. A lock can become spillable without freeing
+// bytes or signalling the reservation manager.
+class scan_downgrade {
+ public:
+  using clock = std::chrono::steady_clock;
+  bool settled(clock::time_point now);
+  bool request_if_due(parallel::downgrade_executor& executor,
+                      cucascade::memory::memory_space& space,
+                      size_t bytes,
+                      std::stop_token stop,
+                      clock::time_point now);
+
+ private:
+  std::shared_ptr<std::future<size_t>> pending_;
+  clock::time_point next_{};
+};
 
 struct executor_metrics {
   size_t tasks_executed{0};
@@ -108,6 +132,8 @@ class gpu_pipeline_executor : public sirius::parallel::itask_executor {
    * @param task_creator Pointer to the task creator
    */
   void set_task_creator(creator::task_creator* task_creator);
+  void validate_query_empty(query_id_t query) override;
+  void discard_query_tasks(query_id_t query) override;
 
   /**
    * @brief Check if the internal task queue is empty.
@@ -175,6 +201,50 @@ class gpu_pipeline_executor : public sirius::parallel::itask_executor {
     std::make_shared<sirius::event::query_event_publisher>()};
   sirius::creator::task_creator* _task_creator{nullptr};
   std::atomic<size_t> _tasks_executed{0};
+  // Only the scheduling timer sleeps. A queued task owns its original
+  // lifecycle lease, never a pool slot, stream or reservation.
+  using ticket = gpu_pipeline_task_local_state::admission_ticket;
+  struct wake_admission {
+    gpu_pipeline_executor* owner;
+    void operator()() const noexcept;
+  };
+  struct pending_scan {
+    query_id_t query;
+    std::shared_ptr<completion_handler> completion;
+    std::stop_token stop;
+    size_t bytes;
+    bool join_input;
+    std::shared_ptr<ticket const> order;
+    exec::query_lifecycle_registry::memory_wait_guard activity;
+    std::stop_callback<wake_admission> cancel;
+    std::unique_ptr<parallel::itask> task;
+    scan_downgrade spill{};
+    uint32_t reparks{};
+    std::chrono::steady_clock::time_point retry_after{};
+  };
+  struct admitted_handoff {
+    uint64_t handoff_id{};
+    size_t bytes{};
+    exec::queue_priority priority{};
+    std::chrono::steady_clock::time_point expires{};
+    uint32_t remaining_yields{4};
+  };
+  void fail_unsubmitted(pending_scan const& entry);
+  void admission_loop(std::stop_token stop);
+  void on_stopped() override;
+  bool yield_to_older_scan(gpu_pipeline_task_local_state const& local);
+  bool yield_non_paimon_scan_to_handoff(gpu_pipeline_task& task, size_t bytes_needs);
+  void retire_admitted_handoff(ticket const& t) noexcept;
+  std::mutex _release_mutex;
+  std::condition_variable_any _released;
+  std::atomic<uint64_t> _release_epoch{};
+  std::atomic<bool> _waiting_for_release{};
+  uint64_t _next_ticket{};
+  uint64_t _next_handoff_id{};
+  std::weak_ptr<ticket const> _oldest;
+  std::optional<admitted_handoff> _admitted_handoff;
+  std::list<std::unique_ptr<pending_scan>> _pending;
+  std::jthread _admission_thread;
 };
 
 }  // namespace pipeline

@@ -23,6 +23,7 @@
 #include "memory/multiple_blocks_allocation_accessor.hpp"
 #include "memory/sirius_memory_reservation_manager.hpp"
 #include "op/sirius_physical_operator.hpp"
+#include "pipeline/gpu_pipeline_executor.hpp"
 #include "pipeline/repository_wiring.hpp"
 #include "pipeline/sirius_pipeline.hpp"
 #include "utils/test_physical_operator.hpp"
@@ -37,6 +38,7 @@
 #include <cucascade/data/data_batch.hpp>
 #include <cucascade/data/data_repository.hpp>
 #include <cucascade/data/data_repository_manager.hpp>
+#include <cucascade/memory/memory_reservation.hpp>
 #include <cucascade/memory/reservation_manager_configurator.hpp>
 
 // cudf / rmm
@@ -671,6 +673,64 @@ TEST_CASE("request_free_memory returns future that resolves to bytes freed", "[d
   REQUIRE(freed > 0);
   REQUIRE(get_batch_tier(*batch) == cucascade::memory::Tier::HOST);
 
+  executor.stop();
+}
+
+TEST_CASE("Paimon retries a zero-byte downgrade after the only victim unlocks",
+          "[downgrade_executor][paimon_append_downgrade]")
+{
+  auto manager = make_test_memory_manager();
+  auto* space  = get_gpu_space(*manager);
+  REQUIRE(space);
+  sirius::exec::query_lifecycle_registry lifecycle;
+  lifecycle.open_query(kTestQueryId);
+  sirius::data::data_repository_manager_registry registry;
+  auto& repos     = *registry.create_for_query(kTestQueryId);
+  auto repo       = std::make_unique<cucascade::shared_data_repository>();
+  auto batch      = make_gpu_batch(*space, 1 << 18);
+  auto const size = get_batch_size(*batch);
+  REQUIRE(size > 0);
+  REQUIRE(space->get_max_memory() > size);
+  auto const bytes = space->get_max_memory() - size / 2;
+  repo->add_data_batch(batch);
+  repos.add_new_repository(1, "out", std::move(repo));
+  auto executor = make_test_executor(lifecycle, registry, space, *manager);
+  executor.start();
+
+  using retry = sirius::pipeline::scan_downgrade;
+  retry spill;
+  auto const now = retry::clock::now();
+  // Only advance the retry clock explicitly. The service and reservation
+  // manager are real. A bounded wall clock guards the test itself.
+  auto settle = [&](auto instant) {
+    auto const deadline = retry::clock::now() + 5s;
+    while (!spill.settled(instant)) {
+      REQUIRE(retry::clock::now() < deadline);
+      std::this_thread::sleep_for(1ms);
+    }
+  };
+  {
+    auto lock = batch->to_read_only();
+    REQUIRE_FALSE(space->make_reservation_or_null(bytes));
+    REQUIRE(spill.request_if_due(executor, *space, bytes, {}, now));
+    REQUIRE_FALSE(spill.request_if_due(executor, *space, bytes, {}, now + 1s));
+    settle(now);
+    REQUIRE(lock.get_memory_space()->get_tier() == cucascade::memory::Tier::GPU);
+    REQUIRE_FALSE(spill.request_if_due(executor, *space, bytes, {}, now + 249ms));
+  }
+  // Unlocking changes eligibility, not occupancy. No intervening free
+  // supplies a grant or a notification.
+  REQUIRE_FALSE(space->make_reservation_or_null(bytes));
+  std::stop_source cancelled;
+  cancelled.request_stop();
+  REQUIRE_FALSE(spill.request_if_due(executor, *space, bytes, cancelled.get_token(), now + 250ms));
+  REQUIRE(spill.request_if_due(executor, *space, bytes, {}, now + 250ms));
+  settle(now + 250ms);
+  REQUIRE(get_batch_tier(*batch) == cucascade::memory::Tier::HOST);
+  auto full = space->make_reservation_or_null(bytes);
+  REQUIRE(full);
+  REQUIRE(full->size() == bytes);
+  full.reset();
   executor.stop();
 }
 

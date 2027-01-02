@@ -221,6 +221,14 @@ class unit_coalescer final : public scan::batch_coalescer {
   }
 };
 }  // namespace
+
+scan_info const* scan_payload(scan_info const& input) noexcept
+{
+  auto* leaf = &input;
+  while (auto const* wrapper = dynamic_cast<unit_split const*>(leaf))
+    leaf = wrapper->input.get();
+  return leaf;
+}
 struct composite_scan_driver::impl : std::enable_shared_from_this<impl> {
   std::shared_ptr<scan_owner const> owner;
   std::shared_ptr<scan::split_validator const> validator;

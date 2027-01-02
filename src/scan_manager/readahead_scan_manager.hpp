@@ -328,6 +328,9 @@ class readahead_scan_manager : public std::enable_shared_from_this<readahead_sca
   uint64_t _query_token = 0;
 
   std::stop_source _stop_source;
+  std::mutex _idle_mutex;
+  std::condition_variable_any _idle_cv;
+  std::atomic<std::uint64_t> _idle_epoch{0};
   std::jthread _prefetch_worker;
 
   struct prefetch_work_queue {
@@ -410,8 +413,12 @@ class readahead_scan_manager : public std::enable_shared_from_this<readahead_sca
   std::atomic<bool> _prefetching_started{false};
   std::atomic<size_t> _cursor{0};
 
+  void notify_work_available() noexcept;
+
   /// Fill speculative capacity; abandon a candidate after bounded eviction attempts.
-  void worker_loop(const std::stop_token& st);
+  friend struct readahead_idle_test;
+  void start_with_idle_wait(prefetch_strategy strategy, std::chrono::milliseconds idle_wait);
+  void worker_loop(const std::stop_token& st, std::chrono::milliseconds idle_wait);
 
   prefetch_strategy _strategy{prefetch_strategy::eager};
 };

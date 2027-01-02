@@ -220,7 +220,7 @@ void task_scheduler::stop()
     gpu_exec->stop();
     gpu_exec->drain_leftover_tasks();
   }
-  _task_queue.drain();
+  parallel::drain_stopped_tasks(_task_queue, _query_lifecycle);
 }
 
 void task_scheduler::set_task_creator(sirius::creator::task_creator& task_creator)

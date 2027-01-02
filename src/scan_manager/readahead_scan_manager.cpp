@@ -109,6 +109,12 @@ void readahead_scan_manager::on_task_queue_empty(event::event_id_t, event::times
 
 void readahead_scan_manager::start(prefetch_strategy strategy)
 {
+  start_with_idle_wait(strategy, std::chrono::milliseconds{10});
+}
+
+void readahead_scan_manager::start_with_idle_wait(prefetch_strategy strategy,
+                                                  std::chrono::milliseconds idle_wait)
+{
   // A backend that publishes a zero budget has opted out; running a worker that
   // can never issue anything would just be a thread parked on a condvar.
   if (_budget == 0) { return; }
@@ -120,7 +126,8 @@ void readahead_scan_manager::start(prefetch_strategy strategy)
   if (is_running() || _stop_source.stop_requested()) { return; }
   _strategy = strategy;
   _prefetch_worker =
-    std::jthread([this](const std::stop_token& st) { worker_loop(st); }, _stop_source.get_token());
+    std::jthread([this, idle_wait](const std::stop_token& st) { worker_loop(st, idle_wait); },
+                 _stop_source.get_token());
   // Only now start draining the event-publisher mailbox: the hooks below arm
   // prefetching, and there must be a worker for them to arm.
   event::query_event_subscriber::start();
@@ -209,6 +216,7 @@ void readahead_scan_manager::register_scan_task(std::shared_ptr<op::scan::scan_i
   auto op_index        = _operator_id_to_queue_index.at(operator_id);
   auto& prefetch_queue = _ordered_work_queues.at(op_index);
   prefetch_queue->push(task);
+  notify_work_available();
   if (_physical_counters && _physical_counters->track_units) {
     try {
       if (auto const* parquet = dynamic_cast<op::scan::parquet_split_info const*>(task.get())) {
@@ -229,6 +237,16 @@ void readahead_scan_manager::mark_operator_closed(std::size_t operator_id)
   auto op_index        = _operator_id_to_queue_index.at(operator_id);
   auto& prefetch_queue = _ordered_work_queues.at(op_index);
   prefetch_queue->close();
+  notify_work_available();
+}
+
+void readahead_scan_manager::notify_work_available() noexcept
+{
+  {
+    std::lock_guard lock(_idle_mutex);
+    _idle_epoch.fetch_add(1, std::memory_order_relaxed);
+  }
+  _idle_cv.notify_all();
 }
 
 void readahead_scan_manager::update_scan_state(std::size_t,
@@ -369,13 +387,12 @@ void readahead_scan_manager::on_prefetch_complete(split_key const& split,
                       task ? task->get_scan_stage() : cucascade::io::cache::scan_stage::disposed));
 }
 
-void readahead_scan_manager::worker_loop(const std::stop_token& st)
+void readahead_scan_manager::worker_loop(const std::stop_token& st,
+                                         std::chrono::milliseconds idle_wait)
 {
   // Bounds how long a stop can go unnoticed if it races the wait; a stop that
   // lands while parked here wakes the gate directly.
   constexpr auto k_slot_wait = std::chrono::milliseconds{100};
-  // Back-off when the order has nothing to prefetch right now.
-  constexpr auto k_idle_wait = std::chrono::milliseconds{10};
 
   enum class issue_result { issued, finished, memory_pressure };
   auto try_issue =
@@ -487,14 +504,19 @@ void readahead_scan_manager::worker_loop(const std::stop_token& st)
     }
 
     bool const delayed_retry = bool(retry);
+    auto const idle_epoch    = _idle_epoch.load(std::memory_order_acquire);
     auto candidate = delayed_retry ? std::exchange(retry, {}) : get_next_prefetching_candidate();
     if (!candidate) {
       // Nothing to read ahead of yet.  Hand the slot straight back rather than
       // sit on it -- budget held by an idle worker is budget the rest of the
-      // order cannot use.
-      _counters.idle_polls.fetch_add(1, std::memory_order_relaxed);
+      // order cannot use.  Wake immediately on stop, split registration, or
+      // operator close so short scans never pay a 10 ms teardown sleep.
       _gatekeeper.release();
-      std::this_thread::sleep_for(k_idle_wait);
+      std::unique_lock lock(_idle_mutex);
+      _counters.idle_polls.fetch_add(1, std::memory_order_release);
+      _idle_cv.wait_for(lock, st, idle_wait, [this, idle_epoch] {
+        return _idle_epoch.load(std::memory_order_relaxed) != idle_epoch;
+      });
       continue;
     }
 
@@ -508,9 +530,10 @@ void readahead_scan_manager::worker_loop(const std::stop_token& st)
         _counters.record(prefetch_outcome_kind::skipped_memory_pressure);
       } else {
         retry = std::move(candidate);
-        // No IO capacity is held during backoff. Like idle polling, stop latency
-        // is bounded by 10 ms; cancellation is checked before acquiring again.
-        std::this_thread::sleep_for(k_idle_wait);
+        // No IO capacity is held during backoff. Interrupt immediately if
+        // teardown requests a stop before the 10 ms retry window elapses.
+        std::unique_lock lock(_idle_mutex);
+        _idle_cv.wait_for(lock, st, idle_wait, [] { return false; });
       }
     }
   }
