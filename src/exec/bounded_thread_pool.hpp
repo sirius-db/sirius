@@ -98,7 +98,7 @@ class bounded_thread_pool {
                                const std::string& name                         = "btp",
                                std::vector<int> cpu_ids                        = {},
                                sirius::exec::invocable<void()> per_thread_init = nullptr)
-    : capacity_(capacity)
+    : capacity_(capacity), workers_(capacity)
   {
     threads_.reserve(capacity);
 
@@ -122,7 +122,7 @@ class bounded_thread_pool {
             }
             latch_ptr->count_down();
           }
-          work_loop();
+          work_loop(workers_[i]);
         });
         if (!name.empty()) {
           std::ignore =
@@ -206,7 +206,12 @@ class bounded_thread_pool {
       stop_requested_ = true;
       interrupted_    = true;
       cv_capacity_.notify_all();
-      cv_work_.notify_all();
+      // Include a worker that a dispatcher has popped but has yet to notify.
+      idle_ = nullptr;
+      for (auto& w : workers_) {
+        w.waiting = false;
+        w.ready.notify_one();
+      }
     }
     for (auto& t : threads_) {
       if (t.joinable()) { t.join(); }
@@ -226,6 +231,7 @@ class bounded_thread_pool {
                 std::optional<sirius::query_id_t> query = std::nullopt)
   {
     if (not s) { return; }
+    worker* next;
     {
       std::lock_guard lock(mu_);
       auto& item = work_queue_.emplace_back();
@@ -234,8 +240,14 @@ class bounded_thread_pool {
       item.query       = query;
       item.reservation = std::move(s);
       item.fn          = std::move(fn);
+      next             = idle_;
+      if (next) {
+        idle_         = next->previous;
+        next->waiting = false;
+      }
     }
-    cv_work_.notify_one();
+    // Worker storage is fixed for the pool's lifetime. Let the worker take mu_ as it wakes.
+    if (next) { next->ready.notify_one(); }
   }
 
   /// Dispose of queued callables only. Manager-held/running work is covered by its work lease;
@@ -261,6 +273,8 @@ class bounded_thread_pool {
   }
 
  private:
+  friend struct bounded_thread_pool_test_access;
+
   /// Query identity is queue metadata only. Idle reservations carry no query or work claim.
   struct work_item {
     // Reverse member destruction retires captures before returning execution capacity.
@@ -280,14 +294,28 @@ class bounded_thread_pool {
     cv_idle_.notify_all();
   }
 
-  void work_loop()
+  // Keep the work queue FIFO. For a chain of short tasks, wake the most recently idle
+  // worker first so each handoff can reuse a warm thread. All links are protected by mu_.
+  struct worker {
+    std::condition_variable ready;
+    worker* previous = nullptr;
+    bool waiting     = false;
+  };
+
+  void work_loop(worker& self)
   {
     while (true) {
       slot reservation;
       sirius::exec::invocable<void()> fn;
       {
         std::unique_lock lock(mu_);
-        cv_work_.wait(lock, [&] { return !work_queue_.empty() || stop_requested_; });
+        // Another worker may take the work, or cancellation may remove it, before we wake.
+        while (work_queue_.empty() && !stop_requested_) {
+          self.previous = idle_;
+          self.waiting  = true;
+          idle_         = &self;
+          self.ready.wait(lock, [&] { return !self.waiting; });
+        }
         if (stop_requested_ && work_queue_.empty()) { break; }
         reservation = std::move(work_queue_.front().reservation);
         fn          = std::move(work_queue_.front().fn);
@@ -310,7 +338,6 @@ class bounded_thread_pool {
   std::mutex mu_;
   std::condition_variable cv_capacity_;  // reserve() waits here when at capacity
   std::condition_variable cv_idle_;      // wait_all() waits here
-  std::condition_variable cv_work_;      // worker threads wait here for work
 
   int active_{0};
   const int capacity_;
@@ -320,6 +347,8 @@ class bounded_thread_pool {
   /// std::list, not std::queue: discard_queued(query_id) removes one query's items from the
   /// middle without disturbing the ordering of everyone else's.
   std::list<work_item> work_queue_;
+  std::vector<worker> workers_;
+  worker* idle_{nullptr};
   std::vector<std::thread> threads_;
 };
 
