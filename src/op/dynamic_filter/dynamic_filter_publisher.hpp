@@ -92,19 +92,33 @@ class dynamic_filter_publication_session final {
                               dynamic_filter_publication_policy policy);
 
   /**
-   * @brief Starts accumulating against @p inventory. Call on an untracked thread (the task
-   * creator).
+   * @brief Starts accumulating against @p inventory on an untracked Task Creator thread.
    *
-   * Selects the active keys, sizes their shared geometry, requires working peer DMA between every
-   * pair of replica GPUs, and allocates zeroed per-GPU partial arrays under per-GPU leases. When it
-   * returns false, the session behaves exactly as with accumulation disabled. Transitions the
-   * session OPEN -> COLLECTING.
+   * Selects active keys from @p inventory, sizes their shared
+   * @c detail::accumulated_bloom_geometry, requires working peer DMA between every pair of replica
+   * GPUs, and allocates zeroed per-GPU partial arrays under per-GPU Memory Reservations. When this
+   * returns @c false, @c dynamic_filter_publication_session behaves as if accumulation were
+   * disabled. Transitions the session @c OPEN -> @c COLLECTING.
    *
-   * @return true iff accumulation started; false when there is no inventory, no active key, a zero
-   * or over-cap geometry, no peer DMA, a refused lease, a recoverable failure, or the session is
-   * not open. The reason is counted.
+   * @param[in] inventory Owned @c complete_build_inventory certified by @c build_arrival_ledger
+   * @return @c true iff accumulation started; @c false when there is no active key, a zero or
+   *         over-cap geometry, no peer DMA, a refused lease, a recoverable failure, or the session
+   *         is not @c OPEN. The reason is counted in @c dynamic_filter_stats.
    */
-  [[nodiscard]] bool try_begin_accumulation(std::optional<complete_build_inventory> inventory);
+  [[nodiscard]] bool try_begin_accumulation(complete_build_inventory inventory);
+
+  /**
+   * @brief Records a pre-claim build-input certification decline on an @c OPEN multi-partition
+   *        @c dynamic_filter_publication_session without claiming publication.
+   *
+   * Calls @c seal_plan, increments the @c dynamic_filter_stats counter mapped from @p reason by
+   * @c record_certification_decline, and leaves the session @c OPEN so any permitted whole-build
+   * path remains available. Does nothing when the session is not @c OPEN, input is closed, or
+   * multi-partition accumulation is disabled.
+   *
+   * @param[in] reason Specific @c build_input_decline_reason reported by @c certify_build_input
+   */
+  void record_certification_decline(build_input_decline_reason reason) noexcept;
 
   /**
    * @brief Whether accumulation has started, whatever its outcome.

@@ -394,8 +394,9 @@ struct accumulating_join {
     for (auto const& b : batches) {
       ledger.record(*b);
     }
-    REQUIRE(
-      session->try_begin_accumulation(ledger.certify({.repository_batches = batches.size()})));
+    auto certified = ledger.certify({.repository_batches = batches.size()});
+    REQUIRE(certified.is_certified());
+    REQUIRE(session->try_begin_accumulation(std::move(certified).take_inventory()));
     if (close_first) {
       session->finalize_input();
       return;

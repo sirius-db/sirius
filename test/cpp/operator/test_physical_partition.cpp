@@ -46,11 +46,13 @@
 
 #include <array>
 #include <atomic>
+#include <barrier>
 #include <cstddef>
 #include <cstdint>
 #include <future>
 #include <numeric>
 #include <stdexcept>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -517,7 +519,11 @@ class observed_build_repository final : public cucascade::shared_data_repository
   [[nodiscard]] bool undecided() const
   {
     auto const counters = stats.snapshot();
-    return counters.accumulations_started == 0 && counters.accumulations_skipped_inventory == 0;
+    return counters.accumulations_started == 0 && counters.accumulations_skipped_inventory == 0 &&
+           counters.accumulations_declined_pipeline_barrier == 0 &&
+           counters.accumulations_declined_port_directive == 0 &&
+           counters.accumulations_declined_unreadable_arrival == 0 &&
+           counters.accumulations_declined_compressed_arrival == 0;
   }
 
   dynamic_filter_stats const& stats;
@@ -595,6 +601,23 @@ struct partition_accumulation_fixture {
 
   void contribute(operator_data const& input) { execute(*tree.build_partition, input); }
 };
+
+void install_partition_deferral(sirius_physical_partition& partition, std::string pin_name)
+{
+  sirius::op::test_physical_operator scan{
+    SiriusPhysicalOperatorType::ORDER_BY, duckdb::vector<sirius::logical_type>{}, 0};
+  auto const pin    = std::make_shared<sirius::late_mat::pin_entry_handle>(std::move(pin_name), 1);
+  auto const origin = [&pin](std::uint32_t position) {
+    return sirius::late_mat::column_origin{
+      .handle = pin, .column_pos = position, .generation = pin->generation()};
+  };
+  std::vector<cudf::data_type> const schema{cudf::data_type{cudf::type_id::INT32},
+                                            cudf::data_type{cudf::type_id::INT32}};
+  auto pair =
+    sirius::late_mat::make_defer_pair(schema, {0, 1}, schema, {0, 1}, {origin(0), origin(1)});
+  REQUIRE(pair.valid());
+  REQUIRE(sirius::planner::install_deferral(scan, partition, std::move(pair)));
+}
 
 struct sizing_source : sirius_physical_operator {
  public:
@@ -816,6 +839,10 @@ TEST_CASE("a push after certification fails, and is harmless once the ledger is 
     REQUIRE(counters.accumulations_started == 0);
     REQUIRE(counters.publication_attempts == 0);
     REQUIRE(counters.accumulations_skipped_inventory == 0);
+    REQUIRE(counters.accumulations_declined_pipeline_barrier == 0);
+    REQUIRE(counters.accumulations_declined_port_directive == 0);
+    REQUIRE(counters.accumulations_declined_unreadable_arrival == 0);
+    REQUIRE(counters.accumulations_declined_compressed_arrival == 0);
     REQUIRE(counters.accumulations_skipped_admission == 0);
     REQUIRE(counters.keys_considered == 0);
     REQUIRE(counters.keys_skipped_bloom_unsupported == 0);
@@ -838,27 +865,24 @@ TEST_CASE("build PARTITION declines inputs it cannot account for",
     fixture.contribute(pipelineable_operator_data({first, nullptr}));
     REQUIRE(fixture.stats.snapshot().accumulations_skipped_inventory == 1);
   }
-  SECTION("a task input whose deferred columns are not yet materialized")
+  SECTION("a task input whose deferred columns are not yet materialized declines before claim")
   {
-    // A late-materialization directive on the PARTITION's port: the task input still carries
-    // placeholders for deferred columns, so its keys cannot be accounted for.
-    sirius::op::test_physical_operator scan{
-      SiriusPhysicalOperatorType::ORDER_BY, duckdb::vector<sirius::logical_type>{}, 0};
-    auto const pin    = std::make_shared<sirius::late_mat::pin_entry_handle>("accumulation_pin", 1);
-    auto const origin = [&pin](std::uint32_t position) {
-      return sirius::late_mat::column_origin{
-        .handle = pin, .column_pos = position, .generation = pin->generation()};
-    };
-    std::vector<cudf::data_type> const schema{cudf::data_type{cudf::type_id::INT32},
-                                              cudf::data_type{cudf::type_id::INT32}};
-    auto pair =
-      sirius::late_mat::make_defer_pair(schema, {0, 1}, schema, {0, 1}, {origin(0), origin(1)});
-    REQUIRE(pair.valid());
-    REQUIRE(
-      sirius::planner::install_deferral(scan, *fixture.tree.build_partition, std::move(pair)));
+    // A late-materialization directive on the PARTITION's port declines before the first input
+    // claim and without waiting for an unfinished source.
+    fixture.producer->finished.store(false);
+    install_partition_deferral(*fixture.tree.build_partition, "accumulation_pin");
     REQUIRE_FALSE(fixture.tree.build_partition->port_directive().empty());
     REQUIRE(fixture.tree.build_partition->get_next_task_input_data());
+    sirius::test::accumulation::require_single_decline_counter(
+      fixture.stats.snapshot(), build_input_decline_reason::PORT_DIRECTIVE);
+    fixture.contribute(pipelineable_operator_data({first}));
+    REQUIRE(fixture.stats.snapshot().accumulation_completed_contributions == 0);
+  }
+  SECTION("a port directive installed after claim still declines at execution time")
+  {
+    REQUIRE(fixture.tree.build_partition->get_next_task_input_data());
     REQUIRE(fixture.stats.snapshot().accumulations_started == 1);
+    install_partition_deferral(*fixture.tree.build_partition, "late_pin");
     fixture.contribute(pipelineable_operator_data({first}));
     REQUIRE(fixture.stats.snapshot().accumulations_skipped_inventory == 1);
     REQUIRE(fixture.stats.snapshot().accumulation_completed_contributions == 0);
@@ -1094,7 +1118,8 @@ TEST_CASE("a non-FULL build input never accumulates and never blocks",
   fixture.push({1, 3});
   auto input = fixture.tree.build_partition->get_next_task_input_data();
   REQUIRE(input);
-  REQUIRE(fixture.stats.snapshot().accumulations_skipped_inventory == 1);
+  REQUIRE(fixture.stats.snapshot().accumulations_declined_pipeline_barrier == 1);
+  REQUIRE(fixture.stats.snapshot().accumulations_skipped_inventory == 0);
   REQUIRE(fixture.stats.snapshot().accumulations_started == 0);
   fixture.contribute(*input);
   REQUIRE(fixture.stats.snapshot().accumulation_completed_contributions == 0);
@@ -1130,6 +1155,314 @@ TEST_CASE("a FULL build input is certified only after its source pipeline finish
     auto const counters = fixture.stats.snapshot();
     REQUIRE(counters.publication_attempts == 0);
     REQUIRE(counters.accumulations_skipped_inventory == 0);
+    REQUIRE(counters.accumulations_declined_pipeline_barrier == 0);
+    REQUIRE(counters.accumulations_declined_port_directive == 0);
+    REQUIRE(counters.accumulations_declined_unreadable_arrival == 0);
+    REQUIRE(counters.accumulations_declined_compressed_arrival == 0);
+  }
+}
+
+TEST_CASE(
+  "build PARTITION certification matches shared port matrix, arrival faults, and concurrency",
+  "[physical_partition][dynamic_filter][multi_partition]")
+{
+  using sirius::test::accumulation::require_single_decline_counter;
+
+  SECTION(
+    "missing source pipeline, repository mismatch, and empty repository decline for inventory")
+  {
+    SECTION("missing source pipeline declines for input_shape")
+    {
+      partition_accumulation_fixture fixture;
+      fixture.push({1, 3});
+      fixture.tree.build_partition->get_port("default")->src_pipeline.reset();
+      REQUIRE(fixture.tree.build_partition->get_next_task_input_data());
+      require_single_decline_counter(fixture.stats.snapshot(),
+                                     build_input_decline_reason::INPUT_SHAPE);
+      fixture.tree.join->cancel_dynamic_filter_publication();
+    }
+    SECTION("repository batch unseen by arrival ledger declines for incomplete_inventory")
+    {
+      partition_accumulation_fixture fixture;
+      fixture.push({1, 3});
+      auto extra = make_numeric_batch<std::int32_t>(*fixture.gpu, {7, 9}, cudf::type_id::INT32);
+      default_stream().sync();
+      fixture.repository.add_data_batch(extra);
+      REQUIRE(fixture.tree.build_partition->get_next_task_input_data());
+      require_single_decline_counter(fixture.stats.snapshot(),
+                                     build_input_decline_reason::INCOMPLETE_INVENTORY);
+      fixture.tree.join->cancel_dynamic_filter_publication();
+    }
+    SECTION("finished empty repository declines for incomplete_inventory")
+    {
+      partition_accumulation_fixture fixture;
+      REQUIRE_FALSE(fixture.tree.build_partition->get_next_task_input_data());
+      require_single_decline_counter(fixture.stats.snapshot(),
+                                     build_input_decline_reason::INCOMPLETE_INVENTORY);
+      fixture.tree.join->cancel_dynamic_filter_publication();
+    }
+  }
+
+  SECTION("repeated pending polls include intervening arrivals once source completes")
+  {
+    partition_accumulation_fixture fixture;
+    fixture.producer->finished.store(false);
+    fixture.push({1, 3});
+    REQUIRE_FALSE(fixture.tree.build_partition->get_next_task_input_data());
+    REQUIRE_FALSE(fixture.tree.build_partition->get_next_task_input_data());
+    REQUIRE(fixture.repository.undecided());
+    REQUIRE(fixture.repository.total_size() == 1);
+
+    fixture.push({7, 9});
+    fixture.producer->finished.store(true);
+    auto input = fixture.tree.build_partition->get_next_task_input_data();
+    REQUIRE(input);
+    auto const snap = fixture.stats.snapshot();
+    REQUIRE(snap.accumulations_started == 1);
+    REQUIRE(snap.accumulation_expected_contributions == 2);
+    fixture.tree.join->cancel_dynamic_filter_publication();
+  }
+
+  SECTION("conflicting reasons resolve in priority order")
+  {
+    SECTION("PIPELINE + missing source + directive -> pipeline_barrier")
+    {
+      partition_accumulation_fixture fixture{{.barrier = MemoryBarrierType::PIPELINE}};
+      fixture.producer->finished.store(false);
+      fixture.tree.build_partition->get_port("default")->src_pipeline.reset();
+      install_partition_deferral(*fixture.tree.build_partition, "conflict_pin");
+      fixture.push({1, 3});
+      REQUIRE(fixture.tree.build_partition->get_next_task_input_data());
+      require_single_decline_counter(fixture.stats.snapshot(),
+                                     build_input_decline_reason::PIPELINE_BARRIER);
+      fixture.tree.join->cancel_dynamic_filter_publication();
+    }
+
+    SECTION("PARTIAL + directive -> input_shape")
+    {
+      partition_accumulation_fixture fixture{{.barrier = MemoryBarrierType::PARTIAL}};
+      fixture.producer->finished.store(false);
+      install_partition_deferral(*fixture.tree.build_partition, "partial_pin");
+      fixture.push({1, 3});
+      REQUIRE(fixture.tree.build_partition->get_next_task_input_data());
+      require_single_decline_counter(fixture.stats.snapshot(),
+                                     build_input_decline_reason::INPUT_SHAPE);
+      fixture.tree.join->cancel_dynamic_filter_publication();
+    }
+  }
+
+  SECTION("contended, HOST, and compressed arrivals decline with dedicated counters")
+  {
+    SECTION("contended arrival declines with unreadable_arrival without blocking")
+    {
+      partition_accumulation_fixture fixture;
+      auto const locked =
+        make_numeric_batch<std::int32_t>(*fixture.gpu, {1, 3}, cudf::type_id::INT32);
+      default_stream().sync();
+      sirius::test::accumulation::require_nonblocking_arrival(
+        *locked, [&] { fixture.tree.build_partition->push_data_batch("default", locked); });
+      auto input = fixture.tree.build_partition->get_next_task_input_data();
+      REQUIRE(input);
+      require_single_decline_counter(fixture.stats.snapshot(),
+                                     build_input_decline_reason::UNREADABLE_ARRIVAL);
+      fixture.contribute(*input);
+      fixture.tree.join->cancel_dynamic_filter_publication();
+    }
+
+    SECTION("ordinary HOST arrival declines with unreadable_arrival")
+    {
+      partition_accumulation_fixture fixture;
+      auto const spilled =
+        make_numeric_batch<std::int32_t>(*fixture.gpu, {1, 3}, cudf::type_id::INT32);
+      default_stream().sync();
+      auto const stream = fixture.gpu->acquire_stream();
+      {
+        auto writable = spilled->to_mutable();
+        writable.convert_to<cucascade::host_data_representation>(
+          sirius::converter_registry::get(), fixture.host, stream);
+      }
+      stream.sync();
+      fixture.tree.build_partition->push_data_batch("default", spilled);
+      REQUIRE(fixture.tree.build_partition->get_next_task_input_data());
+      require_single_decline_counter(fixture.stats.snapshot(),
+                                     build_input_decline_reason::UNREADABLE_ARRIVAL);
+      fixture.tree.join->cancel_dynamic_filter_publication();
+    }
+
+    SECTION("compressed HOST arrival declines with compressed_arrival")
+    {
+      partition_accumulation_fixture fixture;
+      std::vector<std::int32_t> vals(4096);
+      std::iota(vals.begin(), vals.end(), 1);
+      auto const compressed =
+        make_numeric_batch<std::int32_t>(*fixture.gpu, vals, cudf::type_id::INT32);
+      default_stream().sync();
+      auto const stream = fixture.gpu->acquire_stream();
+      {
+        auto writable = compressed->to_mutable();
+        writable.convert_to<sirius::compressed_host_representation>(
+          sirius::converter_registry::get(), fixture.host, stream);
+      }
+      stream.sync();
+      fixture.tree.build_partition->push_data_batch("default", compressed);
+      REQUIRE(fixture.tree.build_partition->get_next_task_input_data());
+      require_single_decline_counter(fixture.stats.snapshot(),
+                                     build_input_decline_reason::COMPRESSED_ARRIVAL);
+      fixture.tree.join->cancel_dynamic_filter_publication();
+    }
+
+    SECTION("downgrade AFTER recording still certifies")
+    {
+      partition_accumulation_fixture fixture;
+      auto const batch  = fixture.push({1, 3, 5, 7});
+      auto const stream = fixture.gpu->acquire_stream();
+      {
+        auto writable = batch->to_mutable();
+        writable.convert_to<cucascade::host_data_representation>(
+          sirius::converter_registry::get(), fixture.host, stream);
+      }
+      stream.sync();
+      REQUIRE(fixture.tree.build_partition->get_next_task_input_data());
+      REQUIRE(fixture.stats.snapshot().accumulations_started == 1);
+      REQUIRE(fixture.stats.snapshot().accumulations_declined_unreadable_arrival == 0);
+      fixture.tree.join->cancel_dynamic_filter_publication();
+    }
+  }
+
+  SECTION("concurrent get_next_task_input_data polls start accumulation at most once")
+  {
+    partition_accumulation_fixture fixture;
+    fixture.push({1, 3});
+    fixture.push({5, 7});
+    fixture.push({9, 11});
+    constexpr int num_threads = 6;
+    std::barrier start_gate(num_threads);
+    std::vector<std::thread> threads;
+    for (int t = 0; t < num_threads; ++t) {
+      threads.emplace_back([&] {
+        start_gate.arrive_and_wait();
+        (void)fixture.tree.build_partition->get_next_task_input_data();
+      });
+    }
+    for (auto& t : threads) {
+      t.join();
+    }
+    auto const snap = fixture.stats.snapshot();
+    REQUIRE(snap.accumulations_started == 1);
+    REQUIRE(snap.publication_attempts == 1);
+    REQUIRE(snap.accumulations_skipped_inventory == 0);
+    fixture.tree.join->cancel_dynamic_filter_publication();
+  }
+
+  SECTION("a declined accumulation still preserves whole-build fallback")
+  {
+    partition_accumulation_fixture fixture{{.barrier = MemoryBarrierType::PIPELINE}};
+    fixture.producer->finished.store(false);
+    auto const batch = fixture.push({1, 3, 7, 9});
+    REQUIRE(fixture.tree.build_partition->get_next_task_input_data());
+    require_single_decline_counter(fixture.stats.snapshot(),
+                                   build_input_decline_reason::PIPELINE_BARRIER);
+    REQUIRE_FALSE(fixture.channel->snapshot().terminal());
+
+    // Whole-build delivery on the join can still publish because the decline left the session OPEN.
+    std::array<cucascade::shared_data_repository, 2> join_input;
+    std::size_t idx = 0;
+    for (auto const name : {"build", "default"}) {
+      auto port  = std::make_unique<sirius_physical_operator::port>();
+      port->type = MemoryBarrierType::FULL;
+      port->repo = &join_input[idx++];
+      fixture.tree.join->add_port(name, std::move(port));
+    }
+    fixture.tree.join->set_build_arrives_whole(true);
+    fixture.tree.join->push_data_batch_partitioned("build", batch, 0);
+    REQUIRE(fixture.channel->snapshot().terminal());
+    REQUIRE_FALSE(fixture.channel->snapshot().empty());
+    REQUIRE(fixture.stats.snapshot().publications_finished == 1);
+  }
+
+  SECTION("a declined accumulation still preserves MARK build observations")
+  {
+    rmm::cuda_set_device_raii dev{rmm::cuda_device_id{0}};
+    auto manager = initialize_memory_manager(1, {});
+    auto* gpu    = manager->get_memory_space(Tier::GPU, 0);
+    auto* host   = manager->get_memory_spaces_for_tier(Tier::HOST).front();
+    dynamic_filter_stats stats;
+    auto channel   = std::make_shared<sirius_dynamic_filter_set>();
+    auto producer  = std::make_shared<controllable_pipeline>(false);
+    auto const i32 = cudf::data_type{cudf::type_id::INT32};
+    auto tree      = make_partitioned_join(
+      {.join_type   = duckdb::JoinType::MARK,
+            .filter_plan = {{{.build_key_ordinal = 0, .storage_type = i32}},
+                            {{channel, dynamic_filter_route_class::scan, false, {{0, 0, i32}}}},
+                            {{*gpu, *host}},
+                            {.enable_multi_partition = true, .max_bloom_bytes_per_gpu = 64 * mib}},
+            .stats       = &stats});
+    tree.join->operator_id            = 1;
+    tree.build_partition->operator_id = 2;
+    tree.probe_partition->operator_id = 3;
+    auto finished                     = std::make_shared<controllable_pipeline>(true);
+    cucascade::shared_data_repository join_build_repo;
+    cucascade::shared_data_repository join_probe_repo;
+    auto build_port          = std::make_unique<sirius_physical_operator::port>();
+    build_port->type         = MemoryBarrierType::PARTIAL;
+    build_port->repo         = &join_build_repo;
+    build_port->src_pipeline = finished;
+    tree.join->add_port("build", std::move(build_port));
+    auto probe_port          = std::make_unique<sirius_physical_operator::port>();
+    probe_port->type         = MemoryBarrierType::PARTIAL;
+    probe_port->repo         = &join_probe_repo;
+    probe_port->src_pipeline = finished;
+    tree.join->add_port("default", std::move(probe_port));
+
+    constexpr std::uint64_t build_bytes = 8 * sirius::config::DEFAULT_MAX_BUILD_HASH_TABLE_BYTES;
+    auto const strategy                 = tree.join->get_partition_strategy(
+      {build_bytes, true, true, build_bytes, 1000, 1000, build_bytes});
+    REQUIRE(strategy.num_partitions >= 2);
+    tree.join->set_placement(std::make_shared<const partition_placement>(strategy.placement));
+    tree.build_partition->set_fixed_layout(
+      sirius::test::operator_utils::fixed_hash_layout(strategy.num_partitions));
+    tree.join->note_build_observer_attached();
+
+    cucascade::shared_data_repository part_repo;
+    auto part_port          = std::make_unique<sirius_physical_operator::port>();
+    part_port->type         = MemoryBarrierType::PIPELINE;
+    part_port->repo         = &part_repo;
+    part_port->src_pipeline = producer;
+    tree.build_partition->add_port("default", std::move(part_port));
+
+    // Push a build batch containing a NULL key; PIPELINE barrier declines certification.
+    auto build_batch = make_numeric_batch_with_nulls<std::int32_t>(
+      *gpu, {2, 5}, {true, false}, cudf::type_id::INT32);
+    default_stream().sync();
+    tree.build_partition->push_data_batch("default", build_batch);
+    auto part_input = tree.build_partition->get_next_task_input_data();
+    REQUIRE(part_input);
+    require_single_decline_counter(stats.snapshot(), build_input_decline_reason::PIPELINE_BARRIER);
+
+    // Executing PARTITION after decline must still observe the build batch for MARK semantics.
+    auto const stream = gpu->acquire_stream();
+    (void)tree.build_partition->execute(*part_input, stream);
+    stream.sync();
+
+    // Execute MARK join on an empty build partition against probe key {4}: because the observer
+    // recorded that the join-wide build is nonempty and contains a NULL key, the mark must be NULL
+    // (not FALSE).
+    auto probe_batch = make_numeric_batch<std::int32_t>(*gpu, {4}, cudf::type_id::INT32);
+    default_stream().sync();
+    join_probe_repo.add_data_batch(probe_batch, 0);
+    auto join_input = tree.join->get_next_task_input_data();
+    REQUIRE(join_input);
+    auto out = tree.join->execute(*join_input, stream);
+    stream.sync();
+    auto const* out_data = dynamic_cast<pipelineable_operator_data const*>(out.get());
+    REQUIRE(out_data != nullptr);
+    REQUIRE(out_data->get_data_batches().size() == 1);
+    auto const ro = out_data->get_data_batches().front()->to_read_only();
+    auto const tv = sirius::get_cudf_table_view(ro);
+    REQUIRE(tv.num_rows() == 1);
+    // Mark column is the last column; row 0 must be NULL (null_count == 1).
+    REQUIRE(tv.column(tv.num_columns() - 1).null_count() == 1);
+    tree.join->cancel_dynamic_filter_publication();
   }
 }
 
