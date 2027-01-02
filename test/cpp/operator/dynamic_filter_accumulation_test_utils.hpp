@@ -50,6 +50,7 @@
 #include <cucascade/memory/reservation_aware_resource_adaptor.hpp>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -59,37 +60,15 @@
 #include <mutex>
 #include <numeric>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <thread>
 #include <utility>
 #include <vector>
 
-namespace sirius::op::detail {
-
-/**
- * @brief Exercises the private HOST path and workspace observations from tests
- */
-struct accumulated_bloom_test_access {
-  using workspace_observation = accumulated_bloom_builder::workspace_observation;
-
-  static auto finish(accumulated_bloom_builder& builder,
-                     rmm::cuda_device_id root,
-                     ::cuda::stream_ref stream,
-                     ::cuda::mr::device_resource_ref mr,
-                     bool force_host,
-                     workspace_observation* observation = nullptr)
-  {
-    if (!force_host && observation == nullptr) { return builder.finish(root, stream, mr); }
-    return builder.finish_impl(root, stream, mr, force_host, observation);
-  }
-};
-
-}  // namespace sirius::op::detail
-
 namespace sirius::test::accumulation {
 
-using batch_ptr      = std::shared_ptr<cucascade::data_batch>;
-using builder_access = sirius::op::detail::accumulated_bloom_test_access;
+using batch_ptr = std::shared_ptr<cucascade::data_batch>;
 
 inline constexpr std::size_t mib = std::size_t{1} << 20;
 
@@ -178,6 +157,12 @@ void wait_until(Predicate done, std::chrono::milliseconds timeout = std::chrono:
 }
 
 /**
+ * @brief Island ids that put every GPU in an island of its own, as on a machine without peer
+ * access; pass the first `n` to `make_builder` or `accumulated_bloom_builder::try_create`.
+ */
+inline constexpr std::array<std::uint8_t, 8> separate_gpus{0, 1, 2, 3, 4, 5, 6, 7};
+
+/**
  * @brief Number of visible GPUs.
  */
 [[nodiscard]] inline int visible_gpus()
@@ -233,16 +218,21 @@ void wait_until(Predicate done, std::chrono::milliseconds timeout = std::chrono:
 }
 
 /**
- * @brief Merge scratch the publication root allocates for @p sources contributing non-root GPUs;
- * mirrors `accumulated_bloom_builder::finish` in `src/cuda/sirius_dynamic_bloom_filter.cu`.
+ * @brief Exact merge scratch the publication root allocates under chunk-striped `unite` when it
+ * leads an island of @p island_members GPUs with @p sources contributing non-root GPUs.
  */
-[[nodiscard]] inline std::size_t merge_scratch_bytes(
+[[nodiscard]] inline std::size_t root_merge_scratch_bytes(
   sirius::op::detail::accumulated_bloom_geometry const& geometry,
-  std::size_t keys    = 2,
-  std::size_t sources = 1)
+  std::size_t keys           = 2,
+  std::size_t island_members = 2,
+  std::size_t sources        = 1)
 {
-  return std::min<std::size_t>(2, keys * geometry.chunks_per_key()) * sources *
-         geometry.chunk_bytes;
+  auto const total_chunks = keys * geometry.chunks_per_key();
+  auto const owned_chunks = (total_chunks + island_members - 1) / island_members;
+  // `unite` sizes a scratch slot by the largest actual chunk, which a one-chunk array caps below
+  // the alignment-rounded `chunk_bytes`.
+  auto const slot_bytes = std::min(geometry.raw_bytes, geometry.chunk_bytes);
+  return std::min<std::size_t>(2, owned_chunks) * sources * slot_bytes;
 }
 
 /**
@@ -657,16 +647,19 @@ inline bool publish_behind_gates(fixture const& owner,
 
 /**
  * @brief Builds a diagnostic accumulator using the fixture's two integer columns.
+ *
+ * @param islands One island id per fixture GPU, dividing the real islands; empty keeps them
  */
 inline sirius::op::detail::accumulated_bloom_builder make_builder(
   fixture const& owner,
   sirius::op::detail::accumulated_bloom_geometry geometry,
-  std::size_t keys = 2)
+  std::size_t keys                      = 2,
+  std::span<std::uint8_t const> islands = {})
 {
   using builder = sirius::op::detail::accumulated_bloom_builder;
   std::vector<builder::key> active{{0, cudf::data_type{cudf::type_id::INT32}}};
   if (keys == 2) { active.push_back({1, cudf::data_type{cudf::type_id::INT64}}); }
-  auto result = builder::try_create(std::move(active), geometry, owner.spaces);
+  auto result = builder::try_create(std::move(active), geometry, owner.spaces, islands);
   REQUIRE(result);
   return std::move(*result);
 }
