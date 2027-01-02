@@ -255,6 +255,53 @@ check of every value. It writes `summary.md` with GB/s per phase next to raw NIX
 | `broadcast` | every row to every worker | |
 | `gather` | every row to one worker | With `ordered`, each batch travels under the position of the task output it came from |
 
+Routing runs in the producer GPU task under its memory reservation. Hash and range already
+produce owned pieces. Gather, broadcast and single-worker routing reuse a whole owned table or
+copy a borrowed or sliced table once, even for self delivery. All broadcast destinations share
+the result. A view keeps only the input reader backing its columns. The producing thread
+finishes GPU reads and releases borrowed views before a retry can move to another thread.
+
+**Reader ownership.** Preparation and forwarding require a dense list of batch handles.
+Idle diagnostics may skip null slots and retain the original indices. Each prepared slot
+owns a reader directly until a view or forwarded output shares it. A forwarding operation
+may reorder or omit batches. Sharing one slot does not pin the others.
+
+The task prepares its current input even when it resumes in the middle of a pipeline.
+When sealing an output, borrow its own reader first, then a prepared input reader for the
+same batch object. Row identity can survive replacement during deferred materialization
+and does not identify a lock. Hold a fresh reader for any other batch through stream
+completion, including the exception path.
+
+Two failures before publication have different recovery points.
+
+- **Materializing a borrowed output.** The producer has returned, but the owned checkpoint
+  is incomplete. Projection (including mixed expressions), table scan and window can recompute
+  from their task inputs. Scan and window claim the input before execution. Retrying the
+  task reuses that input without advancing the repository or partition cursor. Extend this
+  list only after verifying that replay cannot repeat a side effect. If a producer may have
+  committed state, such as a LIMIT quota claim, the task fails instead of repeating it.
+- **Routing an output.** The task resumes from the owned checkpoint. Only an immediately
+  preceding reference-only projection that actually returned a borrowed table replays from
+  its input. A MARK join build records its nonempty marker after sending to all destinations,
+  so discarding an unpublished route cannot suppress the marker on retry.
+
+The local attempt runtime accepts owned GPU tables only. Its `try_send_from` entry point
+reserves FIFO capacity for the generation and one production slot before invoking the caller
+inline. On `would_block`, retain the task input and retry with its capacity waiter. Production
+runs under the pipeline reservation. Successful enqueue transfers the output to the inbox and
+returns the production slot before synchronous delivery. Rejection holds the slot through
+destruction of the unadopted output. Inbox byte charges last until downstream adoption or
+physical retirement. The retirement permit lasts as long as the corresponding release work.
+
+**B3 integration contract.** The current SQL sink still uses the static worker transport below.
+The local API bounds one output per call. Connecting it to the scheduler requires admission
+before GPU production and bounded pending output across destinations. Gather needs its target's
+capacity. Broadcast shares one owned batch and records which destinations have accepted it.
+Hash and range must bound the number and bytes of outstanding slices. Before publication a
+production retry may rerun routing. Once any destination accepts a slice, retain the remaining
+owners and their original positions with task-local delivery progress. A delivery retry sends
+only uncommitted destinations and slices. It must never replay an accepted prefix.
+
 Finalizing the sink ends the stream to every worker that may receive it. A batch with no rows is
 neither routed nor sent, so a range exchange needs no boundaries when no worker has rows.
 
