@@ -250,7 +250,16 @@ void streaming_fragment::build()
 
   try {
     auto& sirius_ctx = sirius_context_of(_context);
-    catalog          = catalog_for(_context);
+    // A recursive build could otherwise overwrite the outer source's bindings
+    // before reaching its own planning admission.
+    duckdb::SiriusContext::SharedPlanningScope::reject_reentry(sirius_ctx);
+    // The callback may hand the connection to another thread and wait for it.
+    // Reject that case before even arming erase_declared() for the outer ids.
+    auto state = duckdb::get_sirius_connection_state(_context);
+    if (state && state->shared_planning_active)
+      throw duckdb::InvalidInputException(
+        "Cannot request nested admission during shared fragment planning");
+    catalog = catalog_for(_context);
     // declare() replaces any earlier binding of the id.
     for (const auto& [id, input] : _spec.inputs) {
       catalog->declare(id,
@@ -262,6 +271,10 @@ void streaming_fragment::build()
                                             input.estimated_rows});
     }
 
+    // A binder may itself request maintenance. Mark the shared build before
+    // invoking the host so that such an admission fails instead of waiting on us.
+    std::optional<duckdb::SiriusContext::SharedPlanningScope> shared_plan;
+    if (_spec.admission) shared_plan.emplace(sirius_ctx, _context, *_spec.admission);
     auto bound = _spec.plan_source(_context);
     if (!bound.plan) {
       throw sirius::invalid_input_exception("streaming_fragment: plan source produced no plan");
@@ -271,14 +284,29 @@ void streaming_fragment::build()
     {
       // Shared planning excludes pin changes without draining unrelated execution windows.
       // run() rechecks the epoch for changes between planning and execution.
-      duckdb::SiriusContext::SlotGuard plan_slot(
-        sirius_ctx, _context, sirius::exec::query_admission::access::planning);
+      std::optional<duckdb::SiriusContext::SlotGuard> independent_plan;
+      auto check_planning = [&] {
+        if (sirius_ctx.get_runtime_health() == duckdb::SiriusContext::runtime_health::UNAVAILABLE)
+          sirius_ctx.throw_runtime_unavailable();
+        if (_context.IsInterrupted() || (_spec.admission && _spec.admission->interrupted()))
+          throw duckdb::InterruptException();
+      };
+      if (shared_plan) {
+        // Recheck after binding without queuing behind pending maintenance.
+        check_planning();
+      } else {
+        independent_plan.emplace(sirius_ctx, _context, query_admission::access::planning);
+      }
       _planned_pin_epoch = sirius_ctx.get_scan_manager().pin_registry_epoch();
       sirius::planner::sirius_physical_plan_generator generator(_context);
       // A fragment publishes cuDF batches directly; it has no DuckDB host exporter.
       generator.contract_provenance.host_export_available = false;
-      subtree = generator.create_plan(std::move(bound.plan));
+      // Observe stops before a distributed query is numbered and before start()
+      // can clear the connection's interrupt for the next execution.
+      generator.check_after_lowering = check_planning;
+      subtree                        = generator.create_plan(std::move(bound.plan));
     }
+    shared_plan.reset();
 
     _plan_root = is_result() ? make_result_collector(std::move(subtree), std::move(bound.prepared))
                              : make_streaming_sink(std::move(subtree));
@@ -419,8 +447,12 @@ void streaming_fragment::execute(duckdb::SiriusContext& runtime, std::optional<c
     execute_once(
       _plan_root,
       [&]() -> auto& {
-        return window.emplace(
-          runtime, _context, kFragmentQueryLabel, query_admission::access::query, token);
+        return window.emplace(runtime,
+                              _context,
+                              kFragmentQueryLabel,
+                              query_admission::access::query,
+                              token,
+                              _spec.admission);
       },
       [&](auto& active) -> sirius::sirius_engine& {
         if (runtime.get_scan_manager().pin_registry_epoch() != _planned_pin_epoch) {
