@@ -44,7 +44,8 @@ class exchange_service_channel final : public channel {
   [[nodiscard]] stream_key const& key() const noexcept { return _key; }
 
   /// @throws as exchange_service::send.
-  void send(std::shared_ptr<cucascade::data_batch> batch,
+  using channel::send;
+  void send(std::shared_ptr<cucascade::data_batch>&& batch,
             std::optional<std::uint64_t> sequence = std::nullopt) override;
   /// @throws as exchange_service::close.
   void finish() override;
