@@ -1039,3 +1039,19 @@ TEST_CASE("unconfirmed completion keeps a nested cause in its record and diagnos
   CHECK(std::string(query_lifecycle_registry::with_nested_cause(explicit_prior).prior_error()) ==
         "operator");
 }
+
+TEST_CASE("A rejected final window check never publishes or retires a query",
+          "[query_lifecycle_gate][dynamic_deadline]")
+{
+  query_lifecycle_registry registry;
+  auto id     = make_query_id(815);
+  auto before = registry.completed_count();
+  REQUIRE_FALSE(registry.open_query_if(id, []() noexcept { return false; }));
+  REQUIRE_FALSE(registry.state(id));
+  REQUIRE_FALSE(registry.try_begin_submission(id));
+  CHECK(registry.size() == 0);
+  CHECK(registry.completed_count() == before);
+  registry.open_query(id);
+  CHECK(registry.accepts_work(id));
+  registry.close(id);
+}

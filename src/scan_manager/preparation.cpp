@@ -18,6 +18,8 @@
 
 #include "sirius/exception.hpp"
 
+#include <duckdb/common/exception.hpp>
+
 namespace sirius::scan_manager {
 void preparation_gate::callback_use::activate_under_gate(
   std::shared_ptr<preparation_gate> const& gate) noexcept
@@ -37,11 +39,17 @@ preparation_gate::callback_use::~callback_use()
 }
 void preparation_gate::check_interrupted()
 {
-  if (interrupted && interrupted()) {
+  try {
+    if (!interrupted || !interrupted()) return;
+  } catch (duckdb::InterruptException const&) {
+    // A shared window carries its native stop reason on the interrupt.
     closed = true;
     notify_under_lock();
-    throw query_interrupted();
+    throw;
   }
+  closed = true;
+  notify_under_lock();
+  throw query_interrupted();
 }
 void preparation_failure::validate() const
 {

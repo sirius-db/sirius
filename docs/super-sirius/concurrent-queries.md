@@ -52,8 +52,19 @@ a shared handle to enter a window.
 
 The host chooses the members, the amount of work, the deadline and when to cancel peers.
 It can supply a stop token and a steady-clock deadline on the first admission request.
-Omitting the deadline leaves the attempt without a time limit. The runtime tracks active
-attempts and the number of outstanding guards and windows. It does not keep a fragment
+A host learning an earlier deadline later may supply a runtime-local
+`make_shared_deadline(end)` bound on that same request and call `tighten(earlier)`.
+The effective deadline is the minimum of both limits. It applies in the FIFO, at window
+publication and on running-window interrupt checks. Tightening wakes the FIFO without
+requeueing. An expired idle admission is reclaimed on observation. The host decides
+which arrivals may change this bound. Omitting both limits leaves the attempt untimed.
+
+Withdrawal records a stop even if the FIFO thread is asleep. A later withdrawal cannot
+replace a deadline that has already expired. Continuation and publication both recheck the
+member's own cancellation as well as the attempt. A member withdrawn before the
+attempt expires keeps its cancellation reason even if the owner has already retired.
+Stopping one member leaves live siblings eligible.
+The runtime tracks active attempts and the number of outstanding guards and windows. It does not keep a fragment
 roster, choose a timeout or decide which failure should stop the other fragments.
 A logical slot does not bound the number of windows, GPU bytes or retained results. Existing
 worker limits, memory reservations and spill still apply. This contract does not guarantee

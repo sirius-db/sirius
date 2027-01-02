@@ -275,7 +275,7 @@ void sirius_engine::execute()
   // Create the query with the pipelines. It is owned here, alongside the plan it indexes.
   try {
     completion_handler_->run_startup([&] {
-      if (completion_handler_->interrupted && completion_handler_->interrupted())
+      if (auto const& check = completion_handler_->interrupt_check(); check && check())
         throw duckdb::InterruptException();
       query_ = runtime_.create_query(std::move(new_scheduled),
                                      query_id_,
@@ -304,7 +304,8 @@ void sirius_engine::execute()
   try {
     try {
       runtime_.get_scan_manager().await_query_completion(query_id_, future, [this] {
-        if (completion_handler_->interrupted && completion_handler_->interrupted()) return true;
+        if (auto const& check = completion_handler_->interrupt_check(); check && check())
+          return true;
         if (runtime_.get_runtime_health() == duckdb::SiriusContext::runtime_health::UNAVAILABLE)
           runtime_.throw_runtime_unavailable();
         return false;

@@ -34,6 +34,7 @@
 #include "exchange/exchange_runtime.hpp"
 #include "exchange/exchange_service.hpp"
 #include "exchange/worker_control.hpp"
+#include "exec/shared_interrupt.hpp"
 #include "exec/stream_bind_catalog.hpp"
 #include "exec/thread_util.hpp"
 #include "helper/transaction_utils.hpp"
@@ -980,19 +981,21 @@ SiriusContext::StandaloneQueryScope::StandaloneQueryScope(
   sirius::exec::query_admission::access kind,
   std::optional<sirius::exec::cancel_token> token,
   const std::optional<SharedAdmission>& shared)
-  : ActiveQuery(AdmittedQuery(ctx,
-                              ctx.acquire_query_lifecycle_slot(
-                                &context, kind, token ? &*token : nullptr, shared),
-                              [&context, token, shared]() noexcept {
-                                return context.IsInterrupted() || (token && token->cancelled()) ||
-                                       (shared && shared->interrupted());
-                              })
-                  .open(label, &context))
+  : ActiveQuery(
+      AdmittedQuery(
+        ctx,
+        ctx.acquire_query_lifecycle_slot(&context, kind, token ? &*token : nullptr, shared),
+        [&context, token]() noexcept {
+          return context.IsInterrupted() || (token && token->cancelled());
+        },
+        shared)
+        .open(label, &context, token ? token->get_token() : std::stop_token{}))
 {
 }
 
 SiriusContext::ActiveQuery SiriusContext::AdmittedQuery::open(std::string_view label,
-                                                              ClientContext* host) &&
+                                                              ClientContext* host,
+                                                              std::stop_token member) &&
 {
   if (!permit_) throw std::logic_error("query admission has already been consumed");
   auto permit = std::move(permit_);
@@ -1017,7 +1020,28 @@ SiriusContext::ActiveQuery SiriusContext::AdmittedQuery::open(std::string_view l
     std::make_unique<WindowRegistration>(runtime_, std::move(permit), std::move(interrupted_)),
     false,
     {}};
-  auto& window       = *opening.registration;
+  auto& window = *opening.registration;
+  using stop   = sirius::exec::query_admission::shared_stop;
+  // Only StandaloneQueryScope can supply a shared handle. Under the registry
+  // lock read its native signals directly, never a user-supplied predicate.
+  auto poll = [host, member, handle = shared_]() noexcept {
+    if (!handle) return stop::none;
+    auto reason = handle->stop_reason();
+    if (member.stop_requested() || host->IsInterrupted()) return stop::cancelled;
+    return reason;
+  };
+  if (shared_) {
+    auto& completion       = *window.completion;
+    completion.interrupted = [poll]() noexcept {
+      return poll() != sirius::exec::query_admission::shared_stop::none;
+    };
+    completion.shared_interrupt_check = [poll]() {
+      auto why = poll();
+      if (why != sirius::exec::query_admission::shared_stop::none)
+        throw sirius::exec::shared_interrupt(why);
+      return false;
+    };
+  }
   auto const planned = host ? window.bind_host(*host) : 0;
   char begin_tag[192];
   window.format_tag(begin_tag, "QueryBegin");
@@ -1034,7 +1058,7 @@ SiriusContext::ActiveQuery SiriusContext::AdmittedQuery::open(std::string_view l
     };
     check_health();
     // A permit may have been held or transferred between acquisition and open.
-    if (window.completion->interrupted && window.completion->interrupted())
+    if (auto const& check = window.completion->interrupt_check(); check && check())
       throw InterruptException();
     if (window.binding) {
       try {
@@ -1057,7 +1081,14 @@ SiriusContext::ActiveQuery SiriusContext::AdmittedQuery::open(std::string_view l
     });
     check_health();
     try {
-      runtime_.query_lifecycle_.open_query(window.id);
+      if (shared_ && runtime_.before_shared_publication_for_testing)
+        runtime_.before_shared_publication_for_testing();
+      auto reason = stop::none;
+      if (!runtime_.query_lifecycle_.open_query_if(window.id, [&]() noexcept {
+            reason = poll();
+            return reason == stop::none;
+          }))
+        throw sirius::exec::shared_interrupt(reason);
     } catch (sirius::exec::query_lifecycle_registry::runtime_unavailable_error const&) {
       runtime_.throw_runtime_unavailable();
     }
@@ -2037,7 +2068,7 @@ duckdb::shared_ptr<sirius::planner::query> SiriusContext::create_query(
       : query->get_pipelines().front()->get_operator_params().enable_pinned_zone_map_pruning,
     task_creator_->get_active_gpu_ids(query_id),
     window.completion,
-    [this, interrupted = window.completion->interrupted] {
+    [this, interrupted = window.completion->interrupt_check()] {
       if (get_runtime_health() == runtime_health::UNAVAILABLE) throw_runtime_unavailable();
       return interrupted && interrupted();
     });
@@ -2863,11 +2894,16 @@ sirius::exec::query_admission::permit SiriusContext::acquire_query_lifecycle_slo
   }
   return acquire_window_permit(
     kind,
-    [context, token]() noexcept {
-      return (context && context->IsInterrupted()) || (token && token->cancelled());
+    [context, token, &shared]() {
+      if (context && context->IsInterrupted()) return true;
+      if (!token || !token->cancelled()) return false;
+      if (shared)
+        throw sirius::exec::shared_interrupt(sirius::exec::query_admission::shared_stop::cancelled);
+      return true;
     },
     writer,
-    shared);
+    shared,
+    token ? token->get_token() : std::stop_token{});
 }
 
 SiriusContext::SharedAdmissionOwner SiriusContext::acquire_shared_admission(
@@ -2881,8 +2917,9 @@ SiriusContext::SharedAdmissionOwner SiriusContext::acquire_shared_admission(
     return admission_.acquire_shared(std::move(request), [this] {
       if (get_runtime_health() == runtime_health::UNAVAILABLE) throw_runtime_unavailable();
     });
-  } catch (sirius::exec::query_admission::shared_cancelled const&) {
-    throw InterruptException();
+  } catch (sirius::exec::query_admission::shared_cancelled const& e) {
+    throw sirius::exec::shared_interrupt(e.reason,
+                                         sirius::exec::shared_interrupt::stage::activation);
   }
 }
 
@@ -2890,7 +2927,8 @@ sirius::exec::query_admission::permit SiriusContext::acquire_window_permit(
   sirius::exec::query_admission::access kind,
   const std::function<bool()>& interrupted,
   const sirius::exec::query_admission::permit* writer,
-  const std::optional<SharedAdmission>& shared)
+  const std::optional<SharedAdmission>& shared,
+  std::stop_token member)
 {
   SharedPlanningScope::reject_reentry(*this);
   auto check = [&] {
@@ -2900,9 +2938,9 @@ sirius::exec::query_admission::permit SiriusContext::acquire_window_permit(
   if (shared) {
     if (writer) throw InvalidInputException("Shared execution cannot join a guarded update");
     try {
-      return admission_.continue_shared(*shared, kind, check);
-    } catch (sirius::exec::query_admission::shared_cancelled const&) {
-      throw InterruptException();
+      return admission_.continue_shared(*shared, kind, check, member);
+    } catch (sirius::exec::query_admission::shared_cancelled const& e) {
+      throw sirius::exec::shared_interrupt(e.reason);
     }
   }
   return admission_.acquire(kind, check, writer);
