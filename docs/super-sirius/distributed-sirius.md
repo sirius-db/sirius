@@ -488,8 +488,9 @@ single-process plan already partitions:
 | `DENSE_COUNT_JOIN`, each side `PARTITION → input` | `hash` on the join key, both sides |
 | `MERGE_GROUP_BY → PARTITION → HASH_GROUP_BY` | `hash` on the group keys, between `PARTITION` and `HASH_GROUP_BY` |
 | the same, with `COUNT(DISTINCT)` | `hash` on the group keys, below `HASH_GROUP_BY`: partial distinct sets are LIST columns, which the wire does not carry |
-| `MERGE_AGGREGATE → UNGROUPED_AGGREGATE` | `gather` to worker 0, between them |
+| `MERGE_AGGREGATE → UNGROUPED_AGGREGATE` | `gather` to worker 0, between them; the other workers' merges emit no row |
 | `MERGE_TOP_N → TOP_N` | `gather` to worker 0, between them; a row outside its worker's top N is outside the overall top N |
+| `WINDOW`, above its `PARTITION` or its sort | `hash` on the `PARTITION BY` columns, below that `PARTITION` or `ORDER_BY`; without a `PARTITION BY`, `gather` to worker 0 |
 | `MERGE_SORT → SORT_PARTITION → SORT_SAMPLE → SORT_KEY_SAMPLE → ORDER_BY` | `range` between `SORT_PARTITION` and a distributed `SORT_SAMPLE` |
 | the result | `gather` to worker 0; after a distributed sort, ordered by worker and by `MERGE_SORT`'s positions within a worker |
 
@@ -704,6 +705,8 @@ which every worker reads from the same shared storage, so 4 GPUs are no faster t
   worker.
 - **Remote files:** an S3 table needs at least as many files as there are workers; local files
   split by byte range have no such limit (#2377).
+- **Windows:** each `PARTITION BY` group is whole on one worker, so one large group is not split
+  across workers. A window without a `PARTITION BY` brings every input row to worker 0.
 - **Query start:** every worker must run the same statements in the same order, which is what
   numbers the exchanges' streams. So one connection per process runs distributed queries; another
   connection's distributed query is refused until that one closes. With `max_concurrent_queries`

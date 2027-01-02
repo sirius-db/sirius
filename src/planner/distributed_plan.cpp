@@ -44,6 +44,8 @@
 #include "op/sirius_physical_projection.hpp"
 #include "op/sirius_physical_sort_sample.hpp"
 #include "op/sirius_physical_table_scan.hpp"
+#include "op/sirius_physical_ungrouped_aggregate_merge.hpp"
+#include "op/sirius_physical_window.hpp"
 #include "planner/connector_registry.hpp"
 #include "planner/gpu_admission.hpp"
 #include "planner/substrait_scan_ranges.hpp"
@@ -92,7 +94,7 @@ using T = SiriusPhysicalOperatorType;
 enum class placement {
   spread,   ///< Across workers, each worker holding some.
   ranged,   ///< Across workers, worker i holding the i-th range of a sort order.
-  worker0,  ///< On worker 0; what other workers hold is not part of the result.
+  worker0,  ///< On worker 0; the other workers hold no rows.
 };
 
 /// A join's Bloom filters are sized for its estimated build rows, within these bounds and
@@ -669,10 +671,16 @@ struct rewriter {
       }
 
       case T::MERGE_AGGREGATE: {
-        // MERGE_AGGREGATE → UNGROUPED_AGGREGATE: partial results gathered to worker 0.
-        auto& partial = expect(*node.children[0], T::UNGROUPED_AGGREGATE);
-        if (visit(partial.children[0]) == placement::worker0) { return placement::worker0; }
-        insert(node.children[0], exchange_spec{.routing = exchange_spec::mode::gather}, false);
+        // MERGE_AGGREGATE → UNGROUPED_AGGREGATE: partial results gathered to worker 0. The other
+        // workers' merges emit no row.
+        auto& partial   = expect(*node.children[0], T::UNGROUPED_AGGREGATE);
+        auto const rows = visit(partial.children[0]);
+        if (!describing() && service->worker() != 0) {
+          node.Cast<op::sirius_physical_ungrouped_aggregate_merge>().suppress_result();
+        }
+        if (rows != placement::worker0) {
+          insert(node.children[0], exchange_spec{.routing = exchange_spec::mode::gather}, false);
+        }
         return placement::worker0;
       }
 
@@ -683,6 +691,27 @@ struct rewriter {
         if (visit(partial.children[0]) == placement::worker0) { return placement::worker0; }
         insert(node.children[0], exchange_spec{.routing = exchange_spec::mode::gather}, false);
         return placement::worker0;
+      }
+
+      case T::WINDOW: {
+        // WINDOW → the PARTITION or the sort that groups one process's rows → input. The exchange
+        // goes below that: each PARTITION BY group is then whole on one worker, whose window runs
+        // as in one process. Without a PARTITION BY every row goes to worker 0.
+        auto* grouping = &node.children[0];
+        while ((*grouping)->type != T::PARTITION && (*grouping)->type != T::ORDER_BY) {
+          grouping = &(*grouping)->children.at(0);
+        }
+        auto& input = (*grouping)->children[0];
+        if (visit(input) == placement::worker0) { return placement::worker0; }
+        exchange_spec spec;
+        spec.key_columns = node.Cast<op::sirius_physical_window>().partition_columns();
+        if (spec.key_columns.empty()) {
+          spec.routing = exchange_spec::mode::gather;
+          insert(input, std::move(spec), false);
+          return placement::worker0;
+        }
+        insert(input, std::move(spec), false);
+        return placement::spread;
       }
 
       case T::MERGE_SORT: {

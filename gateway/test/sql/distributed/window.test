@@ -1,0 +1,193 @@
+# name: test/sql/distributed/window.test
+# description: two GPU workers behind the gateway answer window functions as plain DuckDB does
+# group: [distributed]
+
+require-env SIRIUS_TEST_GPU
+
+require sirius_gateway
+
+require quack
+
+require parquet
+
+# Where the Sirius build put its extension, seen from gateway/.
+test-env SIRIUS_EXTENSION_PATH ../sirius-duckdb/build/release/extension/sirius/sirius.duckdb_extension
+
+# Quack's errors mention HTTP, which the runner would otherwise take as a reason to skip the file.
+set ignore_error_messages
+
+# Four files, so that each of the two workers scans its own share.
+statement ok
+COPY (SELECT i AS k, i % 7 AS g, i % 1000 AS d, i * 3 AS v FROM range(0, 50000) t(i)) TO '{TEST_DIR}/distributed_window_fact_0.parquet';
+
+statement ok
+COPY (SELECT i AS k, i % 7 AS g, i % 1000 AS d, i * 3 AS v FROM range(50000, 100000) t(i)) TO '{TEST_DIR}/distributed_window_fact_1.parquet';
+
+statement ok
+COPY (SELECT i AS k, i % 7 AS g, i % 1000 AS d, i * 3 AS v FROM range(100000, 150000) t(i)) TO '{TEST_DIR}/distributed_window_fact_2.parquet';
+
+statement ok
+COPY (SELECT i AS k, i % 7 AS g, i % 1000 AS d, i * 3 AS v FROM range(150000, 200000) t(i)) TO '{TEST_DIR}/distributed_window_fact_3.parquet';
+
+# The runner's own DuckDB reads the same files: its answers are the expected ones.
+statement ok
+CREATE VIEW fact AS FROM read_parquet('{TEST_DIR}/distributed_window_fact_*.parquet');
+
+statement ok
+SET GLOBAL sirius_gateway_duckdb_binary = '{BUILD_DIRECTORY}/duckdb';
+
+statement ok
+SET GLOBAL sirius_gateway_sirius_extension = '{SIRIUS_EXTENSION_PATH}';
+
+statement ok
+SET GLOBAL sirius_gateway_log_dir = '{TEST_DIR}/distributed_window';
+
+# Two workers on GPU 0. A worker does not fall back to the CPU, so an answer is the GPUs' answer.
+query I
+SELECT count(*) FROM sirius_gateway_start(2, gpus := '0,0', quack_base_port := 19930, exchange_base_port := 27930) WHERE state = 'up';
+----
+2
+
+statement ok
+FROM sirius_gateway_run('CREATE VIEW fact AS FROM read_parquet(''{TEST_DIR}/distributed_window_fact_*.parquet'')');
+
+# Each PARTITION BY group is whole on one worker, whichever way the window brings it together.
+query III rowsort whole_partition
+FROM sirius_gateway_run('SELECT k, g, sum(v) OVER (PARTITION BY g) FROM fact WHERE k % 100 = 0');
+----
+
+query III rowsort whole_partition
+SELECT k, g, sum(v) OVER (PARTITION BY g) FROM fact WHERE k % 100 = 0;
+----
+
+query III rowsort ranking
+FROM sirius_gateway_run('SELECT k, rank() OVER (PARTITION BY d ORDER BY v DESC), row_number() OVER (PARTITION BY d ORDER BY v DESC) FROM fact WHERE k % 50 < 2');
+----
+
+query III rowsort ranking
+SELECT k, rank() OVER (PARTITION BY d ORDER BY v DESC), row_number() OVER (PARTITION BY d ORDER BY v DESC) FROM fact WHERE k % 50 < 2;
+----
+
+query II rowsort running
+FROM sirius_gateway_run('SELECT k, sum(v) OVER (PARTITION BY g ORDER BY k ROWS UNBOUNDED PRECEDING) FROM fact WHERE k % 100 = 0');
+----
+
+query II rowsort running
+SELECT k, sum(v) OVER (PARTITION BY g ORDER BY k ROWS UNBOUNDED PRECEDING) FROM fact WHERE k % 100 = 0;
+----
+
+query II rowsort framed
+FROM sirius_gateway_run('SELECT k, sum(v) OVER (PARTITION BY g ORDER BY k ROWS BETWEEN 2 PRECEDING AND 1 FOLLOWING) FROM fact WHERE k % 100 = 0');
+----
+
+query II rowsort framed
+SELECT k, sum(v) OVER (PARTITION BY g ORDER BY k ROWS BETWEEN 2 PRECEDING AND 1 FOLLOWING) FROM fact WHERE k % 100 = 0;
+----
+
+# The default frame takes in the rows tied with the current one.
+query II rowsort ties
+FROM sirius_gateway_run('SELECT k, sum(v) OVER (PARTITION BY g ORDER BY d) FROM fact WHERE k % 20 = 0');
+----
+
+query II rowsort ties
+SELECT k, sum(v) OVER (PARTITION BY g ORDER BY d) FROM fact WHERE k % 20 = 0;
+----
+
+# Without a PARTITION BY worker 0 runs the window.
+query II rowsort rank_all
+FROM sirius_gateway_run('SELECT k, rank() OVER (ORDER BY v) FROM fact WHERE k % 1000 = 0');
+----
+
+query II rowsort rank_all
+SELECT k, rank() OVER (ORDER BY v) FROM fact WHERE k % 1000 = 0;
+----
+
+query II rowsort framed_all
+FROM sirius_gateway_run('SELECT k, sum(v) OVER (ORDER BY k ROWS BETWEEN 2 PRECEDING AND 1 FOLLOWING) FROM fact WHERE k % 100 = 0');
+----
+
+query II rowsort framed_all
+SELECT k, sum(v) OVER (ORDER BY k ROWS BETWEEN 2 PRECEDING AND 1 FOLLOWING) FROM fact WHERE k % 100 = 0;
+----
+
+# One group: the other worker sorts and frames no rows.
+query II rowsort one_group
+FROM sirius_gateway_run('SELECT k, sum(v) OVER (PARTITION BY g ORDER BY k ROWS BETWEEN 2 PRECEDING AND 1 FOLLOWING) FROM fact WHERE g = 1 AND k % 100 = 0');
+----
+
+query II rowsort one_group
+SELECT k, sum(v) OVER (PARTITION BY g ORDER BY k ROWS BETWEEN 2 PRECEDING AND 1 FOLLOWING) FROM fact WHERE g = 1 AND k % 100 = 0;
+----
+
+# No worker has rows.
+query II rowsort no_rows
+FROM sirius_gateway_run('SELECT count(*), count(s) FROM (SELECT sum(v) OVER (PARTITION BY g ORDER BY k ROWS BETWEEN 2 PRECEDING AND 1 FOLLOWING) AS s FROM fact WHERE k < 0) t');
+----
+
+query II rowsort no_rows
+SELECT count(*), count(s) FROM (SELECT sum(v) OVER (PARTITION BY g ORDER BY k ROWS BETWEEN 2 PRECEDING AND 1 FOLLOWING) AS s FROM fact WHERE k < 0) t;
+----
+
+# NULL is one group.
+query II rowsort null_keys
+FROM sirius_gateway_run('SELECT k, rank() OVER (PARTITION BY CASE WHEN g > 3 THEN g END ORDER BY k) FROM fact WHERE k % 100 = 0');
+----
+
+query II rowsort null_keys
+SELECT k, rank() OVER (PARTITION BY CASE WHEN g > 3 THEN g END ORDER BY k) FROM fact WHERE k % 100 = 0;
+----
+
+# Two windows over different keys, as in TPC-DS Q47.
+query III rowsort two_keys
+FROM sirius_gateway_run('SELECT k, sum(v) OVER (PARTITION BY g, d % 10), rank() OVER (PARTITION BY g ORDER BY k) FROM fact WHERE k % 100 = 7');
+----
+
+query III rowsort two_keys
+SELECT k, sum(v) OVER (PARTITION BY g, d % 10), rank() OVER (PARTITION BY g ORDER BY k) FROM fact WHERE k % 100 = 7;
+----
+
+# A ranked CTE joined to itself on the rank.
+query IIII rowsort self_join
+FROM sirius_gateway_run('WITH w AS (SELECT g, d, sum(v) AS s, rank() OVER (PARTITION BY g ORDER BY d) AS rn FROM fact WHERE d < 50 GROUP BY g, d) SELECT a.g, a.d, a.s, b.s FROM w a JOIN w b ON a.g = b.g AND a.rn = b.rn + 1');
+----
+
+query IIII rowsort self_join
+WITH w AS (SELECT g, d, sum(v) AS s, rank() OVER (PARTITION BY g ORDER BY d) AS rn FROM fact WHERE d < 50 GROUP BY g, d) SELECT a.g, a.d, a.s, b.s FROM w a JOIN w b ON a.g = b.g AND a.rn = b.rn + 1;
+----
+
+# A rank within each level of a ROLLUP, as in TPC-DS Q70.
+query IIII rowsort rollup
+FROM sirius_gateway_run('SELECT g, d, sum(v), rank() OVER (PARTITION BY grouping(g) + grouping(d), CASE WHEN grouping(d) = 0 THEN g END ORDER BY sum(v) DESC) FROM fact WHERE d < 20 GROUP BY ROLLUP (g, d)');
+----
+
+query IIII rowsort rollup
+SELECT g, d, sum(v), rank() OVER (PARTITION BY grouping(g) + grouping(d), CASE WHEN grouping(d) = 0 THEN g END ORDER BY sum(v) DESC) FROM fact WHERE d < 20 GROUP BY ROLLUP (g, d);
+----
+
+# Over grouped sums, which are spread, and over a scalar, which is on worker 0.
+query II rowsort over_groups
+FROM sirius_gateway_run('SELECT g, rank() OVER (ORDER BY s DESC) FROM (SELECT g, sum(v) AS s FROM fact GROUP BY g) t');
+----
+
+query II rowsort over_groups
+SELECT g, rank() OVER (ORDER BY s DESC) FROM (SELECT g, sum(v) AS s FROM fact GROUP BY g) t;
+----
+
+query II rowsort over_scalar
+FROM sirius_gateway_run('SELECT s, rank() OVER (ORDER BY s) FROM (SELECT sum(v) AS s FROM fact) t');
+----
+
+query II rowsort over_scalar
+SELECT s, rank() OVER (ORDER BY s) FROM (SELECT sum(v) AS s FROM fact) t;
+----
+
+# The queries ran as distributed plans: worker 0 joined the exchange.
+query I
+FROM sirius_gateway_run('SELECT joined FROM sirius_worker_info()');
+----
+true
+
+query I
+SELECT count(*) FROM sirius_gateway_stop() WHERE state = 'up';
+----
+0
