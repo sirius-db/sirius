@@ -18,6 +18,7 @@
 
 #include "exchange/attempt_signal.hpp"
 #include "exchange/local_exchange_types.hpp"
+#include "exchange/retirement_capacity.hpp"
 
 #include <array>
 #include <atomic>
@@ -73,6 +74,7 @@ struct attempt_directory : std::enable_shared_from_this<attempt_directory> {
   // The directory is also usable without a scheduler. The weak link routes
   // cancellation without making a ticket or stale handle own the runtime.
   std::weak_ptr<runtime_maintenance> maintenance;
+  std::shared_ptr<retirement_capacity> capacity;
   std::function<void(std::list<terminal_job>&)> dispose_error;
   void reclaim(std::shared_ptr<attempt_state> const& attempt) noexcept;
 
@@ -185,6 +187,7 @@ struct attempt_state {
       gate(std::make_shared<cancellation_word>())
   {
     terminal->word      = gate;
+    gate->capacity      = directory.capacity;
     gate->queue         = directory.cancellations;
     gate->ticket        = std::make_unique<cancellation_ticket>();
     gate->ticket->owner = directory.weak_from_this();
@@ -197,6 +200,7 @@ struct attempt_state {
   std::shared_ptr<terminal_record> terminal;
   // Generation checks on stale channels can outlive the last operation pin.
   std::shared_ptr<cancellation_word> const gate;
+  generation_slot& slot{gate->slot};
   // Reserve the diagnostic node before publication. Cleanup must not allocate.
   std::list<terminal_job> job{1};
 
