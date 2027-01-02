@@ -5,7 +5,11 @@ add_library(
   sirius_duckdb_free_objects OBJECT
   EXCLUDE_FROM_ALL
   logical_type.cpp
+  numeric_narrowing.cpp
   plan_snapshot.cpp
+  query_id.cpp
+  size_arithmetic.cpp
+  window_frame.cpp
   ${PROJECT_SOURCE_DIR}/src/expression/aggregate_id.cpp
   ${PROJECT_SOURCE_DIR}/src/expression/function_id.cpp
   ${PROJECT_SOURCE_DIR}/src/output/parquet_session.cpp
