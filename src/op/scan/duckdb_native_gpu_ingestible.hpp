@@ -24,6 +24,7 @@
 #include <op/scan/duckdb_native_metadata.hpp>
 #include <op/scan/gpu_ingestible.hpp>
 #include <op/scan/scan_plan.hpp>
+#include <scan_manager/mvcc_chunk_mask.hpp>
 #include <sirius_config.hpp>
 
 // duckdb
@@ -38,7 +39,9 @@
 // standard library
 #include <atomic>
 #include <cstddef>
+#include <functional>
 #include <memory>
+#include <optional>
 #include <mutex>
 #include <span>
 #include <string>
@@ -107,6 +110,38 @@ class duckdb_native_ingestible_table_info : public op::scan::ingestible_table_in
   }
 };
 
+namespace detail {
+
+/// Output mask reservation for one scan. The projection is borrowed for the binding pass.
+class native_mask_capacity {
+ public:
+  native_mask_capacity(duckdb_native_ingestible_table_info const& info, std::size_t batch_bytes)
+    : _info(info), _batch_bytes(batch_bytes)
+  {
+  }
+
+  /// Supply the original range ID only if that range drains in order without interleaving.
+  void add(std::size_t rows, bool has_mask, std::optional<std::size_t> range = std::nullopt);
+  [[nodiscard]] std::size_t words() const;
+
+ private:
+  [[nodiscard]] std::size_t masked_words() const;
+
+  duckdb_native_ingestible_table_info const& _info;
+  std::size_t _batch_bytes;
+  std::optional<std::size_t> _batch_words;
+  std::size_t _all_words    = 0;
+  std::size_t _closed_words = 0;
+
+  std::optional<std::size_t> _range;
+  std::size_t _first_charge = 0;
+  std::size_t _first_end    = 0;
+  std::size_t _per_group    = 0;
+  std::size_t _edges        = 0;
+};
+
+}  // namespace detail
+
 //===----------------------------------------------------------------------===//
 // duckdb_native_scan_info
 //===----------------------------------------------------------------------===//
@@ -143,6 +178,25 @@ class duckdb_native_scan_info : public op::scan::scan_info {
   /// datasource.
   bool host_backed_only = false;
   bool is_insert_delta  = false;
+
+  /// Only final query disk batches have this stamp, including clean and empty batches.
+  /// Retain the same immutable words as the input so a missing or swapped mask is detectable.
+  struct disk_visibility {
+    std::uint64_t query;
+    std::size_t op;
+    scan_contract_id contract;
+    std::uint64_t checkpoint;
+    std::size_t physical_rows;
+    scan_manager::mvcc_chunk_mask mask;
+
+    [[nodiscard]] bool matches(std::uint64_t expected_query,
+                               std::size_t expected_op,
+                               scan_contract_id expected_contract) const noexcept
+    {
+      return query == expected_query && op == expected_op && contract == expected_contract;
+    }
+  };
+  std::optional<disk_visibility> visibility;
 
   [[nodiscard]] std::size_t estimated_bytes() const noexcept override
   {
@@ -183,6 +237,20 @@ class duckdb_native_gpu_ingestible : public op::scan::gpu_ingestible {
   std::unique_ptr<batch_coalescer> create_batch_coalescer() const override;
 
   void ensure_metadata_prepared() override;
+
+  /// Contiguous ranges may arrive out of order, but each drains before the next starts.
+  enum class range_delivery { unrestricted, contiguous };
+
+  /// Capture on the query thread, once per disk scan, outside the reusable metadata walk.
+  void bind_disk_visibility(batch_coalescer& target,
+                            std::uint64_t query,
+                            std::size_t op,
+                            std::function<void()> const& check_running,
+                            range_delivery delivery = range_delivery::unrestricted) const;
+
+  void check_disk_binding(batch_coalescer const& target,
+                          std::uint64_t query,
+                          std::size_t op) const;
 
   [[nodiscard]] bool metadata_walk_pending() const noexcept
   {

@@ -343,11 +343,9 @@ class scan_operator_input : public op::operator_data {
   sirius::codegen::fused_scan_policy fused_scan;
   std::variant<std::monostate, std::shared_ptr<scan_info>, std::shared_ptr<::cucascade::data_batch>>
     materialization_info;
-  /// Per-query MVCC keep-mask for a resident cached chunk; a default mask =
-  /// every row visible (no upload, no kernel). Attached by
-  /// drain_cached_provider, applied in gpu_ingestible::materialize_table's
-  /// resident branch. Self-contained: the mask's owning words pointer keeps
-  /// the storage alive for the split's lifetime.
+  /// Per-query MVCC keep-mask for a resident chunk, insert delta or native disk batch.
+  /// A default mask means every row is visible (no upload or kernel). The owning words
+  /// survive through gpu_ingestible::materialize_table and its upload synchronization.
   scan_manager::mvcc_chunk_mask mvcc_keep_mask;
   /// True when the op's ingestible will run a row-filter expression against
   /// this split's materialized table (post_filter_and_project filters by

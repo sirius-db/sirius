@@ -580,9 +580,8 @@ table's memory. INSERT and DELETE preserve the collection; existing MVCC checks 
 A scan of a recreated or storage-rewritten table misses the pin, as does a re-pin merge or ANN index
 lookup against the old storage. Metadata-only ALTER operations that preserve storage are not
 invalidated by this storage check. Whether a miss may fall through to a fresh disk-native read
-depends on the table itself: that path
-is MVCC-blind and reads only the checkpointed image, so the scan declines at plan time into the
-transparent CPU fallback whenever the table has diverged from that image — uncheckpointed rows (the
+depends on the table itself. The stale-pin guard still checks for divergence from the
+checkpointed image and selects the transparent CPU fallback for uncheckpointed rows (the
 pin's checkpoint suppression keeps them that way, leaving the dropped table's image on disk),
 deleted rows the image still carries, or in-memory update chains. A `CHECKPOINT` after the recreate
 folds appends and deletes into the image, and the superseded pin becomes an ordinary clean miss
@@ -702,11 +701,24 @@ Before decode, the scan walks DuckDB's storage metadata to learn, per row group,
 
 Runs once during execution preparation under a shared checkpoint lease. This work stays on the query thread because `ClientContext`/`LocalStorage` are not thread-safe:
 
-- Reads `PartitionStatistics` for every row group (the source of each row group's absolute first-row index and row count, used both for rowid synthesis and decoded-byte budgeting).
+- Uses each row group's physical start and length for rowid synthesis and decoded-byte budgeting. The metadata cache captures both from the live row groups. When bypassing the cache, the walk checks the start in `PartitionStatistics` against the row group and reads the physical length from the group itself. Partition counts can exclude deleted rows that still occupy storage.
 - Gates the projected types: an exhaustive type switch refuses 128-bit and nested types up front — except fixed-size `ARRAY` with a supported fixed-width element, which is admitted and decodes as cuDF `LIST` — so an unsupported projection becomes a clean CPU fallback before any per-segment IO.
 - Marks row groups that pushed-down filter statistics prove empty (see **Row Group Pruning**).
 
 The result is a `duckdb_native_walk_plan` carrying per-row-group row starts/counts, the block size, the pruned-row-group bitmap, and the inputs the range walks need. A non-viable plan (unsupported type, invalid partition `row_start`, or the varchar overflow-block refusal) refuses the whole native-scan path.
+
+### Delete visibility for unpinned tables
+
+The layout cache describes physical storage. The rows visible to a transaction can change
+without a checkpoint, so each execution binds visibility again, even on a cache hit.
+Under the shared checkpoint lease, the query thread reads DuckDB's snapshot and builds
+keep masks for surviving row groups that have invisible rows. The scan manager combines
+these masks in the order the coalescer assigns to each batch, including groups whose
+starting bit falls inside a word. The GPU applies the existing keep mask after decoding.
+A fully visible batch skips this filter.
+
+These masks cover deletes from the stored rows. They do not supply appended rows or
+replacement values from update chains. Pinned scans retain their own guard and delta paths.
 
 ### Phase 2 — `walk_duckdb_native_row_group_range()` (concurrent)
 

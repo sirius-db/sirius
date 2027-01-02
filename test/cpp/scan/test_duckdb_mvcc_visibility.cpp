@@ -32,12 +32,14 @@
 #include <duckdb/storage/data_table.hpp>
 #include <duckdb/transaction/duck_transaction.hpp>
 #include <op/scan/duckdb_mvcc_visibility.hpp>
+#include <op/scan/duckdb_native_gpu_ingestible.hpp>
 #include <scan_manager/duckdb_mvcc_metadata.hpp>
 #include <unistd.h>
 
 #include <cstdint>
 #include <cstdio>
 #include <memory>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -161,7 +163,7 @@ std::vector<bool> visible_rowids(duckdb::Connection& con, const std::string& tab
   return visible;
 }
 
-bool bit_at(std::vector<std::uint32_t> const& words, std::size_t i)
+bool bit_at(std::span<std::uint32_t const> words, std::size_t i)
 {
   return ((words[i / 32] >> (i % 32)) & 1u) != 0;
 }
@@ -200,6 +202,133 @@ std::vector<bool> capture_fill_and_check(duckdb::Connection& con,
 }
 
 }  // namespace
+
+TEST_CASE("native visibility masks cross word boundaries and share storage across batches",
+          "[duckdb_mvcc_visibility][scan][native_mask_compose]")
+{
+  native_mask_arena arena{std::make_shared<std::uint32_t[]>(3), 3};
+  std::weak_ptr<std::uint32_t[]> owner = arena.words;
+  auto* const base                     = arena.words.get();
+
+  // The second group keeps local rows 0, 2, 31 and 32, starting at bit 31 of the batch.
+  std::uint32_t const shifted[]   = {0x80000005u, 1u};
+  native_mask_view const groups[] = {{31, {}}, {33, shifted}};
+  auto first                      = compose_native_mask(groups, arena);
+  REQUIRE(first.rows == 64);
+  REQUIRE(first.mask.row_count == 64);
+  REQUIRE(first.mask.words.get() == base);
+  REQUIRE(first.mask.view().size() == 2);
+  REQUIRE(first.mask.view()[0] == 0xffffffffu);
+  REQUIRE(first.mask.view()[1] == 0xc0000002u);
+  REQUIRE(arena.words.get() == base + 2);
+  REQUIRE(arena.remaining == 1);
+
+  auto const clean = compose_native_mask(std::span{groups}.first(1), arena);
+  REQUIRE(clean.rows == 31);
+  REQUIRE_FALSE(clean.mask.has_mask());
+  REQUIRE(arena.words.get() == base + 2);
+  REQUIRE(arena.remaining == 1);
+
+  std::uint32_t const tail[]    = {0x00010001u};
+  native_mask_view const last[] = {{17, tail}};
+  auto second                   = compose_native_mask(last, arena);
+  REQUIRE(second.rows == 17);
+  REQUIRE(second.mask.row_count == 17);
+  REQUIRE(second.mask.words.get() == base + 2);
+  REQUIRE(second.mask.view().size() == 1);
+  REQUIRE_FALSE(arena.words);
+  REQUIRE(arena.remaining == 0);
+
+  // Recheck the first slice after carving the tail, then leave the tail as the sole owner.
+  REQUIRE_FALSE(owner.expired());
+  for (std::size_t i = 0; i < first.rows; ++i) {
+    bool const visible = i < 32 || i == 33 || i >= 62;
+    REQUIRE(bit_at(first.mask.view(), i) == visible);
+  }
+  first.mask.words.reset();
+  REQUIRE_FALSE(owner.expired());
+  // Include the 15 padding bits in the final word.
+  for (std::size_t i = 0; i < 32; ++i) {
+    bool const visible = i == 0 || i == 16;
+    REQUIRE(bit_at(second.mask.view(), i) == visible);
+  }
+  second.mask.words.reset();
+  REQUIRE(owner.expired());
+}
+
+TEST_CASE("native mask capacity covers only one batch for a single deleted row",
+          "[duckdb_mvcc_visibility][scan][native_mask_capacity]")
+{
+  duckdb_native_ingestible_table_info info;
+  info.projected_cols.push_back({duckdb::StorageIndex(0), false});
+  info.projected_types.push_back(sirius::logical_type::make(sirius::type_id::BIGINT));
+
+  // Two 32-row BIGINT groups fit in 512 bytes. Only row 71 is hidden.
+  std::uint32_t const keep[]      = {0xffffff7fu};
+  native_mask_view const clean    = {32, {}};
+  native_mask_view const groups[] = {clean, clean, {32, keep}, clean, clean, clean, clean, clean};
+  sirius::op::scan::detail::native_mask_capacity capacity{info, 512};
+  for (auto const& group : groups) {
+    capacity.add(group.rows, !group.words.empty());
+  }
+  auto const words = capacity.words();
+  REQUIRE(words == 2);
+
+  native_mask_arena arena{std::make_shared<std::uint32_t[]>(words), words};
+  std::size_t visible = 0;
+  for (std::size_t i = 0; i < 4; ++i) {
+    auto const batch = compose_native_mask(std::span{groups}.subspan(2 * i, 2), arena);
+    REQUIRE(batch.rows == 64);
+    REQUIRE(arena.remaining == (i == 0 ? words : 0));
+    if (i != 1) {
+      REQUIRE_FALSE(batch.mask.has_mask());
+      visible += batch.rows;
+      continue;
+    }
+    REQUIRE(batch.mask.has_mask());
+    REQUIRE(batch.mask.row_count == batch.rows);
+    auto const mask = batch.mask.view();
+    REQUIRE(mask.size() == 2);
+    REQUIRE(mask[0] == 0xffffff7fu);
+    REQUIRE(mask[1] == 0xffffffffu);
+    for (std::size_t row = 0; row < batch.rows; ++row) {
+      visible += bit_at(mask, row);
+    }
+  }
+  REQUIRE(visible == 255);
+}
+
+TEST_CASE("native mask capacity only shares a budget within one contiguous range",
+          "[duckdb_mvcc_visibility][scan][native_mask_capacity]")
+{
+  duckdb_native_ingestible_table_info info;
+  info.projected_cols.push_back({duckdb::StorageIndex(0), false});
+  info.projected_types.push_back(sirius::logical_type::make(sirius::type_id::BIGINT));
+
+  // Four words per batch. Groups 1 and 6 are pruned, group 3 is visible.
+  // The three masked groups in range 0 can straddle two batch boundaries.
+  using capacity = sirius::op::scan::detail::native_mask_capacity;
+  capacity ordered{info, 1024};
+  capacity arbitrary{info, 1024};
+  for (std::size_t i = 0; i < 32; ++i) {
+    if (i == 1 || i == 6) continue;
+    bool const masked = i == 2 || i == 4 || i == 5 || i == 8;
+    ordered.add(32, masked, i / 8);
+    arbitrary.add(32, masked);
+  }
+  // Range 0 pays for two full batches and both interior groups. Group 8
+  // belongs to the next physical range even after pruning.
+  REQUIRE(ordered.words() == 4 + 2 + 4 + 4);
+  REQUIRE(arbitrary.words() == 4 * 4);
+
+  // The last range may be short. A group larger than the cap stands alone.
+  capacity oversized{info, 1024};
+  oversized.add(32 * 20, false, 0);
+  oversized.add(32 * 7, true, 1);
+  oversized.add(33, true, 1);
+  oversized.add(32, true, 1);
+  REQUIRE(oversized.words() == 7 + 2 + 4);
+}
 
 TEST_CASE("mvcc visibility: clean table is all-visible with zero version state",
           "[duckdb_mvcc_visibility][scan]")

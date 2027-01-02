@@ -28,15 +28,22 @@
 #include <expression_evaluator/expression_evaluator.hpp>
 #include <helper/utils.hpp>
 #include <log/logging.hpp>
+#include <memory/size_arithmetic.hpp>
+#include <op/scan/duckdb_mvcc_visibility.hpp>
 #include <op/scan/duckdb_native_decoder.hpp>
 #include <op/scan/scan_plan.hpp>
 #include <op/scan/scan_utils.hpp>
+#include <planner/gpu_admission.hpp>
 #include <sirius_context.hpp>
 
 // duckdb
 #include <duckdb/main/attached_database.hpp>
 #include <duckdb/storage/single_file_block_manager.hpp>
 #include <duckdb/storage/storage_manager.hpp>
+#include <duckdb/storage/table/row_group.hpp>
+#include <duckdb/storage/table/row_group_collection.hpp>
+#include <duckdb/storage/table/row_group_segment_tree.hpp>
+#include <duckdb/transaction/duck_transaction.hpp>
 
 // cudf
 #include <cudf/table/table.hpp>
@@ -51,8 +58,10 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdlib>
+#include <limits>
 #include <memory>
 #include <numeric>
+#include <optional>
 #include <stdexcept>
 #include <system_error>
 #include <utility>
@@ -62,9 +71,117 @@ namespace sirius::op::scan {
 
 namespace {
 
+// Bound the mask for a batch of whole row groups. A single oversized group is
+// allowed through the coalescer and is accounted for separately by the caller.
+std::size_t native_batch_mask_words(duckdb_native_ingestible_table_info const& info,
+                                    std::size_t cap)
+{
+  constexpr auto unbounded = std::numeric_limits<std::size_t>::max();
+  if (!cap) return unbounded;
+
+  // Match the walker's decoded_bytes_budget. Only the offsets are guaranteed
+  // for strings. A synthetic rowid is always INT64 regardless of its slot type.
+  std::size_t width   = 0;
+  std::size_t strings = 0;
+  for (std::size_t i = 0; i < info.projected_cols.size(); ++i) {
+    if (info.projected_cols[i].is_rowid) {
+      width = memory::saturating_add(width, sizeof(std::int64_t));
+      continue;
+    }
+    auto const& type = info.projected_types[i];
+    if (!type.is_fixed_width() && !type.is_varchar() && !type.is_array()) return unbounded;
+    auto const bytes = planner::column_bytes_per_row(type, sizeof(std::uint32_t));
+    width            = memory::saturating_add(width, bytes);
+    if (type.is_varchar()) ++strings;
+  }
+  if (!width) return unbounded;
+
+  // Use the byte cap only if both group budgeting and the coalescer's
+  // accumulated-bytes + next-group comparison cannot wrap.
+  auto const group = memory::saturating_add(
+    memory::saturating_mul(std::numeric_limits<std::int32_t>::max(), width),
+    memory::saturating_mul(strings, kCudfInt32StringsThreshold - 1));
+  if (memory::saturating_add(std::max(cap, group), group) == unbounded) return unbounded;
+
+  return detail::mask_word_count(cap / width);
+}
+
+// All mutable state belongs to one coalescer. The coordinator serializes its operations.
+// A pruned group is never eligible, even if another group has the same physical length.
+struct disk_scan_visibility {
+  struct group {
+    std::size_t start;
+    std::size_t rows;
+    bool pruned;
+    bool received = false;
+    // nullopt means never prepared or already emitted. A present default mask is clean.
+    std::optional<scan_manager::mvcc_chunk_mask> mask{};
+  };
+
+  std::uint64_t query;
+  std::size_t op;
+  scan_contract_id contract;
+  std::uint64_t checkpoint;
+  duckdb::SingleFileBlockManager const* manager;
+  std::vector<group> groups;
+  std::size_t pending          = 0;
+  std::size_t masked_remaining = 0;  // Includes groups received but not yet emitted.
+  native_mask_arena output{};
+
+  group& inspect(duckdb_native_scan_info const& input, std::size_t pos)
+  {
+    auto const& rg   = input.row_groups[pos];
+    auto const& cert = input.certificates()[pos];
+    auto const& dep  = input.dependencies()[pos];
+    auto& g          = groups.at(rg.row_group_index);
+    if (g.pruned || g.received || (g.rows && !g.mask) ||
+        g.start != rg.row_group_start || g.rows != rg.row_count ||
+        cert.contract_id != contract || cert.split_id != rg.row_group_index ||
+        dep.checkpoint_iteration != checkpoint)
+      throw std::runtime_error("native visibility row-group identity or coverage mismatch");
+    return g;
+  }
+
+  void finish(duckdb_native_scan_info& split)
+  {
+    std::vector<native_mask_view> views;
+    views.reserve(split.row_groups.size());
+    for (auto const& rg : split.row_groups) {
+      auto const& g = groups.at(rg.row_group_index);
+      if (!g.received || !g.mask || g.rows != rg.row_count || g.start != rg.row_group_start ||
+          g.mask->row_count != (g.mask->has_mask() ? g.rows : 0))
+        throw std::logic_error("native visibility batch layout changed");
+      views.push_back({g.rows, g.mask->view()});
+    }
+    auto result = compose_native_mask(views, output);
+    split.visibility.emplace(duckdb_native_scan_info::disk_visibility{
+      query, op, contract, checkpoint, result.rows, std::move(result.mask)});
+    for (auto const& rg : split.row_groups) {
+      auto& mask = groups[rg.row_group_index].mask;
+      // Published slices retain their own references. Clean batches need no arena.
+      if (mask->has_mask() && --masked_remaining == 0) output = {};
+      mask.reset();
+    }
+  }
+};
+
 //===----------Batch Coalescer----------===//
 class duckdb_native_batch_coalescer : public batch_coalescer {
  public:
+  void bind(disk_scan_visibility state)
+  {
+    if (_visibility || _have_template) throw std::logic_error("late or duplicate disk binding");
+    _visibility.emplace(std::move(state));
+  }
+
+  bool bound_to(std::uint64_t query, std::size_t op, scan_contract_id contract,
+                std::uint64_t checkpoint, duckdb::SingleFileBlockManager const* manager) const
+  {
+    return _visibility && _visibility->query == query && _visibility->op == op &&
+           _visibility->contract == contract && _visibility->checkpoint == checkpoint &&
+           _visibility->manager == manager;
+  }
+
   std::size_t target_batch_bytes() const noexcept override { return _cap; }
   std::size_t retained_bytes() const noexcept override { return _acc_bytes; }
   duckdb_native_batch_coalescer(std::size_t approximate_batch_size, std::vector<bool> is_varchar)
@@ -97,6 +214,10 @@ class duckdb_native_batch_coalescer : public batch_coalescer {
   cursor_step advance(scan_info& input, size_t& cursor, size_t quantum) override
   {
     auto* scan_info = dynamic_cast<duckdb_native_scan_info*>(&input);
+    if (_visibility && (!scan_info || scan_info->is_insert_delta || scan_info->visibility ||
+                        scan_info->contract_id() != _visibility->contract ||
+                        scan_info->block_manager != _visibility->manager))
+      throw std::invalid_argument("unexpected native disk visibility input");
     if (scan_info == nullptr) { return {nullptr, true}; }
 
     if (scan_info->certificates().size() != scan_info->row_groups.size() ||
@@ -123,7 +244,11 @@ class duckdb_native_batch_coalescer : public batch_coalescer {
     for (; cursor < scan_info->row_groups.size() && processed < quantum; ++cursor, ++processed) {
       auto& rg                        = scan_info->row_groups[cursor];
       auto const certificate_position = cursor;
-      if (rg.row_count == 0) { continue; }
+      auto* group = _visibility ? &_visibility->inspect(*scan_info, cursor) : nullptr;
+      if (rg.row_count == 0) {
+        if (group) group->received = true;
+        continue;
+      }
 
       auto const rg_bytes = rg.decoded_bytes_budget;
       if (!_acc.empty()) {
@@ -141,6 +266,11 @@ class duckdb_native_batch_coalescer : public batch_coalescer {
         if (exceed_total || exceed_varchar) { return {emit_current(), false}; }
       }
 
+      // A cap-triggered emission above leaves cursor on this group for the next advance.
+      if (group) {
+        group->received = true;
+        --_visibility->pending;
+      }
       note_retained();
       _acc_bytes += rg_bytes;
       if (_any_varchar) {
@@ -163,6 +293,9 @@ class duckdb_native_batch_coalescer : public batch_coalescer {
   std::vector<std::unique_ptr<scan_info>> flush() override
   {
     std::vector<std::unique_ptr<scan_info>> out;
+    // The coordinator only flushes after enumeration is done and all ranges have drained.
+    if (_visibility && (!_have_template || _visibility->pending != 0))
+      throw std::runtime_error("incomplete native disk visibility coverage");
     if (!_acc.empty()) { out.push_back(emit_current()); }
     // Whole scan coalesced to nothing (every row group empty or stats-pruned): emit
     // one empty split so the scan still creates a task. decode_duckdb_native_split
@@ -172,6 +305,7 @@ class duckdb_native_batch_coalescer : public batch_coalescer {
       auto split = std::make_unique<duckdb_native_scan_info>(
         std::vector<duckdb_row_group_metadata>{}, _datasource->duplicate(), _block_manager);
       split->set_contract_payload(_contract_id, {}, {});
+      if (_visibility) _visibility->finish(*split);
       _produced_any = true;
       out.push_back(std::move(split));
     }
@@ -184,6 +318,7 @@ class duckdb_native_batch_coalescer : public batch_coalescer {
     auto split = std::make_unique<duckdb_native_scan_info>(
       std::move(_acc), _datasource->duplicate(), _block_manager);
     split->set_contract_payload(_contract_id, std::move(_certificates), std::move(_dependencies));
+    if (_visibility) _visibility->finish(*split);
     _acc.clear();
     _certificates.clear();
     _dependencies.clear();
@@ -194,6 +329,7 @@ class duckdb_native_batch_coalescer : public batch_coalescer {
     return split;
   }
 
+  std::optional<disk_scan_visibility> _visibility;  // absent for the direct pin builder
   const std::size_t _cap;
   const std::vector<bool> _is_varchar;
   const bool _any_varchar;
@@ -212,6 +348,48 @@ class duckdb_native_batch_coalescer : public batch_coalescer {
 };
 
 }  // namespace
+
+void detail::native_mask_capacity::add(std::size_t rows,
+                                       bool has_mask,
+                                       std::optional<std::size_t> range)
+{
+  // Individually rounded group lengths bound every partition and ordering.
+  auto const group_words = detail::mask_word_count(rows);
+  if (group_words > std::numeric_limits<std::size_t>::max() - _all_words)
+    throw std::length_error("native visibility word count overflow");
+  _all_words += group_words;
+  if (!has_mask) return;
+
+  // Each masked batch contains a distinct masked group. Charge it for a full
+  // batch including visible neighbors, or for the group itself if oversized.
+  if (!_batch_words) _batch_words = native_batch_mask_words(_info, _batch_bytes);
+  auto const charge = std::max(group_words, *_batch_words);
+  if (!range || range != _range) {
+    _closed_words = masked_words();
+    _range        = range;
+    _first_charge = charge;
+    _first_end    = _all_words;
+    _per_group    = charge;
+    _edges        = charge;
+    return;
+  }
+
+  // Pay full batches for the first and last masked groups. Any masked batch
+  // missing both must lie entirely between them, including its clean neighbors.
+  auto const interior = _all_words - group_words - _first_end;
+  _edges     = memory::saturating_add(memory::saturating_add(_first_charge, interior), charge);
+  _per_group = memory::saturating_add(_per_group, charge);
+}
+
+std::size_t detail::native_mask_capacity::masked_words() const
+{
+  return memory::saturating_add(_closed_words, std::min(_per_group, _edges));
+}
+
+std::size_t detail::native_mask_capacity::words() const
+{
+  return std::min(_all_words, masked_words());
+}
 
 //===----------------------------------------------------------------------===//
 // duckdb_native_gpu_ingestible — construction
@@ -400,6 +578,119 @@ void duckdb_native_gpu_ingestible::ensure_metadata_prepared()
   });
 }
 
+void duckdb_native_gpu_ingestible::bind_disk_visibility(
+  batch_coalescer& target,
+  std::uint64_t query,
+  std::size_t op,
+  std::function<void()> const& check_running,
+  range_delivery delivery) const
+{
+  auto& coalescer = dynamic_cast<duckdb_native_batch_coalescer&>(target);
+  auto& context   = *_info->context;
+  auto& database  = attached_database();
+  if (metadata_walk_pending()) throw std::logic_error("native visibility before metadata");
+  auto const n = _plan.n_row_groups;
+  if (!_plan.viable || _plan.storage != _info->storage ||
+      _plan.context != &context || n != _plan.row_count.size() ||
+      n != _plan.row_group_start.size() || n != _plan.row_group_pruned_by_stats.size())
+    throw std::logic_error("missing native visibility layout");
+
+  auto runtime = context.registered_state
+                   ? context.registered_state->Get<duckdb::SiriusContext>("sirius_state")
+                   : nullptr;
+  auto check_window = [&] {
+    check_running();
+    if (!runtime) throw std::logic_error("missing native visibility runtime");
+    auto active = runtime->active_query_for(context);
+    if (!active || sirius::value_of(*active) != query ||
+        !runtime->get_scan_manager().holds_checkpoint_key(*active, database))
+      throw std::logic_error("native visibility requires this query's checkpoint key");
+    if (_block_manager->GetCheckpointIteration() != _checkpoint_iteration) {
+      runtime->record_checkpoint_revalidation_failure();
+      throw transparent::classified_execution_error(
+        transparent::late_failure_cause::checkpoint_revalidation,
+        "native checkpoint changed during visibility capture");
+    }
+  };
+  check_window();
+  auto const view = duckdb::DuckTransaction::Get(context, database).GetSnapshotView();
+  duckdb::TransactionData snapshot(view.transaction_id, view.visibility_bound);
+  auto collection = _plan.storage->GetRowGroupCollection();
+  auto tree       = collection->GetRowGroups();
+  if (_info->table_identity.row_groups.lock().get() != collection.get())
+    throw std::runtime_error("native visibility table storage changed since binding");
+  if (collection->GetRowGroupCount() != n)
+    throw std::runtime_error("native visibility row-group count changed");
+
+  disk_scan_visibility state{
+    query, op, _info->contract_id, _checkpoint_iteration, _block_manager, {}};
+  // Bound the distance between cancellation checks on the cheap path, including
+  // pruned groups. Mask construction and output allocation have separate checks.
+  constexpr std::size_t check_interval = 64;
+  state.groups.reserve(n);
+  std::vector<duckdb::shared_ptr<duckdb::RowGroup>> refs(n);
+  detail::native_mask_capacity capacity{*_info, coalescer.target_batch_bytes()};
+  // Copy only on capture. The saved reference keeps the object alive through revalidation.
+  auto visit = [&](std::size_t i, bool recheck) -> char const* {
+    auto lock = tree->Lock();
+    auto node = tree->GetSegmentByIndex(lock, static_cast<std::int64_t>(i));
+    if (!node || !node->HasNode() || node->GetIndex() != i ||
+        node->GetRowStart() != _plan.row_group_start[i] || node->GetCount() != _plan.row_count[i])
+      return "native visibility live row group does not match plan";
+    auto const& live = node->ReferenceNode();
+    if (recheck) {
+      if (live.get() != refs[i].get()) return "native visibility row group replaced";
+    } else {
+      refs[i] = live;
+    }
+    return nullptr;
+  };
+  for (std::size_t i = 0; i < n; ++i) {
+    if (i % check_interval == 0) check_running();
+    auto& g = state.groups.emplace_back(disk_scan_visibility::group{
+      _plan.row_group_start[i], _plan.row_count[i], _plan.row_group_pruned_by_stats[i]});
+    if (g.pruned) continue;
+    if (auto error = visit(i, false)) throw std::runtime_error(error);
+    if (!g.rows) continue;
+    g.mask = capture_native_group_mask(context, refs[i], snapshot, g.start, g.rows, check_running);
+    ++state.pending;
+    std::optional<std::size_t> range;
+    if (g.mask->has_mask()) {
+      ++state.masked_remaining;
+      if (delivery == range_delivery::contiguous) range = i / _chunk_row_groups;
+    }
+    capacity.add(g.rows, g.mask->has_mask(), range);
+  }
+  check_running();
+  state.output = allocate_native_words(context, capacity.words());
+  if (state.output.words) check_running();
+
+  if (collection.get() != _plan.storage->GetRowGroupCollection().get() ||
+      tree.get() != collection->GetRowGroups().get() || collection->GetRowGroupCount() != n)
+    throw std::runtime_error("native visibility collection changed");
+  for (std::size_t i = 0; i < n; ++i) {
+    if (i % check_interval == 0) check_running();
+    if (!refs[i]) continue;
+    if (auto error = visit(i, true)) throw std::runtime_error(error);
+  }
+  check_running();
+  auto const now = duckdb::DuckTransaction::Get(context, database).GetSnapshotView();
+  if (now.transaction_id != view.transaction_id || !(now.visibility_bound == view.visibility_bound))
+    throw std::runtime_error("native visibility snapshot changed");
+  check_window();
+  coalescer.bind(std::move(state));
+}
+
+void duckdb_native_gpu_ingestible::check_disk_binding(batch_coalescer const& target,
+                                                      std::uint64_t query,
+                                                      std::size_t op) const
+{
+  auto const* coalescer = dynamic_cast<duckdb_native_batch_coalescer const*>(&target);
+  if (!coalescer || !coalescer->bound_to(query, op, _info->contract_id,
+                                         checkpoint_iteration(), _block_manager))
+    throw std::logic_error("native disk provider lost its query visibility binding");
+}
+
 std::uint64_t duckdb_native_gpu_ingestible::checkpoint_iteration() const
 {
   if (metadata_walk_pending()) {
@@ -551,6 +842,9 @@ filtered_table duckdb_native_gpu_ingestible::materialize_metadata_to_table(
     split.row_groups.size(),
     table->num_rows(),
     table->num_columns());
+  if (split.visibility &&
+      split.visibility->physical_rows != static_cast<std::size_t>(table->num_rows()))
+    throw std::runtime_error("native decoded rows differ from visibility coverage");
   // duckdb-native applies filter + projection inside post_filter_and_project,
   // never during materialization — always UNFILTERED here.
   return filtered_table{.table = owning_table_view{std::move(table)},
