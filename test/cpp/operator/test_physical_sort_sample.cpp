@@ -46,6 +46,7 @@
 #include <algorithm>
 #include <exception>
 #include <functional>
+#include <limits>
 #include <map>
 #include <numeric>
 #include <optional>
@@ -147,8 +148,9 @@ class recording_boundaries final : public cross_worker_sort_boundaries {
   {
     key_columns.push_back(request.sample_keys.num_columns());
     num_parts.push_back(request.num_parts);
-    input     = request.input;
-    plan_rows = request.plan_rows;
+    input              = request.input;
+    plan_rows          = request.plan_rows;
+    target_range_bytes = request.target_range_bytes;
   }
   [[nodiscard]] bool ready() const override { return !key_columns.empty() && others_shared; }
   void on_ready(std::function<void()> wake_up) override { wake = std::move(wake_up); }
@@ -166,7 +168,8 @@ class recording_boundaries final : public cross_worker_sort_boundaries {
   std::vector<cudf::size_type> key_columns;
   std::vector<std::size_t> num_parts;
   sirius::exchange::input_estimate input{};
-  std::uint64_t plan_rows = 0;
+  std::uint64_t plan_rows        = 0;
+  std::size_t target_range_bytes = 0;
   //! Whether the other processes' samples are in.
   bool others_shared = true;
   //! What the sharing failed with, if it did.
@@ -243,6 +246,69 @@ TEST_CASE("sirius_physical_sort_sample starts the boundary task once sort_sample
   }
 
   REQUIRE(total_batches_returned == static_cast<std::size_t>(num_batches));
+}
+
+TEST_CASE("sirius_physical_sort_sample holds its producer back once the boundaries exist",
+          "[physical_sort_sample][sort_input_backlog]")
+{
+  auto* space = get_default_gpu_space();
+  REQUIRE(space != nullptr);
+
+  constexpr uint64_t threshold         = 6144;
+  constexpr std::size_t rows_per_batch = 1000;
+  std::size_t batch_bytes              = 0;
+  {
+    auto const probe = make_numeric_batch<int32_t>(
+      *space, std::vector<int32_t>(rows_per_batch), cudf::type_id::INT32);
+    batch_bytes = probe->to_read_only().get_data()->get_uncompressed_data_size_in_bytes();
+  }
+  REQUIRE(batch_bytes > 0);
+
+  auto sample_op = make_sort_sample(threshold);
+  CHECK_FALSE(sample_op.runs_ahead_of_producer());
+  sample_op.set_input_backlog_bytes(2 * batch_bytes);
+  CHECK(sample_op.input_backlog_bytes() == 2 * batch_bytes);
+  CHECK(sample_op.runs_ahead_of_producer());
+
+  const sirius::pipeline::pipeline_build_context build_ctx{nullptr};
+  auto src_pipeline = std::make_shared<mock_gpu_pipeline>(build_ctx);
+  auto repo         = std::make_unique<cucascade::shared_data_repository>();
+  attach_port(sample_op, *repo, src_pipeline);
+
+  // Before the boundaries exist the runs wait for the sample, not for a task.
+  add_int_batches(sample_op, *repo, *space, 3, rows_per_batch);
+  CHECK_FALSE(sample_op.input_backlogged("input"));
+
+  auto boundary_input = sample_op.get_next_task_input_data();
+  REQUIRE(boundary_input != nullptr);
+  (void)sample_op.execute(*boundary_input, cudf::get_default_stream());
+  REQUIRE(sample_op.boundaries_computed());
+
+  // Two runs are left in the port: at the limit.
+  CHECK(sample_op.input_backlogged("input"));
+  // Below the limit.
+  sample_op.set_input_backlog_bytes(2 * batch_bytes + 1);
+  CHECK_FALSE(sample_op.input_backlogged("input"));
+  // Without a limit the producer is never held back.
+  sample_op.set_input_backlog_bytes(0);
+  CHECK_FALSE(sample_op.runs_ahead_of_producer());
+  CHECK_FALSE(sample_op.input_backlogged("input"));
+  // A producer that has finished is not held back.
+  sample_op.set_input_backlog_bytes(batch_bytes);
+  CHECK(sample_op.input_backlogged("input"));
+  src_pipeline->set_finished(true);
+  CHECK_FALSE(sample_op.input_backlogged("input"));
+}
+
+TEST_CASE("sirius_physical_sort_sample with a cross-worker hook does not hold its producer back",
+          "[physical_sort_sample][sort_input_backlog]")
+{
+  auto sample_op = make_sort_sample(/*sort_sample_bytes=*/0);
+  sample_op.set_input_backlog_bytes(1);
+  REQUIRE(sample_op.runs_ahead_of_producer());
+  sample_op.set_cross_worker_boundaries(std::make_shared<recording_boundaries>());
+  CHECK_FALSE(sample_op.runs_ahead_of_producer());
+  CHECK_FALSE(sample_op.input_backlogged("input"));
 }
 
 TEST_CASE("sirius_physical_sort_sample counts a batch handed over twice once",
@@ -1134,6 +1200,395 @@ TEST_CASE("Sort range count respects bytes, rows, and sample size", "[physical_s
   CHECK(choose_sort_range_count(1000, 100, 100, 3) == 3);
 }
 
+namespace {
+
+constexpr std::size_t kGiB = std::size_t{1} << 30;
+
+/// Inputs of an auto-sized sort of 1 KiB rows whose ranges all take the windowed merge.
+sort_range_inputs range_inputs(std::size_t data_gib,
+                               std::size_t limit_gib,
+                               std::size_t concurrency,
+                               std::size_t gpus = 1)
+{
+  sort_range_inputs in;
+  in.total_bytes              = data_gib * kGiB;
+  in.total_rows               = in.total_bytes / 1024;
+  in.sample_rows              = in.total_rows;
+  in.avg_batch_bytes          = 128 * (std::size_t{1} << 20);
+  in.gpu_limit_bytes          = limit_gib * kGiB;
+  in.gpu_available_bytes      = limit_gib * kGiB;
+  in.memory_fraction          = 0.33;
+  in.policy.auto_sizing       = true;
+  in.policy.merge_concurrency = concurrency;
+  in.policy.num_gpus          = gpus;
+  in.policy.windowed_only     = true;
+  return in;
+}
+
+}  // namespace
+
+TEST_CASE("sort range choice: an explicit range size decides alone",
+          "[physical_sort_sample][sort_range_choice]")
+{
+  auto in            = range_inputs(32, 80, 4);
+  in.max_range_bytes = 4 * kGiB;
+  auto choice        = choose_sort_ranges(in);
+  CHECK(choice.num_ranges == 8);
+  CHECK(choice.target_range_bytes == 4 * kGiB);
+  CHECK(std::string(choice.rule) == "max_sort_partition_bytes");
+
+  // Also when it asks for fewer ranges than the automatic rule would give.
+  in.max_range_bytes = 64 * kGiB;
+  CHECK(choose_sort_ranges(in).num_ranges == 1);
+  // And with auto sizing off.
+  in.policy.auto_sizing = false;
+  in.max_range_bytes    = 10 * kGiB;
+  CHECK(choose_sort_ranges(in).num_ranges == 4);
+}
+
+TEST_CASE("sort range choice: without auto sizing the target is a share of the free memory",
+          "[physical_sort_sample][sort_range_choice]")
+{
+  auto in               = range_inputs(32, 80, 4);
+  in.policy.auto_sizing = false;
+  // 0.33 x 80 GiB = 26.4 GiB per range.
+  CHECK(choose_sort_ranges(in).num_ranges == 2);
+  CHECK(std::string(choose_sort_ranges(in).rule) == "fraction_of_free");
+  // Half of the GPU is in use: the same data gets more ranges.
+  in.gpu_available_bytes = 40 * kGiB;
+  CHECK(choose_sort_ranges(in).num_ranges == 3);
+  // Nothing free: no bound, one range.
+  in.gpu_available_bytes = 0;
+  CHECK(choose_sort_ranges(in).num_ranges == 1);
+  // The GPU limit, the merge route and the concurrency play no part.
+  in                    = range_inputs(160, 160, 16, 2);
+  in.policy.auto_sizing = false;
+  CHECK(choose_sort_ranges(in).num_ranges == 4);
+  in.gpu_limit_bytes = 16 * kGiB;
+  CHECK(choose_sort_ranges(in).num_ranges == 4);
+}
+
+TEST_CASE("sort range choice: without auto sizing the count is choose_sort_range_count's",
+          "[physical_sort_sample][sort_range_choice]")
+{
+  struct sizes {
+    std::size_t bytes;
+    std::size_t rows;
+    std::size_t sample_rows;
+    std::size_t available;
+    std::size_t override_bytes;
+    double fraction;
+  };
+  auto const s = GENERATE(sizes{800, 100, 100, 300, 0, 0.33},
+                          sizes{32 * kGiB, 1 << 20, 4096, 24 * kGiB, 0, 0.33},
+                          sizes{32 * kGiB, 1 << 20, 3, 24 * kGiB, 0, 0.1},
+                          sizes{10, 6000000000ULL, 6000000000ULL, 80 * kGiB, 0, 0.33},
+                          sizes{64 * kGiB, 1 << 24, 1 << 20, 0, 0, 0.33},
+                          sizes{64 * kGiB, 1 << 24, 1 << 20, 40 * kGiB, 3 * kGiB, 0.33},
+                          sizes{0, 0, 0, 40 * kGiB, 0, 0.33});
+  CAPTURE(s.bytes, s.rows, s.sample_rows, s.available, s.override_bytes, s.fraction);
+
+  sort_range_inputs in;
+  in.total_bytes         = s.bytes;
+  in.total_rows          = s.rows;
+  in.sample_rows         = s.sample_rows;
+  in.avg_batch_bytes     = 64 << 20;
+  in.gpu_limit_bytes     = 80 * kGiB;
+  in.gpu_available_bytes = s.available;
+  in.max_range_bytes     = s.override_bytes;
+  in.memory_fraction     = s.fraction;
+  // Everything the automatic rule reads is set, and none of it may count.
+  in.policy.merge_concurrency         = 4;
+  in.policy.num_gpus                  = 2;
+  in.policy.windowed_only             = GENERATE(false, true);
+  in.policy.auto_one_shot_range_bytes = 8 * kGiB;
+
+  auto const target = s.override_bytes > 0
+                        ? s.override_bytes
+                        : static_cast<std::size_t>(static_cast<double>(s.available) * s.fraction);
+  auto const choice = choose_sort_ranges(in);
+  CHECK(choice.target_range_bytes == target);
+  CHECK(choice.num_ranges == choose_sort_range_count(s.bytes, s.rows, target, s.sample_rows));
+}
+
+TEST_CASE("sort range choice: the memory term uses the GPU limit, not the free memory",
+          "[physical_sort_sample][sort_range_choice]")
+{
+  // 0.33 x 160 GiB = 52.8 GiB per range.
+  auto in = range_inputs(64, 160, 0);
+  CHECK(choose_sort_ranges(in).num_ranges == 2);
+  CHECK(std::string(choose_sort_ranges(in).rule) == "fraction_of_limit");
+  // The count does not move with the memory in use when the boundaries are chosen.
+  in.gpu_available_bytes = 30 * kGiB;
+  CHECK(choose_sort_ranges(in).num_ranges == 2);
+  // The fraction setting still scales it.
+  in.memory_fraction = 0.125;
+  CHECK(choose_sort_ranges(in).num_ranges == 4);
+  // Unknown limit: fall back to the free memory.
+  in                 = range_inputs(64, 160, 0);
+  in.gpu_limit_bytes = 0;
+  CHECK(choose_sort_ranges(in).num_ranges == 2);
+}
+
+TEST_CASE("sort range choice: smaller ranges when the sort does not fit the GPUs",
+          "[physical_sort_sample][sort_range_choice]")
+{
+  // The data and its sorted copy fit an 80 GiB GPU up to 40 GiB.
+  CHECK(choose_sort_ranges(range_inputs(40, 80, 0)).num_ranges == 2);
+  auto choice = choose_sort_ranges(range_inputs(41, 80, 0));
+  CHECK(choice.num_ranges == 6);  // ceil(41 / (0.10 x 80))
+  CHECK(std::string(choice.rule) == "larger_than_gpu");
+  CHECK(choose_sort_ranges(range_inputs(160, 80, 0)).num_ranges == 20);
+  // The free memory of the moment plays no part.
+  auto in                = range_inputs(160, 80, 0);
+  in.gpu_available_bytes = 20 * kGiB;
+  CHECK(choose_sort_ranges(in).num_ranges == 20);
+  // Two GPUs hold twice as much before ranges shrink.
+  CHECK(choose_sort_ranges(range_inputs(80, 80, 0, 2)).num_ranges == 4);
+  CHECK(choose_sort_ranges(range_inputs(81, 80, 0, 2)).num_ranges == 11);
+  // A fraction setting below sort_range_spill_fraction is kept.
+  in                 = range_inputs(160, 80, 0);
+  in.memory_fraction = 0.05;
+  CHECK(choose_sort_ranges(in).num_ranges == 40);
+  CHECK(std::string(choose_sort_ranges(in).rule) == "fraction_of_limit");
+  // An estimate that covers four workers: each sorts a quarter of it, which fits up to 160 GiB.
+  in                  = range_inputs(160, 80, 0);
+  in.estimate_workers = 4;
+  choice              = choose_sort_ranges(in);
+  CHECK(std::string(choice.rule) == "fraction_of_limit");
+  CHECK(choice.target_range_bytes ==
+        static_cast<std::size_t>(static_cast<double>(in.gpu_limit_bytes) * in.memory_fraction));
+  in.total_bytes = 161 * kGiB;
+  choice         = choose_sort_ranges(in);
+  CHECK(std::string(choice.rule) == "larger_than_gpu");
+  CHECK(
+    choice.target_range_bytes ==
+    static_cast<std::size_t>(static_cast<double>(in.gpu_limit_bytes) * sort_range_spill_fraction));
+}
+
+TEST_CASE("a distributed sort sizes a planner estimate for one worker's share of it",
+          "[physical_sort_sample][sort_range_choice]")
+{
+  auto* space = get_default_gpu_space();
+  REQUIRE(space != nullptr);
+  auto const limit = space->get_max_memory();
+  REQUIRE(limit > 0);
+
+  // The plan expects, over every worker, four times the GPU's limit in 4-byte rows.
+  constexpr std::size_t rows_per_batch = 256;
+  auto const target_with               = [&](std::size_t workers) {
+    cucascade::shared_data_repository repo;
+    duckdb::vector<duckdb::BoundOrderByNode> orders;
+    orders.push_back(make_order(0, duckdb::LogicalType::INTEGER));
+    sirius_physical_sort_sample sample(
+      sirius::from_duckdb_vec(duckdb::vector<duckdb::LogicalType>{duckdb::LogicalType::INTEGER}),
+      std::move(orders),
+      /*estimated_cardinality=*/limit,
+      split_equal_keys::yes,
+      /*sort_sample_bytes=*/rows_per_batch * sizeof(int32_t));
+    sort_range_policy policy;
+    policy.auto_sizing = true;
+    policy.num_workers = workers;
+    sample.set_range_policy(policy);
+    auto hook = std::make_shared<recording_boundaries>();
+    sample.set_cross_worker_boundaries(hook);
+    auto source =
+      std::make_shared<mock_gpu_pipeline>(sirius::pipeline::pipeline_build_context{nullptr});
+    source->set_finished(false);
+    attach_port(sample, repo, source);
+    add_int_batches(sample, repo, *space, 1, rows_per_batch);
+    auto task = sample.get_next_task_input_data();
+    REQUIRE(task != nullptr);
+    prepare(*task, *space);
+    (void)sample.execute(*task, cudf::get_default_stream());
+    REQUIRE(hook->input.planner.rows > 0);
+    return hook->target_range_bytes;
+  };
+  auto const of_limit = [limit](double fraction) {
+    return static_cast<std::size_t>(static_cast<double>(limit) * fraction);
+  };
+  // In one process the sort does not fit the GPU.
+  CHECK(target_with(1) == of_limit(sort_range_spill_fraction));
+  // A sixteenth of it does.
+  CHECK(target_with(16) == of_limit(sirius::config::DEFAULT_MAX_SORT_PARTITION_MEMORY_FRACTION));
+}
+
+TEST_CASE("sort range choice: one range per merge thread on several GPUs",
+          "[physical_sort_sample][sort_range_choice]")
+{
+  // 32 GiB fits one range of a 160 GiB GPU; four executor threads get four ranges.
+  auto choice = choose_sort_ranges(range_inputs(32, 160, 4, 2));
+  CHECK(choice.num_ranges == 4);
+  CHECK(std::string(choice.rule) == "merge_concurrency");
+  CHECK(choose_sort_ranges(range_inputs(32, 160, 4, 4)).num_ranges == 4);
+  // Not on one GPU.
+  CHECK(choose_sort_ranges(range_inputs(32, 160, 4)).num_ranges == 1);
+  CHECK(choose_sort_ranges(range_inputs(32, 80, 4)).num_ranges == 2);
+  // More threads than sort_range_max_concurrency do not raise it further; fewer lower it.
+  CHECK(choose_sort_ranges(range_inputs(64, 160, 16, 2)).num_ranges == sort_range_max_concurrency);
+  CHECK(choose_sort_ranges(range_inputs(32, 160, 2, 2)).num_ranges == 2);
+  // Small sorts are not split: no range below sort_range_min_concurrency_bytes.
+  CHECK(choose_sort_ranges(range_inputs(1, 80, 4, 2)).num_ranges == 1);
+  CHECK(choose_sort_ranges(range_inputs(3, 80, 4, 2)).num_ranges == 1);
+  CHECK(choose_sort_ranges(range_inputs(4, 80, 4, 2)).num_ranges == 2);
+  CHECK(choose_sort_ranges(range_inputs(8, 80, 4, 2)).num_ranges == 4);
+  // Small input batches are not cut into pieces below sort_range_min_piece_bytes.
+  auto in            = range_inputs(32, 80, 4, 2);
+  in.avg_batch_bytes = 3 * sort_range_min_piece_bytes;
+  CHECK(choose_sort_ranges(in).num_ranges == 3);
+  in.avg_batch_bytes = sort_range_min_piece_bytes / 2;
+  CHECK(choose_sort_ranges(in).num_ranges == 2);  // the memory term
+  // Only when every range takes the windowed merge.
+  in                      = range_inputs(32, 160, 4, 2);
+  in.policy.windowed_only = false;
+  CHECK(choose_sort_ranges(in).num_ranges == 1);
+  // A single thread, or an unknown width, adds nothing to the memory term.
+  CHECK(choose_sort_ranges(range_inputs(16, 80, 1, 2)).num_ranges == 1);
+  CHECK(choose_sort_ranges(range_inputs(16, 80, 0, 2)).num_ranges == 1);
+  // The memory term still wins when it asks for more.
+  CHECK(choose_sort_ranges(range_inputs(160, 160, 4, 2)).num_ranges == 4);
+  in                 = range_inputs(160, 160, 4, 2);
+  in.memory_fraction = 0.1;
+  CHECK(choose_sort_ranges(in).num_ranges == 10);
+}
+
+TEST_CASE(
+  "sort range choice: auto mode keeps ranges that cannot be merged whole together above the "
+  "one-shot threshold",
+  "[physical_sort_sample][sort_range_choice]")
+{
+  // An 80 GiB GPU whose 'auto' route merges ranges of up to 13.2 GiB whole.
+  auto const auto_inputs = [](std::size_t data_gib) {
+    auto in                             = range_inputs(data_gib, 80, 4);
+    in.policy.windowed_only             = false;
+    in.policy.auto_one_shot_range_bytes = static_cast<std::size_t>(13.2 * kGiB);
+    return in;
+  };
+
+  // The memory term alone leaves ranges above the threshold.
+  auto in     = auto_inputs(32);
+  auto choice = choose_sort_ranges(in);
+  CHECK(choice.num_ranges == 2);
+  CHECK(std::string(choice.rule) == "fraction_of_limit");
+
+  // Four 8 GiB ranges would be merged whole, four at a time: 4 x 3 x 8 GiB does not fit.
+  in.memory_fraction = 0.125;
+  choice             = choose_sort_ranges(in);
+  CHECK(choice.num_ranges == 2);
+  CHECK(std::string(choice.rule) == "windowed_route");
+  CHECK(static_cast<double>(in.total_bytes / choice.num_ranges) >=
+        sort_range_windowed_route_margin *
+          static_cast<double>(in.policy.auto_one_shot_range_bytes));
+  // The target is the size of those ranges, so the count a worker of a distributed sort takes
+  // from it is the same.
+  CHECK(choice.target_range_bytes == 16 * kGiB);
+  CHECK(choose_sort_range_count(
+          in.total_bytes, in.total_rows, choice.target_range_bytes, in.sample_rows) == 2);
+
+  // Ranges whose one-shot merges fit together are kept.
+  in                 = auto_inputs(16);
+  in.memory_fraction = 0.05;
+  CHECK(choose_sort_ranges(in).num_ranges == 4);
+
+  // A sort that does not fit the GPU: as many ranges as stay clear of the threshold.
+  CHECK(choose_sort_ranges(auto_inputs(64)).num_ranges == 4);
+  choice = choose_sort_ranges(auto_inputs(160));
+  CHECK(choice.num_ranges == 10);
+  CHECK(std::string(choice.rule) == "windowed_route");
+  CHECK(choice.target_range_bytes == 16 * kGiB);
+  // Less data than one such range: one range, and a target that stays clear of the threshold.
+  in                                  = auto_inputs(32);
+  in.memory_fraction                  = 0.125;
+  in.policy.auto_one_shot_range_bytes = 40 * kGiB;
+  choice                              = choose_sort_ranges(in);
+  CHECK(choice.num_ranges == 1);
+  CHECK(std::string(choice.rule) == "windowed_route");
+  CHECK(choice.target_range_bytes ==
+        static_cast<std::size_t>(static_cast<double>(in.policy.auto_one_shot_range_bytes) *
+                                 sort_range_windowed_route_margin));
+
+  // Other modes, and an unknown threshold, are not affected.
+  in                      = auto_inputs(160);
+  in.policy.windowed_only = true;
+  CHECK(choose_sort_ranges(in).num_ranges == 20);
+  in                                  = auto_inputs(160);
+  in.policy.auto_one_shot_range_bytes = 0;
+  CHECK(choose_sort_ranges(in).num_ranges == 20);
+}
+
+TEST_CASE("sort range choice: one-shot ranges fit the GPU with their merge temporaries",
+          "[physical_sort_sample][sort_range_choice]")
+{
+  // 36 GiB of 16-byte rows under 80 GiB: the fraction alone gives 2 ranges of 18 GiB, and two
+  // one-shot merges of 3.5 x 18 GiB do not fit. One-shot sizing: 80 / (3.5 x 2) = 11.4 GiB.
+  auto in                 = range_inputs(36, 80, 4);
+  in.total_rows           = in.total_bytes / 16;
+  in.sample_rows          = in.total_rows;
+  in.policy.windowed_only = false;
+  in.policy.one_shot_only = true;
+  auto choice             = choose_sort_ranges(in);
+  CHECK(choice.num_ranges == 4);
+  CHECK(std::string(choice.rule) == "one_shot_memory");
+  auto const range_bytes = in.total_bytes / choice.num_ranges;
+  auto const range_rows  = in.total_rows / choice.num_ranges;
+  CHECK(2 * (3 * range_bytes + 8 * range_rows) <= in.gpu_limit_bytes);
+  // Wider rows need less per byte: 3 + 8/64 instead of 3.5.
+  in.total_rows  = in.total_bytes / 64;
+  in.sample_rows = in.total_rows;
+  CHECK(choose_sort_ranges(in).num_ranges == 3);
+  // Not applied to the windowed and automatic routes.
+  in.policy.one_shot_only = false;
+  CHECK(choose_sort_ranges(in).num_ranges == 2);
+  // A sort that does not fit the GPU takes the larger of the two counts.
+  in                      = range_inputs(160, 80, 4);
+  in.policy.windowed_only = false;
+  in.policy.one_shot_only = true;
+  CHECK(choose_sort_ranges(in).num_ranges == 20);
+}
+
+TEST_CASE("sort range choice: every rule is bounded by the rows of a range and of the sample",
+          "[physical_sort_sample][sort_range_choice]")
+{
+  // 5 billion 4-byte rows are 18.6 GiB: one range by memory under a 160 GiB limit, and five by
+  // the rows a range may hold.
+  auto in        = range_inputs(1, 160, 4);
+  in.total_rows  = 5'000'000'000;
+  in.total_bytes = in.total_rows * 4;
+  in.sample_rows = in.total_rows;
+
+  SECTION("windowed mode")
+  {
+    CHECK(choose_sort_ranges(in).num_ranges == 5);
+    CHECK(in.total_rows / 5 <= max_sort_rows_per_range);
+    // At the bound, and with an unknown row count: no effect.
+    in.total_rows  = max_sort_rows_per_range;
+    in.total_bytes = in.total_rows * 4;
+    CHECK(choose_sort_ranges(in).num_ranges == 1);
+    in.total_rows = 0;
+    CHECK(choose_sort_ranges(in).num_ranges == 1);
+  }
+  SECTION("auto mode")
+  {
+    in.policy.windowed_only             = false;
+    in.policy.auto_one_shot_range_bytes = GENERATE(std::size_t{0}, 10 * kGiB, 26 * kGiB);
+    CHECK(choose_sort_ranges(in).num_ranges == 5);
+  }
+  SECTION("one_shot mode")
+  {
+    in.policy.windowed_only = false;
+    in.policy.one_shot_only = true;
+    CHECK(choose_sort_ranges(in).num_ranges == 5);
+  }
+  SECTION("no more ranges than sampled rows")
+  {
+    in             = range_inputs(160, 80, 0);
+    in.sample_rows = 7;
+    CHECK(choose_sort_ranges(in).num_ranges == 7);
+    in.sample_rows = 0;
+    CHECK(choose_sort_ranges(in).num_ranges == 1);
+  }
+}
+
 TEST_CASE("Sort boundary diagnostic failure preserves completed distributed boundaries",
           "[physical_sort_sample]")
 {
@@ -1826,4 +2281,199 @@ TEST_CASE("sirius_physical_sort_partition cuts on a boundary key held once as on
   // The rows below the key with its first quarter, two more quarters, and the last quarter with
   // the rows above the key.
   CHECK(rows_of_range == std::map<std::size_t, std::size_t>{{0, 35}, {1, 25}, {2, 25}, {3, 35}});
+}
+
+// Behind a range exchange a task takes a group of pieces. Each range then leaves one sorted run,
+// not one slice per piece.
+TEST_CASE("sirius_physical_sort_partition sorts the slices of several batches into one run a range",
+          "[physical_sort_sample][physical_sort_partition]")
+{
+  auto* space = get_default_gpu_space();
+  REQUIRE(space != nullptr);
+
+  constexpr int32_t sample_rows = 24'000;
+  constexpr int32_t batch_rows  = 10'000;
+  constexpr int32_t num_batches = 5;
+  auto const wanted_ranges      = GENERATE(std::size_t{2}, std::size_t{8});
+  CAPTURE(wanted_ranges);
+
+  duckdb::vector<duckdb::BoundOrderByNode> orders;
+  orders.push_back(make_order(0, duckdb::LogicalType::INTEGER));
+  auto types =
+    sirius::from_duckdb_vec(duckdb::vector<duckdb::LogicalType>{duckdb::LogicalType::INTEGER});
+
+  // The boundaries come from one batch holding every key once.
+  std::vector<int32_t> sample_keys(sample_rows);
+  std::iota(sample_keys.begin(), sample_keys.end(), 0);
+  auto const sample_batch = make_numeric_batch<int32_t>(*space, sample_keys, cudf::type_id::INT32);
+  auto const sample_bytes = sample_batch->to_read_only().get_data()->get_size_in_bytes();
+  sirius_physical_sort_sample sample_op(types,
+                                        copy_orders(orders),
+                                        sample_rows,
+                                        sirius::op::split_equal_keys::no,
+                                        sample_bytes,
+                                        (sample_bytes + wanted_ranges - 1) / wanted_ranges);
+  compute_boundaries(sample_op, {sample_batch});
+  auto const ranges = sample_op.get_num_partitions();
+  REQUIRE(ranges > 1);
+
+  // Sorted batches that interleave: batch b holds the keys congruent to b.
+  std::vector<std::shared_ptr<cucascade::data_batch>> batches;
+  std::vector<int32_t> all_keys;
+  for (int32_t b = 0; b < num_batches; ++b) {
+    std::vector<int32_t> keys(batch_rows);
+    for (int32_t i = 0; i < batch_rows; ++i) {
+      keys[i] = (i * (sample_rows / 1000) / (batch_rows / 1000)) / num_batches * num_batches + b;
+    }
+    all_keys.insert(all_keys.end(), keys.begin(), keys.end());
+    batches.push_back(make_numeric_batch<int32_t>(*space, keys, cudf::type_id::INT32));
+  }
+  std::sort(all_keys.begin(), all_keys.end());
+
+  sirius_physical_sort_partition partition_op(types, copy_orders(orders), {0}, sample_rows);
+  partition_op.set_range_layout(sample_op.range_layout());
+  auto output =
+    partition_op.execute(pipelineable_operator_data(batches), cudf::get_default_stream());
+  auto const& runs = dynamic_cast<const sort_partition_output&>(*output);
+  REQUIRE(runs.get_data_batches().size() == runs.partitions.size());
+  // One run per range, in range order: their concatenation is every input row, sorted.
+  REQUIRE(runs.partitions.size() == ranges);
+  std::vector<int32_t> seen;
+  for (std::size_t i = 0; i < runs.partitions.size(); ++i) {
+    REQUIRE(runs.partitions[i] == i);
+    auto const table = sirius::get_cudf_table_view(*runs.get_data_batches()[i]);
+    auto const keys  = copy_column_to_host<int32_t>(table.column(0));
+    seen.insert(seen.end(), keys.begin(), keys.end());
+  }
+  REQUIRE(seen == all_keys);
+
+  // A task with one batch still leaves one slice of it per range.
+  auto single =
+    partition_op.execute(pipelineable_operator_data({batches[0]}), cudf::get_default_stream());
+  CHECK(dynamic_cast<const sort_partition_output&>(*single).partitions.size() == ranges);
+
+  // So does a retried task for each of its batches: nothing is concatenated and sorted again.
+  pipelineable_operator_data retried(batches);
+  retried.set_delivery({.original_task_id = 1, .retry_count = 1});
+  auto again           = partition_op.execute(retried, cudf::get_default_stream());
+  auto const& separate = dynamic_cast<const sort_partition_output&>(*again);
+  REQUIRE(separate.get_data_batches().size() == separate.partitions.size());
+  CHECK(separate.partitions.size() == ranges * static_cast<std::size_t>(num_batches));
+  std::vector<int32_t> retried_keys;
+  for (std::size_t i = 0; i < separate.partitions.size(); ++i) {
+    auto const table = sirius::get_cudf_table_view(*separate.get_data_batches()[i]);
+    auto const keys  = copy_column_to_host<int32_t>(table.column(0));
+    CHECK(std::is_sorted(keys.begin(), keys.end()));
+    retried_keys.insert(retried_keys.end(), keys.begin(), keys.end());
+  }
+  std::sort(retried_keys.begin(), retried_keys.end());
+  CHECK(retried_keys == all_keys);
+
+  partition_op.on_finalize_operator();
+}
+
+TEST_CASE("sirius_physical_sort_partition groups the pieces of a range into runs",
+          "[physical_sort_sample][physical_sort_partition]")
+{
+  using piece = sirius_physical_sort_partition::run_piece;
+  using runs  = std::vector<std::size_t>;
+  // 100 bytes a run, 50 characters a string column.
+  auto const plan = [](std::vector<piece> const& pieces, bool separate = false) {
+    return sirius_physical_sort_partition::plan_runs(pieces, separate, 100, 50);
+  };
+  // Pieces are packed in order up to the byte limit.
+  CHECK(plan({{40, 4, {}}, {40, 4, {}}, {40, 4, {}}}) == runs{2, 1});
+  // A piece larger than the limit is a run of its own.
+  CHECK(plan({{500, 4, {}}, {10, 1, {}}}) == runs{1, 1});
+  CHECK(plan({{10, 1, {}}, {500, 4, {}}}) == runs{1, 1});
+  // The measured characters of each string column count apart from the bytes.
+  CHECK(plan({{10, 1, {30, 0}}, {10, 1, {20, 40}}, {10, 1, {1, 20}}}) == runs{2, 1});
+  CHECK(plan({{10, 1, {30}}, {10, 1, {30}}}) == runs{1, 1});
+  CHECK(plan({{10, 1, {25}}, {10, 1, {25}}}) == runs{2});
+  CHECK(plan({{10, 1, {80}}, {10, 1, {1}}}) == runs{1, 1});
+  // cuDF's row limit.
+  auto const most = static_cast<std::size_t>(std::numeric_limits<cudf::size_type>::max());
+  CHECK(plan({{1, most - 1, {}}, {1, 1, {}}, {1, 1, {}}}) == runs{2, 1});
+  // A retried task: every piece is a run.
+  CHECK(plan({{10, 1, {}}, {10, 1, {}}, {10, 1, {}}}, true) == runs{1, 1, 1});
+  CHECK(plan({}).empty());
+}
+
+TEST_CASE("sirius_physical_sort_partition measures the characters of each slice",
+          "[physical_sort_sample][physical_sort_partition]")
+{
+  auto* space = get_default_gpu_space();
+  REQUIRE(space != nullptr);
+  auto const stream = default_stream();
+  auto const mr     = get_resource_ref(*space);
+
+  std::vector<std::unique_ptr<cudf::column>> columns;
+  columns.push_back(make_string_column({"a", "bb", "ccc", "dddd", "", "ffffff"}, stream, mr));
+  // Not a string column: its values are never read.
+  columns.push_back(cudf::make_numeric_column(
+    cudf::data_type{cudf::type_id::INT32}, 6, cudf::mask_state::UNALLOCATED, stream, mr));
+  columns.push_back(make_string_column({"", "", "xy", "", "z", ""}, stream, mr));
+  cudf::table const table(std::move(columns));
+  using bytes = std::vector<std::vector<std::size_t>>;
+
+  // One entry per slice, holding the string columns in column order.
+  CHECK(sirius_physical_sort_partition::string_bytes_by_slice(
+          table.view(), {0, 2, 2, 5, 6}, stream, mr) == bytes{{3, 0}, {0, 0}, {7, 3}, {6, 0}});
+  // A view that starts inside the columns.
+  auto const tail = cudf::slice(table.view(), {1, 6}, stream).front();
+  CHECK(sirius_physical_sort_partition::string_bytes_by_slice(tail, {0, 1, 5}, stream, mr) ==
+        bytes{{2, 0}, {13, 3}});
+  // No string column: nothing to measure.
+  auto const numbers = table.view().select({1});
+  CHECK(sirius_physical_sort_partition::string_bytes_by_slice(numbers, {0, 6}, stream, mr) ==
+        bytes(1));
+}
+
+TEST_CASE("sirius_physical_sort_partition sorts a run of several batches on every sort key",
+          "[physical_sort_sample][physical_sort_partition]")
+{
+  auto* space = get_default_gpu_space();
+  REQUIRE(space != nullptr);
+
+  // Two batches sorted on (key, value) whose values interleave: the first holds the even values
+  // of every key and the second the odd ones. The boundaries are on the key alone.
+  constexpr int rows = 100;
+  auto orders = two_key_orders(duckdb::OrderType::ASCENDING, duckdb::OrderByNullType::NULLS_LAST);
+  std::vector<std::shared_ptr<cucascade::data_batch>> batches;
+  for (int b = 0; b < 2; ++b) {
+    std::vector<int32_t> key(rows), value(rows);
+    for (int i = 0; i < rows; ++i) {
+      key[i]   = i / 10;
+      value[i] = 2 * (i % 10) + b;
+    }
+    batches.push_back(make_prefix_batch(*space, key, std::vector<bool>(rows, true), value));
+  }
+
+  auto sample_op = make_fine_two_key_sample(copy_orders(orders), 2 * rows);
+  sample_op.set_boundary_key_count(1);
+  compute_boundaries(sample_op, batches);
+  REQUIRE(sample_op.get_num_partitions() > 1);
+
+  sirius_physical_sort_partition partition_op(two_int_types(), copy_orders(orders), {0, 1}, 0);
+  partition_op.set_range_layout(sample_op.range_layout());
+  auto output =
+    partition_op.execute(pipelineable_operator_data(batches), cudf::get_default_stream());
+  auto const& runs = dynamic_cast<const sort_partition_output&>(*output);
+  REQUIRE(runs.get_data_batches().size() == runs.partitions.size());
+
+  std::size_t total_rows = 0;
+  std::set<std::size_t> ranges_seen;
+  for (std::size_t i = 0; i < runs.partitions.size(); ++i) {
+    // One run per range.
+    CHECK(ranges_seen.insert(runs.partitions[i]).second);
+    auto const table  = sirius::get_cudf_table_view(*runs.get_data_batches()[i]);
+    auto const keys   = copy_column_to_host<int32_t>(table.column(0));
+    auto const values = copy_column_to_host<int32_t>(table.column(1));
+    total_rows += keys.size();
+    for (std::size_t r = 1; r < keys.size(); ++r) {
+      INFO("range " << runs.partitions[i] << " row " << r);
+      CHECK(std::pair{keys[r - 1], values[r - 1]} <= std::pair{keys[r], values[r]});
+    }
+  }
+  CHECK(total_rows == 2 * rows);
 }

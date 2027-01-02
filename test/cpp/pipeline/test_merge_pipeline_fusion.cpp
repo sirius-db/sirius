@@ -25,6 +25,7 @@
 
 #include <catch.hpp>
 #include <utils/pipeline_conversion_test_utils.hpp>
+#include <utils/scoped_sirius_setting.hpp>
 #include <utils/sirius_test_env.hpp>
 #include <utils/transparent_execution_test_utils.hpp>
 
@@ -410,6 +411,9 @@ TEST_CASE_METHOD(merge_fusion_fixture,
   // Total-input sinks can accept fusion because they already buffer their input.
   SECTION("ORDER BY after GROUP BY fuses MERGE_GROUP_BY into ORDER_BY")
   {
+    // The per-batch local sort: ORDER_BY runs in the pipeline of its input. With run coalescing
+    // a PASSTHROUGH_SINK ends that pipeline; see the next section.
+    sirius::test::scoped_sirius_setting const per_batch(*con, "sort_coalesce_runs", false);
     sirius::test::with_initialized_engine(
       *con,
       "SELECT n_regionkey, count(*) AS c FROM nation GROUP BY n_regionkey ORDER BY c DESC",
@@ -438,6 +442,53 @@ TEST_CASE_METHOD(merge_fusion_fixture,
 
         // Global sort chain stays above the local ORDER_BY pipeline.
         CHECK(merge != merge_sort);
+      });
+  }
+
+  SECTION("ORDER BY with run coalescing fuses MERGE_GROUP_BY into the PASSTHROUGH_SINK below it")
+  {
+    sirius::test::scoped_sirius_setting const coalescing(*con, "sort_coalesce_runs", true);
+    sirius::test::with_initialized_engine(
+      *con,
+      "SELECT n_regionkey, count(*) AS c FROM nation GROUP BY n_regionkey ORDER BY c DESC",
+      [&](sirius::sirius_engine& engine) {
+        INFO(dump_pipeline_shapes(engine.new_scheduled));
+
+        const auto* merge =
+          pipeline_containing(engine.new_scheduled, SiriusPhysicalOperatorType::MERGE_GROUP_BY);
+        const auto* order =
+          pipeline_containing(engine.new_scheduled, SiriusPhysicalOperatorType::ORDER_BY);
+        const auto* merge_sort =
+          pipeline_containing(engine.new_scheduled, SiriusPhysicalOperatorType::MERGE_SORT);
+
+        REQUIRE(merge != nullptr);
+        REQUIRE(order != nullptr);
+        REQUIRE(merge_sort != nullptr);
+
+        // MERGE_GROUP_BY fuses into the pipeline of the sink that consumes it, which feeds
+        // ORDER_BY's input port.
+        CHECK(pipeline_contains_both(engine.new_scheduled,
+                                     SiriusPhysicalOperatorType::MERGE_GROUP_BY,
+                                     SiriusPhysicalOperatorType::PASSTHROUGH_SINK));
+        REQUIRE(merge->get_sink());
+        CHECK(merge->get_sink()->type == SiriusPhysicalOperatorType::PASSTHROUGH_SINK);
+
+        // ORDER_BY starts the pipeline that SORT_KEY_SAMPLE ends, so one sort task can claim
+        // several of the merge's batches.
+        CHECK(merge != order);
+        REQUIRE(order->get_source());
+        CHECK(order->get_source()->type == SiriusPhysicalOperatorType::ORDER_BY);
+        REQUIRE(order->get_sink());
+        CHECK(order->get_sink()->type == SiriusPhysicalOperatorType::SORT_KEY_SAMPLE);
+
+        // The sort reads the merge's batches as they arrive.
+        auto* port = order->get_source()->try_get_port("default");
+        REQUIRE(port != nullptr);
+        CHECK(port->type == sirius::op::MemoryBarrierType::PARTIAL);
+        CHECK(port->src_pipeline.get() == merge);
+
+        // Global sort chain stays above the local ORDER_BY pipeline.
+        CHECK(order != merge_sort);
       });
   }
 

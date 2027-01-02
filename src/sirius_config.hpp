@@ -94,8 +94,35 @@ constexpr uint64_t BUILD_PROBE_HASH_TABLE_BYTES_PER_ROW = 16;
 /// cross-device overhead; above it, the multi-GPU floor of `num_gpus` partitions kicks in.
 constexpr uint64_t PARTITION_SMALL_TABLE_BYTES_PER_GPU = 16ULL * 1024 * 1024;  // 16 MB
 
-/// Fraction of available GPU memory used per sort partition when max_sort_partition_bytes is 0.
+/// Fraction of a GPU's memory limit used per sort partition when max_sort_partition_bytes is 0.
+/// With sort_partition_auto_sizing off, and for the sort under a framed window: of the GPU memory
+/// free when the range boundaries are chosen.
 constexpr double DEFAULT_MAX_SORT_PARTITION_MEMORY_FRACTION = 0.33;
+
+/// Default for sort_partition_auto_sizing: SORT_SAMPLE derives the number of sort ranges of an
+/// ORDER BY from the GPU memory limit, the merge route and the number of GPUs
+/// (op::choose_sort_ranges). Off: the data size over max_sort_partition_memory_fraction of the
+/// GPU memory free at that moment.
+constexpr bool DEFAULT_SORT_PARTITION_AUTO_SIZING = true;
+
+/// Default for sort_coalesce_memory_fraction: the share of one GPU's memory that the inputs of the
+/// local sorts running at the same time may add up to. One sorted run is at most this fraction
+/// of the GPU's memory divided by sort_coalesce_concurrent_runs.
+///
+/// Why 0.25: a coalesced sort task holds its input batches, their concatenation, the sort's
+/// scratch and the sorted copy, about 3.3 times the run, so the sorts running at once stay near
+/// 80% of the GPU at their peak only while each of them sorts a full run.
+inline constexpr double DEFAULT_SORT_COALESCE_MEMORY_FRACTION = 0.25;
+
+/// Default for sort_coalesce_concurrent_runs: how many full runs one GPU sorts at the same time.
+/// One run is sort_coalesce_memory_fraction of the GPU divided by this, and a GPU starts another
+/// sort only while the inputs of its running sorts stay within the fraction. 0: a run is the
+/// fraction divided by the GPU executor thread count and every thread may sort one.
+///
+/// Why 2: the sort is a small part of the work on the batches it reads, so two at a time keep up
+/// with the scan, and a run of an eighth of the GPU covers several scan batches, which is what
+/// lowers the number of runs per range partition and so the merge passes.
+inline constexpr uint64_t DEFAULT_SORT_COALESCE_CONCURRENT_RUNS = 2;
 
 /// Default for sort_merge_max_fan_in: the most runs one MERGE_SORT task reads. A partition with
 /// more runs is merged in passes.
@@ -320,8 +347,14 @@ struct operator_params {
   /// Maximum bytes per sort partition (0 = auto based on max_sort_partition_memory_fraction).
   uint64_t max_sort_partition_bytes = 0;
 
-  /// Fraction of available GPU memory per sort partition when max_sort_partition_bytes is 0.
+  /// Fraction of GPU memory per sort partition when max_sort_partition_bytes is 0: of a GPU's
+  /// limit with sort_partition_auto_sizing, of the memory free at that moment without it.
   double max_sort_partition_memory_fraction = config::DEFAULT_MAX_SORT_PARTITION_MEMORY_FRACTION;
+
+  /// Whether SORT_SAMPLE derives the number of sort ranges of an ORDER BY from the GPU memory
+  /// limit and the merge route (SET sort_partition_auto_sizing); false = from the GPU memory free
+  /// when the boundaries are chosen.
+  bool sort_partition_auto_sizing = config::DEFAULT_SORT_PARTITION_AUTO_SIZING;
 
   /// Merge path for MERGE_SORT (SET sort_merge_mode): auto, windowed or one_shot.
   sort_merge_mode sort_merge_mode_setting = sort_merge_mode::automatic;
@@ -342,6 +375,35 @@ struct operator_params {
   /// Bit set of config::sort_merge_rule values: the merge rules that are switched off (0 = all
   /// in force; the default switches off the one-shot cold-start estimate only).
   uint64_t sort_merge_disabled_rules = config::DEFAULT_SORT_MERGE_DISABLED_RULES;
+
+  /// Whether the local sort of ORDER BY orders string keys and multi-column keys by radix sorts
+  /// over an encoding of the keys (SET sort_key_encoding) instead of cuDF's comparison sort.
+  bool sort_key_encoding = true;
+
+  /// Whether ORDER BY sorts groups of input batches as one run each, so a range partition
+  /// receives few large runs instead of one per input batch (SET sort_coalesce_runs).
+  bool sort_coalesce_runs = true;
+
+  /// Share of one GPU's memory for the inputs of concurrently running local sorts; one run is at
+  /// most this fraction of the GPU divided by sort_coalesce_concurrent_runs.
+  double sort_coalesce_memory_fraction = config::DEFAULT_SORT_COALESCE_MEMORY_FRACTION;
+
+  /// Full runs one GPU sorts at the same time (SET sort_coalesce_concurrent_runs). 0: one per GPU
+  /// executor thread, with no bound on how many sorts run at once.
+  uint64_t sort_coalesce_concurrent_runs = config::DEFAULT_SORT_COALESCE_CONCURRENT_RUNS;
+
+  /// Whether a coalescing local sort and the range partitioning of ORDER BY are scheduled ahead
+  /// of the tasks that produce their input, and that producer is held back while twice
+  /// sort_coalesce_memory_fraction of every GPU is waiting, unsorted for the local sort or sorted
+  /// for the range partitioning (SET sort_input_backpressure). Off: plan order, and no producer
+  /// is held back.
+  bool sort_input_backpressure = true;
+
+  /// Whether runs are also coalesced when a sort key is a string. It applies only while
+  /// sort_key_encoding is on: the encoded sort costs the same per row at any run size, while
+  /// cuDF's comparison sort of string keys gets slower per row as a run grows, by more than the
+  /// saved merge passes give back for keys with many distinct values.
+  bool sort_coalesce_string_keys = true;
 
   /// Target size (bytes) per hash partition for joins and group-bys.
   uint64_t hash_partition_bytes = config::DEFAULT_HASH_PARTITION_BYTES;
