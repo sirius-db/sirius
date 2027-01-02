@@ -26,7 +26,9 @@
 #include <catch.hpp>
 
 #include <array>
+#include <chrono>
 #include <future>
+#include <optional>
 
 namespace {
 using fault = sirius::test::scoped_cuda_status_fault;
@@ -80,4 +82,67 @@ TEST_CASE("Simpatico's drain makes the wait a pending synchronize_stream fault c
   fault injection{fault::synchronize_stream, cudaErrorInvalidValue, 0, stream.value()};
   CHECK(simpatico::synchronize_distinct(streams) == cudaErrorInvalidValue);
   CHECK(injection.consumed());
+}
+
+TEST_CASE("rearm chains a stream-scoped follow-up fault from on_match", "[cuda_status_fault]")
+{
+  rmm::cuda_set_device_raii device{rmm::cuda_device_id{0}};
+  rmm::cuda_stream first;
+  rmm::cuda_stream second;
+  cudaEvent_t event = nullptr;
+  REQUIRE(cudaEventCreateWithFlags(&event, cudaEventDisableTiming) == cudaSuccess);
+
+  cudaStream_t observed = nullptr;
+  bool follow_up_fired  = false;
+  std::optional<fault> injection;
+  injection.emplace(fault::record_event, cudaSuccess, 0, nullptr, std::chrono::milliseconds{}, [&] {
+    observed = injection->matched_stream();
+    injection->rearm(fault::synchronize_stream_unjoined,
+                     cudaErrorInvalidValue,
+                     0,
+                     observed,
+                     std::chrono::milliseconds{},
+                     [&] { follow_up_fired = true; });
+  });
+
+  CHECK(cudaEventRecord(event, first.value()) == cudaSuccess);
+  CHECK(observed == first.value());
+  CHECK_FALSE(injection->consumed());
+  // Unmatched stream still synchronizes normally and does not consume the chained fault.
+  CHECK(cudaStreamSynchronize(second.value()) == cudaSuccess);
+  CHECK_FALSE(follow_up_fired);
+  // Real stream queries are left untouched for synchronize_stream_unjoined.
+  REQUIRE(cudaEventSynchronize(event) == cudaSuccess);
+  CHECK(cudaStreamQuery(first.value()) == cudaSuccess);
+  CHECK(cudaStreamSynchronize(first.value()) == cudaErrorInvalidValue);
+  CHECK(follow_up_fired);
+  CHECK(injection->consumed());
+  CHECK(injection->matched_stream() == first.value());
+
+  injection.reset();
+  REQUIRE(cudaStreamSynchronize(first.value()) == cudaSuccess);
+  REQUIRE(cudaEventDestroy(event) == cudaSuccess);
+}
+
+TEST_CASE("select_device fault intercepts cudaSetDevice and supports rearm", "[cuda_status_fault]")
+{
+  int initial_device = 0;
+  REQUIRE(cudaGetDevice(&initial_device) == cudaSuccess);
+  bool chained_fired = false;
+  std::optional<fault> injection;
+  injection.emplace(
+    fault::select_device, cudaErrorInvalidDevice, 1, nullptr, std::chrono::milliseconds{}, [&] {
+      injection->rearm(
+        fault::select_device, cudaErrorInvalidValue, 0, nullptr, std::chrono::milliseconds{}, [&] {
+          chained_fired = true;
+        });
+    });
+  CHECK(cudaSetDevice(initial_device) == cudaSuccess);
+  CHECK_FALSE(injection->consumed());
+  CHECK(cudaSetDevice(initial_device) == cudaErrorInvalidDevice);
+  CHECK_FALSE(chained_fired);
+  CHECK(cudaSetDevice(initial_device) == cudaErrorInvalidValue);
+  CHECK(chained_fired);
+  CHECK(injection->consumed());
+  CHECK(cudaSetDevice(initial_device) == cudaSuccess);
 }

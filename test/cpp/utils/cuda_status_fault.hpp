@@ -85,7 +85,20 @@ class scoped_cuda_status_fault {
   ~scoped_cuda_status_fault();
   scoped_cuda_status_fault(scoped_cuda_status_fault const&)            = delete;
   scoped_cuda_status_fault& operator=(scoped_cuda_status_fault const&) = delete;
+  // Replaces the armed calling-thread fault with a new one-shot specification while keeping this
+  // guard's lifetime and recorded stream history intact. Safe to invoke from @p on_match to chain
+  // a follow-up fault (such as failing cleanup synchronization after a submission failure). Throws
+  // std::invalid_argument for acquire_stream or no-op specifications and std::logic_error if no
+  // calling-thread fault is currently armed.
+  void rearm(operation op,
+             cudaError_t status,
+             std::size_t skip                = 0,
+             cudaStream_t matching_stream    = nullptr,
+             std::chrono::milliseconds delay = {},
+             std::function<void()> on_match  = {});
   bool consumed() const noexcept;
+  // Stream passed to the most recently matched calling-thread CUDA call, or nullptr if none
+  cudaStream_t matched_stream() const noexcept;
   // Distinct recorded streams, including those of injected failures
   std::size_t observed_stream_count() const noexcept;
   bool all_submitted_streams_joined() const noexcept;

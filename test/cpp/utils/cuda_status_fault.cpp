@@ -57,8 +57,9 @@ struct thread_fault {
   cudaStream_t matching_stream;
   std::chrono::milliseconds delay;
   std::function<void()> on_match;
-  bool consumed     = false;
-  bool invalid_join = false;
+  bool consumed               = false;
+  bool invalid_join           = false;
+  cudaStream_t matched_stream = nullptr;
   std::vector<submitted_stream> streams;
   // The stream a queued delay holds, and whether its callback is still sleeping.
   cudaStream_t delayed_stream = nullptr;
@@ -90,16 +91,20 @@ cudaError_t take_status(int operation, cudaStream_t stream = nullptr)
     --armed_fault->skip;
     return cudaSuccess;
   }
-  armed_fault->consumed = true;
-  if (armed_fault->on_match) { armed_fault->on_match(); }
-  if (armed_fault->delay.count() != 0 && stream != nullptr) {
+  auto const status           = armed_fault->status;
+  auto const delay            = armed_fault->delay;
+  auto on_match               = std::move(armed_fault->on_match);
+  armed_fault->consumed       = true;
+  armed_fault->matched_stream = stream;
+  if (on_match) { on_match(); }
+  if (delay.count() != 0 && stream != nullptr) {
     struct held_delay {
       std::chrono::milliseconds duration;
       std::shared_ptr<std::atomic<bool>> holding;
     };
     auto holding      = std::make_shared<std::atomic<bool>>(true);
-    auto payload      = std::make_unique<held_delay>(held_delay{armed_fault->delay, holding});
-    auto const status = cudaLaunchHostFunc(
+    auto payload      = std::make_unique<held_delay>(held_delay{delay, holding});
+    auto const launch = cudaLaunchHostFunc(
       stream,
       [](void* value) {
         std::unique_ptr<held_delay> retained{static_cast<held_delay*>(value)};
@@ -107,12 +112,14 @@ cudaError_t take_status(int operation, cudaStream_t stream = nullptr)
         retained->holding->store(false, std::memory_order_release);
       },
       payload.get());
-    if (status != cudaSuccess) { return status; }
+    if (launch != cudaSuccess) { return launch; }
     (void)payload.release();
-    armed_fault->delayed_stream = stream;
-    armed_fault->delay_holding  = std::move(holding);
+    if (armed_fault) {
+      armed_fault->delayed_stream = stream;
+      armed_fault->delay_holding  = std::move(holding);
+    }
   }
-  return armed_fault->status;
+  return status;
 }
 
 // Marks @p stream as holding work that no later synchronization has yet joined.
@@ -193,11 +200,40 @@ scoped_cuda_status_fault::~scoped_cuda_status_fault()
     armed_fault.reset();
   }
 }
+void scoped_cuda_status_fault::rearm(operation op,
+                                     cudaError_t status,
+                                     std::size_t skip,
+                                     cudaStream_t matching_stream,
+                                     std::chrono::milliseconds delay,
+                                     std::function<void()> on_match)
+{
+  if (operation_ == acquire_stream || op == acquire_stream) {
+    throw std::invalid_argument("CUDA stream acquisition faults cannot be rearmed");
+  }
+  if (status == cudaSuccess && delay.count() == 0 && !on_match) {
+    throw std::invalid_argument("CUDA fault must inject an error, delay, or callback");
+  }
+  if (!armed_fault) { throw std::logic_error("no CUDA status fault is armed on this thread"); }
+  operation_                   = op;
+  armed_fault->operation       = op;
+  armed_fault->status          = status;
+  armed_fault->skip            = skip;
+  armed_fault->matching_stream = matching_stream;
+  armed_fault->delay           = delay;
+  armed_fault->on_match        = std::move(on_match);
+  armed_fault->consumed        = false;
+  armed_fault->matched_stream  = nullptr;
+}
 bool scoped_cuda_status_fault::consumed() const noexcept
 {
   if (operation_ == acquire_stream) { return acquisition_status.load() == cudaSuccess; }
   auto const* fault = calling_thread_fault();
   return fault == nullptr || fault->consumed;
+}
+cudaStream_t scoped_cuda_status_fault::matched_stream() const noexcept
+{
+  auto const* fault = operation_ == acquire_stream ? nullptr : calling_thread_fault();
+  return fault == nullptr ? nullptr : fault->matched_stream;
 }
 std::size_t scoped_cuda_status_fault::observed_stream_count() const noexcept
 {

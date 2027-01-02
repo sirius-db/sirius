@@ -215,6 +215,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     test/cpp/expression_evaluator/test_nvrtc_lifetime_fault.cpp
     test/cpp/operator/test_dynamic_filter_accumulation_fault.cpp
     test/cpp/exec/test_shutdown_device_selection_fault.cpp
+    test/cpp/operator/test_dynamic_filter_unite_fault.cpp
     test/cpp/utils/cuda_status_fault.cpp
     test/cpp/utils/test_cuda_status_fault.cpp
     src/sirius_extension_entry.cpp
