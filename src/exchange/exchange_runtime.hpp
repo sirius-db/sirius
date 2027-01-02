@@ -41,6 +41,9 @@ constexpr std::size_t max_frame_bytes = std::size_t{1} << 30;
 /// The most TCP lanes a worker may have.
 constexpr std::uint32_t max_tcp_lanes = 64;
 
+/// Local offer for the complete notification, including the staging envelope.
+constexpr std::uint32_t default_notification_bytes = 2u << 20;
+
 /// Ring sizing: @p send_frames staging frames shared by all peers, and @p recv_frames_per_peer
 /// frames (credits) for each peer, each @p frame_bytes, a positive multiple of 256. A write covers
 /// consecutive frames, up to half of the smaller of a peer's credits and the send frames. The
@@ -59,6 +62,8 @@ struct nixl_exchange_options {
   /// TCP lanes per worker (at most max_tcp_lanes); 0 shares 16 among the workers on this host.
   std::uint32_t tcp_lanes = 0;
   transport::options transport_options;
+  /// Upper bound on one NIXL notification. Each peer probes the smaller offer.
+  std::uint32_t notification_bytes{default_notification_bytes};
 };
 
 /**

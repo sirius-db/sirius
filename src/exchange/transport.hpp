@@ -46,6 +46,7 @@ class memory_space;
 }  // namespace cucascade
 
 namespace sirius::exchange {
+struct stream_schema;
 
 /**
  * @brief Moves batches between the workers of an exchange, through a fabric.
@@ -112,6 +113,13 @@ class transport {
     /// current time. Must not block; a throw fails the transport. Unset: no ticks.
     std::function<void(std::chrono::steady_clock::time_point now)> on_tick;
     std::chrono::milliseconds tick_interval{100};
+    /// The static service drops failed or retired, unattached streams. Only
+    /// consulted by the engine, never under the sender queue lock.
+    std::function<bool(stream_id)> discard;
+    /// Independently bound queued descriptors and incoming metadata, including
+    /// frame bitmaps. The peer budget is part of the process budget.
+    std::size_t peer_metadata_bytes{64u << 20};
+    std::size_t metadata_bytes{256u << 20};
   };
 
   /**
@@ -150,6 +158,8 @@ class transport {
   /// an owner that shuts down while other threads may still be inside the transport, which they
   /// keep alive until they return. The destructor calls it.
   void stop();
+  void declare_stream(stream_id stream, stream_schema schema);
+  void detached(stream_id stream, bool retired);
 
   transport(transport const&)            = delete;
   transport& operator=(transport const&) = delete;
@@ -177,8 +187,9 @@ class transport {
             std::optional<std::uint64_t> number = std::nullopt);
 
   /// No more batches of @p stream to worker @p to. Call once per stream and worker, after its last
-  /// send(): a second close, or a send after it, fails the transport on the peer. The stream's
-  /// count of batches sent to @p to goes with it.
+  /// send(). A planned route rejects another close or send until retirement. Unplanned
+  /// callers may reuse an id once the previous round has ended at both ends. The end
+  /// carries the number of batches sent to @p to.
   /// @throws the transport's error once it has failed.
   /// @param input Size represented by a collective contribution. Ordinary streams leave it empty.
   void close(stream_id stream, worker_t to, input_estimate input = {});

@@ -61,6 +61,7 @@ class loopback_hub {
     std::optional<std::size_t> max_write_bytes;
     /// Hold even failed writes pending until the sender, or both endpoints, poll during shutdown.
     write_completion complete_writes = write_completion::normal;
+    std::size_t notification_bytes   = UINT32_MAX;
   };
 
   loopback_hub(worker_t world, options opts)
@@ -149,6 +150,10 @@ class loopback_hub {
       return _next++;
     }
 
+    std::size_t notification_limit(worker_t) const override
+    {
+      return _hub._opts.notification_bytes;
+    }
     std::size_t max_write_bytes(worker_t peer) const override
     {
       return _hub._opts.max_write_bytes.value_or(fabric::max_write_bytes(peer));

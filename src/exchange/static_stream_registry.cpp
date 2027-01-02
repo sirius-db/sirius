@@ -237,6 +237,14 @@ void static_stream_registry::shut_down(std::exception_ptr error)
   _receivers.clear();
 }
 
+bool static_stream_registry::discard(inbox_key const& key) const
+{
+  std::lock_guard lock{_mutex};
+  return _failed.contains(key.execution) ||
+         (!_receivers.contains(key) &&
+          (_detached.contains(key) || _retired.contains(key.execution)));
+}
+
 bool static_stream_registry::retired(execution_id execution) const
 {
   std::lock_guard lock{_mutex};

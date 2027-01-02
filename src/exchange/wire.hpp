@@ -55,6 +55,7 @@ struct batch_header {
 
 /// A column of @p type can travel: fixed-width or STRING.
 [[nodiscard]] bool sendable(cudf::data_type type);
+[[nodiscard]] std::uint16_t wire_type_tag(cudf::type_id type);
 
 [[nodiscard]] std::vector<std::uint8_t> encode_header(batch_header const& header);
 

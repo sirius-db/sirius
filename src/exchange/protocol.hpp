@@ -79,6 +79,18 @@ struct abort {
 
 using notification = std::variant<frame, credit_message, end, error_message, abort>;
 
+[[nodiscard]] bool is_frame(std::string_view body);
+/// Check the inner frame and its authorized slice before copying from a host mirror.
+void check_staged(std::string_view body,
+                  std::size_t budget,
+                  worker_t from,
+                  worker_t self,
+                  std::uint32_t first,
+                  std::uint32_t count,
+                  std::size_t frame_size,
+                  std::uint64_t offset,
+                  std::uint64_t bytes);
+
 [[nodiscard]] std::string encode(notification const& value, std::size_t budget = UINT32_MAX);
 [[nodiscard]] notification decode(std::string_view bytes, std::size_t budget = UINT32_MAX);
 

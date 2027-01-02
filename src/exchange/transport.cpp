@@ -17,8 +17,12 @@
 #include "exchange/transport.hpp"
 
 #include "data/batch_positions.hpp"
+#include "data/data_batch_utils.hpp"
 #include "exchange/batch_io.hpp"
 #include "exchange/messages.hpp"
+#include "exchange/protocol.hpp"
+#include "exchange/stream_progress.hpp"
+#include "exchange/stream_schema.hpp"
 #include "log/logging.hpp"
 #include "sirius/exception.hpp"
 
@@ -31,6 +35,7 @@
 #include <cucascade/memory/memory_space.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <deque>
 #include <limits>
 #include <map>
@@ -42,7 +47,9 @@
 namespace sirius::exchange {
 namespace {
 
-using clock = std::chrono::steady_clock;
+using clock                                = std::chrono::steady_clock;
+constexpr std::size_t max_tracking_records = 1u << 20;
+constexpr std::size_t max_streams_per_peer = 1u << 16;
 
 /// Where sender @p from's frames sit in receiver @p to's ring: one slot per peer, in worker order.
 std::uint32_t slot_of(worker_t from, worker_t to) { return from < to ? from : from - 1; }
@@ -134,6 +141,36 @@ struct transport::engine {
   cucascade::memory::memory_space* host;
   callbacks cb;
   options opts;
+  stream_schemas schemas;
+  std::vector<std::size_t> limits;
+  std::atomic<bool> recheck{false};
+
+  struct metadata_usage {
+    std::vector<std::size_t> peers;
+    std::size_t total{};
+    void reserve(worker_t peer, std::size_t bytes, options const& opts)
+    {
+      if (bytes > opts.peer_metadata_bytes - peers[peer] || bytes > opts.metadata_bytes - total) {
+        throw invalid_input_exception("exchange: metadata budget exceeded for worker {}", peer);
+      }
+      peers[peer] += bytes;
+      total += bytes;
+    }
+    void release(worker_t peer, std::size_t bytes)
+    {
+      peers[peer] -= bytes;
+      total -= bytes;
+    }
+  };
+  metadata_usage queued_metadata;
+  metadata_usage received_metadata;
+  std::size_t tracking_records{};
+  std::vector<std::size_t> peer_streams;
+
+  std::string failure(worker_t peer, distributed_query_id query, std::string const& what) const
+  {
+    return protocol::encode(protocol::abort{execution_of(query), 0, 0, 0, what}, limits.at(peer));
+  }
   int device{0};
   std::uint32_t credits_per_peer{0};
   /// The most frames one write covers: half of the smaller of a peer's credits and the send
@@ -153,9 +190,31 @@ struct transport::engine {
     std::uint64_t batch;
     std::shared_ptr<outgoing_batch> out;
     input_estimate input{};
+    std::optional<std::uint64_t> position{};
+    std::vector<std::uint8_t> header{};
+    stream_binding binding{};
+    [[nodiscard]] std::size_t charge() const { return sizeof(queued) + header.size(); }
   };
   std::vector<std::deque<queued>> queues;
-  std::vector<std::map<stream_id, batch_positions>> sent;
+  // A disengaged entry marks a closed planned route until forget(). Release
+  // the positions on close, just as for a reusable low-level round.
+  std::vector<std::map<stream_id, std::optional<batch_positions>>> sent;
+
+  batch_positions* find_sender(worker_t to, stream_id stream)
+  {
+    auto it = sent[to].find(stream);
+    if (it == sent[to].end()) { return nullptr; }
+    if (!it->second) {
+      throw invalid_input_exception("exchange: stream {} to worker {} already closed", stream, to);
+    }
+    return &*it->second;
+  }
+
+  batch_positions& sender(worker_t to, stream_id stream)
+  {
+    if (auto* state = find_sender(to, stream)) { return *state; }
+    return sent[to][stream].emplace();
+  }
   std::size_t queued_bytes{0};
 
   // ---- engine thread only --------------------------------------------------------------------
@@ -182,7 +241,7 @@ struct transport::engine {
     /// The first of message.frames send frames not yet written.
     std::uint32_t send_frame;
     /// The frames not yet written; its recv_frame is chosen per write.
-    frame_message message;
+    protocol::frame message;
     /// The batch, held until its last frame is staged.
     std::shared_ptr<outgoing_batch> batch;
     bool copy_done{false};
@@ -203,7 +262,12 @@ struct transport::engine {
     std::unique_ptr<incoming_batch> in;
     std::vector<bool> seen;
     std::uint32_t copied{0};
-    std::vector<frame_message> waiting;
+    std::vector<protocol::frame> waiting;
+    std::optional<std::uint64_t> position;
+    std::uint64_t bytes{};
+    std::size_t charge    = 0;
+    std::uint32_t copying = 0;
+    bool discard          = false;
     bool asked_for_room{false};
   };
   std::map<landing_key, landing> landings;
@@ -218,7 +282,7 @@ struct transport::engine {
   std::deque<copy_out> copies;  // in receive-stream order
 
   struct stream_end {
-    std::uint64_t delivered{0};
+    stream_progress progress{max_tracking_records};
     std::optional<std::uint64_t> expected;
     input_estimate input{};
   };
@@ -255,6 +319,10 @@ struct transport::engine {
     if (send_ring.frame_bytes() != recv_ring.frame_bytes()) {
       throw sirius::invalid_input_exception("exchange: send and receive frames differ in size");
     }
+    queued_metadata.peers.resize(world);
+    received_metadata.peers.resize(world);
+    peer_streams.resize(world);
+    limits.resize(world);
     queues.resize(world);
     sent.resize(world);
     out.resize(world);
@@ -263,6 +331,11 @@ struct transport::engine {
     for (worker_t peer = 0; peer < world; ++peer) {
       if (peer == fab.worker()) { continue; }
       auto const first = slot_of(fab.worker(), peer) * credits_per_peer;
+      limits[peer]     = std::min<std::size_t>(UINT32_MAX, fab.notification_limit(peer));
+      if (limits[peer] < 101) {
+        throw invalid_input_exception(
+          "exchange: notification budget cannot carry control messages");
+      }
       out[peer].outstanding.resize(credits_per_peer);
       for (std::uint32_t i = 0; i < credits_per_peer; ++i) {
         out[peer].credits.push_back(first + i);
@@ -294,7 +367,65 @@ struct transport::engine {
 
   // ---- receiving -----------------------------------------------------------------------------
 
-  void on_frame(worker_t from, frame_message m)
+  stream_end& round(worker_t from, stream_id id)
+  {
+    auto [it, added] = ends.try_emplace({from, id});
+    if (added) {
+      if (++peer_streams[from] > max_streams_per_peer || ends.size() > max_tracking_records) {
+        throw invalid_input_exception("exchange: too many incoming streams");
+      }
+    }
+    return it->second;
+  }
+
+  void release_round(worker_t from, stream_end const& end)
+  {
+    --peer_streams[from];
+    tracking_records -= end.progress.records();
+    if (end.expected && !end.progress.complete()) { --owed_ends; }
+  }
+
+  void return_frames(worker_t from, frame_run frames)
+  {
+    for (auto f = frames.first; f < frames.first + frames.length; ++f) {
+      recv_in_use[f] = false;
+      credits_back[from].push_back(f);
+    }
+  }
+
+  bool discarded(stream_id stream) const { return opts.discard && opts.discard(stream); }
+
+  // Never free a destination still touched by a pending copy. Frames whose
+  // copies have not started can go back immediately under the same grant.
+  void discard_streams()
+  {
+    schemas.reap(opts.discard);
+    std::erase_if(ends, [&](auto const& item) {
+      auto const [from, id] = item.first;
+      if (!discarded(id)) { return false; }
+      release_round(from, item.second);
+      return true;
+    });
+    for (auto it = landings.begin(); it != landings.end();) {
+      auto const [from, id, seq] = it->first;
+      auto& l                    = it->second;
+      if (discarded(id)) {
+        l.discard = true;
+        for (auto const& m : l.waiting) {
+          return_frames(from, {m.recv_frame, m.frames});
+        }
+        l.waiting.clear();
+        if (!l.copying) {
+          received_metadata.release(from, l.charge);
+          it = landings.erase(it);
+          continue;
+        }
+      }
+      ++it;
+    }
+  }
+
+  void on_frame(worker_t from, protocol::frame m)
   {
     auto const first = slot_of(from, fab.worker()) * credits_per_peer;
     if (m.frames == 0 || m.recv_frame < first || m.frames > credits_per_peer ||
@@ -312,15 +443,66 @@ struct transport::engine {
       }
       recv_in_use[f] = true;
     }
-    landing_key const key{from, m.stream, m.batch};
-    auto& l = landings[key];
+    auto const stream = protocol::static_stream(m.key, from, fab.worker());
+    auto const drop   = [&] { return_frames(from, {m.recv_frame, m.frames}); };
+    if (discarded(stream)) {
+      drop();
+      return;
+    }
+    auto const frames = frames_for(m.stream_bytes, frame_bytes());
+    if (m.k >= frames || m.frames > frames - m.k ||
+        m.bytes != std::min<std::uint64_t>(std::uint64_t{m.frames} * frame_bytes(),
+                                           m.stream_bytes - std::uint64_t{m.k} * frame_bytes()) ||
+        frames_for(m.bytes, frame_bytes()) != m.frames) {
+      throw invalid_input_exception("exchange: write does not fit a batch");
+    }
+    std::optional<batch_header> header;
     if (m.k == 0) {
-      if (l.header) {
-        throw sirius::invalid_input_exception(
-          "exchange: worker {} sent batch {} of stream {} twice", from, m.batch, m.stream);
+      header = decode_compact_header(m.header,
+                                     protocol::header_budget(limits[from], m.position.has_value()));
+      if (header->stream_bytes != m.stream_bytes) {
+        throw invalid_input_exception("exchange: inconsistent payload length");
       }
-      l.header = decode_header(m.header);
-      l.seen.assign(frames_for(l.header->stream_bytes, frame_bytes()), false);
+    }
+    try {
+      schemas.observe(
+        stream, from, fab.worker(), m.binding, header ? &*header : nullptr, m.position.has_value());
+    } catch (invalid_input_exception const&) {
+      drop();
+      fail_query(stream, std::current_exception());
+      return;
+    }
+    landing_key const key{from, stream, m.sequence};
+    auto [it, fresh] = landings.try_emplace(key);
+    auto& l          = it->second;
+    if (fresh) {
+      auto& state       = round(from, stream).progress;
+      auto const before = state.records();
+      state.start(m.sequence, m.position, m.binding);
+      tracking_records = tracking_records - before + state.records();
+      if (tracking_records > max_tracking_records) {
+        throw invalid_input_exception("exchange: receive tracking budget exceeded");
+      }
+      l.position = m.position;
+      l.bytes    = m.stream_bytes;
+      l.charge   = sizeof(landing);
+      received_metadata.reserve(from, l.charge, opts);
+    }
+    if (l.bytes != m.stream_bytes || l.position != m.position) {
+      throw invalid_input_exception("exchange: inconsistent batch");
+    }
+    if (header) {
+      if (l.header) {
+        throw invalid_input_exception(
+          "exchange: worker {} sent batch {} of stream {} twice", from, m.sequence, stream);
+      }
+      auto const cost = (std::size_t{frames} + 7) / 8 +
+                        2 * header->columns.size() * sizeof(header->columns.front());
+      received_metadata.reserve(from, cost, opts);
+      l.charge += cost;
+      l.header = std::move(header);
+      l.seen.assign(frames, false);
+      std::vector<std::uint8_t>{}.swap(m.header);
     }
     l.waiting.push_back(std::move(m));
     try_land(key, l);
@@ -359,6 +541,7 @@ struct transport::engine {
       std::fill(l.seen.begin() + m.k, l.seen.begin() + m.k + m.frames, true);
       l.in->copy_in(
         at, recv_ring.frame(m.recv_frame), m.bytes, ::cuda::stream_ref{recv_stream.value()});
+      l.copying += m.frames;
       copies.push_back(
         {events.record(::cuda::stream_ref{recv_stream.value()}), key, {m.recv_frame, m.frames}});
     }
@@ -369,10 +552,12 @@ struct transport::engine {
   void check_end(worker_t from, stream_id stream)
   {
     auto const it = ends.find({from, stream});
-    if (it == ends.end() || !it->second.expected || it->second.delivered != *it->second.expected) {
-      return;
-    }
+    if (it == ends.end() || !it->second.expected || !it->second.progress.complete()) { return; }
+    // EOS can arrive before any data. Seal only after all promised batches
+    // have been delivered, even if the local plan has not yet been attached.
+    schemas.completed(stream, from);
     auto const input = it->second.input;
+    release_round(from, it->second);
     ends.erase(it);
     try {
       cb.on_end(stream, from, input);
@@ -394,13 +579,14 @@ struct transport::engine {
     }
     cb.on_abort(query, fab.worker(), what);
     for (worker_t peer = 0; peer < fab.world_size(); ++peer) {
-      if (peer != fab.worker()) { fab.notify(peer, encode(abort_message{query, what})); }
+      if (peer != fab.worker()) { fab.notify(peer, failure(peer, query, what)); }
     }
   }
 
   bool receive()
   {
     bool progress = false;
+    if (recheck.exchange(false)) { discard_streams(); }
     if (auto const now = clock::now(); now >= next_land_try) {
       bool no_room = false;
       for (auto& [key, l] : landings) {
@@ -419,30 +605,44 @@ struct transport::engine {
       copies.pop_front();
       progress                         = true;
       auto const [from, stream, batch] = c.key;
-      for (auto f = c.recv_frames.first; f < c.recv_frames.first + c.recv_frames.length; ++f) {
-        recv_in_use[f] = false;
-        credits_back[from].push_back(f);
-      }
+      return_frames(from, c.recv_frames);
       auto it = landings.find(c.key);
       auto& l = it->second;
+      l.copying -= c.recv_frames.length;
+      if (l.discard) {
+        if (!l.copying) {
+          received_metadata.release(from, l.charge);
+          landings.erase(it);
+        }
+        continue;
+      }
       l.copied += c.recv_frames.length;
       if (l.copied < l.seen.size()) { continue; }
-      auto received = l.in->seal(::cuda::stream_ref{recv_stream.value()});
+      auto received     = l.in->seal(::cuda::stream_ref{recv_stream.value()});
+      auto const number = l.position.value_or(batch);
+      received_metadata.release(from, l.charge);
       landings.erase(it);
       try {
-        cb.on_batch(stream, from, batch, std::move(received));
+        cb.on_batch(stream, from, number, std::move(received));
       } catch (...) {
         fail_query(stream, std::current_exception());
       }
-      auto& end = ends[{from, stream}];
-      ++end.delivered;
-      if (end.expected && end.delivered == *end.expected) { --owed_ends; }
+      auto& end = ends.at({from, stream});
+      end.progress.delivered();
+      if (end.expected && end.progress.complete()) { --owed_ends; }
       check_end(from, stream);
     }
     for (worker_t peer = 0; peer < credits_back.size(); ++peer) {
       if (credits_back[peer].empty()) { continue; }
-      fab.notify(peer, encode(credit_message{std::move(credits_back[peer])}));
-      credits_back[peer].clear();
+      auto& credits    = credits_back[peer];
+      auto const limit = (limits[peer] - 8) / 4;
+      while (credits.size() > limit) {
+        credit_message chunk{{credits.end() - limit, credits.end()}};
+        credits.resize(credits.size() - limit);
+        fab.notify(peer, protocol::encode(std::move(chunk), limits[peer]));
+      }
+      fab.notify(peer, protocol::encode(credit_message{std::move(credits)}, limits[peer]));
+      credits.clear();
     }
     return progress;
   }
@@ -466,14 +666,20 @@ struct transport::engine {
       if (!p.current) {
         std::lock_guard lock{mutex};
         if (queues[peer].empty()) { continue; }
+        queued_metadata.release(peer, queues[peer].front().charge());
         p.current = std::move(queues[peer].front());
         queues[peer].pop_front();
         p.next_k = 0;
         p.frames = p.current->out ? frames_for(p.current->out->stream_bytes(), frame_bytes()) : 0;
       }
       if (!p.current->out) {
-        fab.notify(peer,
-                   encode(end_message{p.current->stream, p.current->batch, p.current->input}));
+        fab.notify(
+          peer,
+          protocol::encode(protocol::end{stream_key_of(p.current->stream, fab.worker(), peer),
+                                         p.current->batch,
+                                         p.current->binding,
+                                         p.current->input},
+                           limits[peer]));
         p.current.reset();
         progress = true;
         continue;
@@ -498,10 +704,18 @@ struct transport::engine {
         batch->copy_range(
           at, at + bytes, send_ring.frame(sends.first), ::cuda::stream_ref{send_stream.value()});
         // The receive frames are chosen when the run is written.
-        frame_message m{p.current->stream, p.current->batch, p.next_k, 0, bytes, {}};
-        m.frames = n;
+        protocol::frame m{stream_key_of(p.current->stream, fab.worker(), peer),
+                          p.current->batch,
+                          p.next_k,
+                          0,
+                          bytes,
+                          n,
+                          batch->stream_bytes(),
+                          p.current->binding,
+                          p.current->position,
+                          {}};
         p.unwritten += n;
-        if (p.next_k == 0) { m.header = encode_header(batch->header()); }
+        if (p.next_k == 0) { m.header = std::move(p.current->header); }
         staged.push_back({events.record(::cuda::stream_ref{send_stream.value()}),
                           peer,
                           sends.first,
@@ -533,9 +747,11 @@ struct transport::engine {
         auto const credits = longest_run(p.credits);
         auto const n       = std::min(credits.length, f.message.frames);
         take(p.credits, {credits.first, n});
-        frame_message w = f.message;
-        w.recv_frame    = credits.first;
-        w.frames        = n;
+        protocol::frame w = std::move(f.message);
+        f.message         = {
+          w.key, w.sequence, w.k, 0, w.bytes, w.frames, w.stream_bytes, w.binding, w.position, {}};
+        w.recv_frame   = credits.first;
+        w.frames       = n;
         w.bytes        = std::min<std::uint64_t>(std::uint64_t{n} * frame_bytes(), f.message.bytes);
         auto const src = static_cast<std::size_t>(f.send_frame) * frame_bytes();
         auto const dst = static_cast<std::size_t>(credits.first) * frame_bytes();
@@ -543,7 +759,8 @@ struct transport::engine {
           static_cast<std::uint64_t>(w.k) * frame_bytes() + w.bytes == f.batch->stream_bytes();
         auto const bytes = w.bytes;
         writes.push_back(
-          {fab.write(f.peer, src, dst, bytes, encode(std::move(w))), {f.send_frame, n}});
+          {fab.write(f.peer, src, dst, bytes, protocol::encode(std::move(w), limits[f.peer])),
+           {f.send_frame, n}});
         auto const offset = credits.first - slot_of(fab.worker(), f.peer) * credits_per_peer;
         std::fill_n(p.outstanding.begin() + offset, n, true);
         f.send_frame += n;
@@ -593,7 +810,7 @@ struct transport::engine {
     for (worker_t peer = 0; peer < fab.world_size(); ++peer) {
       if (peer == fab.worker()) { continue; }
       try {
-        fab.notify(peer, encode(error_message{what}));
+        fab.notify(peer, protocol::encode(error_message{what}, limits[peer]));
       } catch (std::exception const& ex) {
         SIRIUS_LOG_WARN("exchange: could not tell worker {} of the failure: {}", peer, ex.what());
       } catch (...) {
@@ -602,9 +819,9 @@ struct transport::engine {
     }
   }
 
-  void handle(worker_t from, message m)
+  void handle(worker_t from, protocol::notification m)
   {
-    if (auto* f = std::get_if<frame_message>(&m)) {
+    if (auto* f = std::get_if<protocol::frame>(&m)) {
       on_frame(from, std::move(*f));
     } else if (auto* c = std::get_if<credit_message>(&m)) {
       auto const first = slot_of(fab.worker(), from) * credits_per_peer;
@@ -622,26 +839,26 @@ struct transport::engine {
       }
       auto& pool = out[from].credits;
       pool.insert(pool.end(), c->frames.begin(), c->frames.end());
-    } else if (auto* e = std::get_if<end_message>(&m)) {
-      auto& end = ends[{from, e->stream}];
+    } else if (auto* e = std::get_if<protocol::end>(&m)) {
+      auto const stream = protocol::static_stream(e->key, from, fab.worker());
+      if (discarded(stream)) { return; }
+      try {
+        schemas.observe(stream, from, fab.worker(), e->binding, nullptr);
+      } catch (invalid_input_exception const&) {
+        fail_query(stream, std::current_exception());
+        return;
+      }
+      auto& end = round(from, stream);
       if (end.expected) {
-        throw sirius::invalid_input_exception(
-          "exchange: worker {} ended stream {} twice", from, e->stream);
+        throw invalid_input_exception("exchange: worker {} ended stream {} twice", from, stream);
       }
-      if (end.delivered > e->batches) {
-        throw sirius::invalid_input_exception(
-          "exchange: worker {} ended stream {} after {} batches, having sent {}",
-          from,
-          e->stream,
-          e->batches,
-          end.delivered);
-      }
+      end.progress.end(e->batches, e->binding);
       end.expected = e->batches;
       end.input    = e->input;
-      if (end.delivered < e->batches) { ++owed_ends; }
-      check_end(from, e->stream);
-    } else if (auto* a = std::get_if<abort_message>(&m)) {
-      cb.on_abort(a->query, from, std::move(a->what));
+      if (!end.progress.complete()) { ++owed_ends; }
+      check_end(from, stream);
+    } else if (auto* a = std::get_if<protocol::abort>(&m)) {
+      cb.on_abort(distributed_query_of(a->execution), from, std::move(a->what));
     } else {
       throw sirius::internal_exception(
         "exchange: worker {} failed: {}", from, std::get<error_message>(m).what);
@@ -682,6 +899,31 @@ void transport::stop()
 worker_t transport::worker() const noexcept { return _engine->fab.worker(); }
 worker_t transport::world_size() const noexcept { return _engine->fab.world_size(); }
 
+void transport::declare_stream(stream_id stream, stream_schema schema)
+{
+  if ((schema.target && *schema.target >= world_size()) ||
+      schema.binding.partitions != (schema.target ? 1u : world_size())) {
+    throw invalid_input_exception("exchange: stream {} does not fit the static world", stream);
+  }
+  auto& e = *_engine;
+  for (worker_t peer = 0; peer < world_size(); ++peer) {
+    if (peer == worker()) { continue; }
+    // A gather target also checks each possible inbound route.
+    if (schema.target && *schema.target != peer && *schema.target != worker()) { continue; }
+    if (schema.max_header_bytes > protocol::header_budget(e.limits[peer], schema.ordered)) {
+      throw invalid_input_exception(
+        "exchange: declared stream {} exceeds worker {} notification budget", stream, peer);
+    }
+  }
+  e.schemas.declare(stream, worker(), std::move(schema));
+}
+
+void transport::detached(stream_id stream, bool retired)
+{
+  if (retired) { _engine->schemas.retire(query_of(stream), query_of(stream)); }
+  _engine->recheck = true;
+}
+
 void transport::send(stream_id stream,
                      worker_t to,
                      std::shared_ptr<cucascade::data_batch> batch,
@@ -695,12 +937,24 @@ void transport::send(stream_id stream,
   {
     std::lock_guard lock{_mutex};
     if (_error) { std::rethrow_exception(_error); }
+    // A remote empty batch skips preparation, but still cannot reopen the route.
+    (void)e.find_sender(to, stream);
   }
+  if (!batch) { throw invalid_input_exception("exchange: null batch"); }
   if (to == worker()) {
+    auto const binding = e.schemas.outgoing(stream, to, world_size(), nullptr, number.has_value());
+    if (has_plan(binding)) {
+      // The view reads only types. Drop the lock before calling the receiver.
+      auto held = batch->to_read_only();
+      if (held.get_current_tier() != cucascade::memory::Tier::GPU) {
+        throw invalid_input_exception("exchange: the batch to send is not on the GPU");
+      }
+      e.schemas.check_local(stream, get_cudf_table_view(held));
+    }
     std::uint64_t index = 0;
     {
       std::lock_guard lock{_mutex};
-      index = e.sent[to][stream].record(number);
+      index = e.sender(to, stream).record(number);
     }
     e.cb.on_batch(stream, to, index, std::move(batch));
     return;
@@ -714,8 +968,7 @@ void transport::send(stream_id stream,
     std::lock_guard lock{_mutex};
     if (_error) { std::rethrow_exception(_error); }
     if (_stop || _cancelled.contains(query)) { return false; }
-    auto const& streams = e.sent[to];
-    if (auto it = streams.find(stream); it != streams.end()) { it->second.check(number); }
+    if (auto* state = e.find_sender(to, stream)) { state->check(number); }
     return true;
   });
   if (!out) { return; }
@@ -725,7 +978,12 @@ void transport::send(stream_id stream,
   RMM_CUDA_TRY(cudaStreamWaitEvent(e.send_stream.value(), planned, 0));
   RMM_CUDA_TRY(cudaEventDestroy(planned));
   auto const bytes = out->stream_bytes();
-  auto owned       = std::make_unique<outgoing_batch>(std::move(*out));
+  (void)frames_for(bytes, e.frame_bytes());
+  auto const binding =
+    e.schemas.outgoing(stream, to, world_size(), &out->header(), number.has_value());
+  auto header =
+    encode_compact_header(out->header(), protocol::header_budget(e.limits[to], number.has_value()));
+  auto owned = std::make_unique<outgoing_batch>(std::move(*out));
   // Counted before the deleter can run, on any path that drops the batch.
   {
     std::lock_guard lock{_mutex};
@@ -746,14 +1004,27 @@ void transport::send(stream_id stream,
   // its own cleanup frees; nor once stopped, when nothing drains the queues. `held` is dropped
   // after `lock`, as below.
   if (_stop || _cancelled.contains(query)) { return; }
-  auto& positions = e.sent[to][stream];
+  auto& positions = e.sender(to, stream);
   auto& queue     = e.queues[to];
   // Another sender may have claimed the number during preparation or the wait for room.
   // Recheck and consume it only after reserving the slot, while the queue is still locked.
   // Keep a copy of held until then, since its deleter also takes _mutex.
   auto& slot = queue.emplace_back(stream, 0, held);
   try {
-    slot.batch = positions.record(number);
+    slot.binding = binding;
+    slot.batch   = positions.count();
+    if (slot.batch == UINT64_MAX) {
+      throw sirius::invalid_input_exception("exchange: too many batches");
+    }
+    slot.position = number;
+    slot.header   = std::move(header);
+    e.queued_metadata.reserve(to, slot.charge(), e.opts);
+    try {
+      (void)positions.record(number);
+    } catch (...) {
+      e.queued_metadata.release(to, slot.charge());
+      throw;
+    }
   } catch (...) {
     queue.pop_back();
     throw;
@@ -786,14 +1057,25 @@ void transport::close(stream_id stream, worker_t to, input_estimate input)
   {
     std::lock_guard lock{_mutex};
     if (_error) { std::rethrow_exception(_error); }
+    auto const binding = e.schemas.outgoing(stream, to, world_size());
     // The count goes with the stream's end: nothing is sent on it after close().
-    auto& streams   = e.sent[to];
-    auto const sent = streams.find(stream);
+    auto& streams      = e.sent[to];
+    auto const batches = e.sender(to, stream).count();
     if (to != worker()) {
-      e.queues[to].push_back(
-        {stream, sent == streams.end() ? 0 : sent->second.count(), nullptr, input});
+      auto& end   = e.queues[to].emplace_back(stream, batches, nullptr, input);
+      end.binding = binding;
+      try {
+        e.queued_metadata.reserve(to, end.charge(), e.opts);
+      } catch (...) {
+        e.queues[to].pop_back();
+        throw;
+      }
     }
-    if (sent != streams.end()) { streams.erase(sent); }
+    if (has_plan(binding)) {
+      streams.at(stream).reset();
+    } else {
+      streams.erase(stream);
+    }
   }
   if (to == worker()) { e.cb.on_end(stream, to, input); }
 }
@@ -810,6 +1092,7 @@ void transport::cancel(distributed_query_id query)
   {
     std::lock_guard lock{_mutex};
     _cancelled.insert(query);
+    _engine->recheck = true;
   }
   _room.notify_all();
 }
@@ -820,6 +1103,8 @@ void transport::forget(distributed_query_id first, distributed_query_id last)
   _cancelled.erase(_cancelled.lower_bound(first), _cancelled.upper_bound(last));
   // A failed query can retire without its sinks having closed every stream.
   if (first >= distributed_query_limit) { return; }
+  _engine->schemas.retire(first, last);
+  _engine->recheck        = true;
   auto const first_stream = make_stream_id(first, 0);
   for (auto& streams : _engine->sent) {
     auto it = streams.lower_bound(first_stream);
@@ -850,7 +1135,7 @@ void transport::run()
       }
       for (auto const& a : aborts) {
         for (worker_t peer = 0; peer < e.fab.world_size(); ++peer) {
-          if (peer != e.fab.worker()) { e.fab.notify(peer, encode(a)); }
+          if (peer != e.fab.worker()) { e.fab.notify(peer, e.failure(peer, a.query, a.what)); }
         }
         progress = true;
       }
@@ -860,7 +1145,7 @@ void transport::run()
         if (n.from >= e.fab.world_size() || n.from == e.fab.worker()) {
           throw invalid_input_exception("exchange: invalid notification sender");
         }
-        e.handle(n.from, decode(n.body));
+        e.handle(n.from, protocol::decode(n.body, e.limits[n.from]));
         progress = true;
       }
       progress |= e.receive();
@@ -943,14 +1228,21 @@ void transport::run()
     std::lock_guard lock{_mutex};
     for (auto const& a : _aborts) {
       for (worker_t peer = 0; peer < e.fab.world_size(); ++peer) {
-        if (peer != e.fab.worker()) { notes_out.emplace_back(peer, encode(a)); }
+        if (peer != e.fab.worker()) {
+          notes_out.emplace_back(peer, e.failure(peer, a.query, a.what));
+        }
       }
     }
     _aborts.clear();
     for (worker_t peer = 0; peer < e.queues.size(); ++peer) {
       for (auto const& q : e.queues[peer]) {
         if (!q.out) {
-          notes_out.emplace_back(peer, encode(end_message{q.stream, q.batch, q.input}));
+          notes_out.emplace_back(
+            peer,
+            protocol::encode(
+              protocol::end{
+                stream_key_of(q.stream, e.fab.worker(), peer), q.batch, q.binding, q.input},
+              e.limits[peer]));
         }
       }
     }

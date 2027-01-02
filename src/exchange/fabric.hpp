@@ -119,6 +119,10 @@ class fabric {
                                             std::size_t bytes,
                                             std::string notification) = 0;
 
+  /// Inner notification bytes, after staging, fixed for the life of the peer.
+  /// Read at transport construction, before its engine starts.
+  [[nodiscard]] virtual std::size_t notification_limit(worker_t) const { return UINT32_MAX; }
+
   /// The most bytes one write to @p peer may carry, at least a frame. The engine thread calls it.
   [[nodiscard]] virtual std::size_t max_write_bytes(worker_t /*peer*/) const
   {

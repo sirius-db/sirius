@@ -291,6 +291,8 @@ TEST_CASE("two workers in one process exchange batches over NIXL or through host
   bool const staged = staging == nixl_fabric::host_staging::always;
   REQUIRE(r0->fab->host_staged(1) == staged);
   REQUIRE(r1->fab->host_staged(0) == staged);
+  // Reject a wrapped range before handing any address to the backend.
+  CHECK_THROWS_AS(r0->fab->timed_write(1, SIZE_MAX, 2), sirius::invalid_input_exception);
   // A live worker holds the lock on its mirror: that is how a launcher knows not to remove it.
   if (staged) {
     CHECK_FALSE(lock_is_free(mirror_path(0)));
@@ -504,8 +506,19 @@ TEST_CASE("one worker per process exchanges batches over NIXL", "[.][nixl_multip
   cfg.staging      = staging_from_env();
   cfg.lanes        = count_from_env("SIRIUS_EXCHANGE_TCP_LANES", 0);
 
+  cfg.notification_bytes = count_from_env("SIRIUS_TEST_NOTIFICATION_BYTES", cfg.notification_bytes);
+  cfg.connect_timeout =
+    std::chrono::milliseconds{count_from_env("SIRIUS_TEST_CONNECT_TIMEOUT_MS", 120000)};
   // 1 MiB frames; batches of about 7 MiB take several.
   nixl_worker r(cfg, MiB);
+  if (auto const* expected = std::getenv("SIRIUS_TEST_EXPECT_NOTIFICATION_BYTES")) {
+    for (worker_t peer = 0; peer < world; ++peer) {
+      if (peer != cfg.worker) {
+        CHECK(r.fab->notification_limit(peer) ==
+              std::stoul(expected) - (r.fab->host_staged(peer) ? 17 : 0));
+      }
+    }
+  }
   r.start();
   send_all(*r.t, {1, 2}, 3, 200'000);
   check_all(r.got, cfg.worker, world, {1, 2}, 3, 200'000);

@@ -17,7 +17,7 @@
 #include "exchange/exchange_service.hpp"
 #include "exchange/inbound.hpp"
 #include "exchange/loopback_fabric.hpp"
-#include "exchange/messages.hpp"
+#include "exchange/protocol.hpp"
 #include "exchange/service_test_utils.hpp"
 #include "helper/type_conversions.hpp"
 #include "op/sirius_physical_exchange_sink.hpp"
@@ -353,12 +353,16 @@ TEST_CASE("a broadcast sender attempts every close and reports its first failure
     plans.service->shutdown();
     std::vector<fabric_notification> notes;
     peer->poll(notes);
-    std::vector<message> messages;
+    std::vector<protocol::notification> messages;
     for (auto const& note : notes) {
-      messages.push_back(decode(note.body));
+      messages.push_back(protocol::decode(note.body));
     }
-    CHECK(std::count(messages.begin(), messages.end(), message{end_message{output, 0}}) == 1);
-    auto const abort = message{abort_message{query_of(output), "unknown error"}};
+    CHECK(std::count(
+            messages.begin(),
+            messages.end(),
+            protocol::notification{protocol::end{stream_key_of(output, 0, 1), 0, {2, {}}}}) == 1);
+    auto const abort = protocol::notification{
+      protocol::abort{execution_of(query_of(output)), 0, 0, 0, "unknown error"}};
     CHECK(std::count(messages.begin(), messages.end(), abort) == 1);
   }
 
@@ -374,7 +378,7 @@ TEST_CASE("a broadcast sender attempts every close and reports its first failure
       {
         // Self-delivery runs on the sender thread. Make the transport thread fail
         // before the sender advances to worker 1, whose close will then throw.
-        peer.notify(0, encode(error_message{"peer failed"}));
+        peer.notify(0, protocol::encode(error_message{"peer failed"}));
         if (!failed.try_acquire_for(5s)) { throw std::runtime_error("peer failure timed out"); }
         rejecting_receiver::on_end(from);
       }

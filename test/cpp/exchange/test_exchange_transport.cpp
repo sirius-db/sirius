@@ -24,6 +24,7 @@
 #include "exchange/messages.hpp"
 #include "exchange/protocol.hpp"
 #include "exchange/stream_progress.hpp"
+#include "exchange/stream_schema.hpp"
 #include "exchange/transport_test_utils.hpp"
 #include "sirius/exception.hpp"
 #include "utils/stream_gate.hpp"
@@ -121,7 +122,37 @@ struct forged_peer {
   }
   ~forged_peer() { t.reset(); }
 
-  void forge(sirius::exchange::message const& m) { peer->notify(0, sirius::exchange::encode(m)); }
+  void forge(sirius::exchange::frame_message const& m)
+  {
+    using namespace sirius::exchange;
+    auto const bytes =
+      m.header.empty() ? m.k * 64 * KiB + m.bytes : decode_header(m.header).stream_bytes;
+    auto header = m.header.empty() ? std::vector<std::uint8_t>{}
+                                   : encode_compact_header(decode_header(m.header));
+    peer->notify(0,
+                 protocol::encode(protocol::frame{stream_key_of(m.stream, peer->worker(), 0),
+                                                  m.batch,
+                                                  m.k,
+                                                  m.recv_frame,
+                                                  m.bytes,
+                                                  m.frames,
+                                                  bytes,
+                                                  {peer->world_size(), {}},
+                                                  {},
+                                                  std::move(header)}));
+  }
+  void forge(sirius::exchange::end_message const& m)
+  {
+    using namespace sirius::exchange;
+    peer->notify(
+      0,
+      protocol::encode(protocol::end{
+        stream_key_of(m.stream, peer->worker(), 0), m.batches, {peer->world_size(), {}}, m.input}));
+  }
+  void forge(sirius::exchange::protocol::notification const& m)
+  {
+    peer->notify(0, sirius::exchange::protocol::encode(m));
+  }
 
   /// Waits for worker 0 to fail, and checks its error says @p why.
   void fails_with(std::string const& why)
@@ -428,7 +459,9 @@ TEST_CASE("a peer that returns no credits leaves send frames for the other peers
       std::vector<fabric_notification> in;
       peer.poll(in);
       for (auto const& n : in) {
-        seen += std::get<sirius::exchange::frame_message>(sirius::exchange::decode(n.body)).frames;
+        seen +=
+          std::get<sirius::exchange::protocol::frame>(sirius::exchange::protocol::decode(n.body))
+            .frames;
       }
       std::this_thread::sleep_for(std::chrono::milliseconds{1});
     }
@@ -977,14 +1010,23 @@ TEST_CASE("a malformed notification from a peer fails the receiver", "[exchange]
   SECTION("the fabric reports the local worker or a worker outside the cluster")
   {
     auto const from = GENERATE(worker_t{0}, worker_t{2});
-    c.hub.deliver(0, {from, encode(error_message{"forged failure"})});
+    c.hub.deliver(0, {from, protocol::encode(error_message{"forged failure"})});
     c.fails_with("invalid notification sender");
   }
   SECTION("the frame count would wrap before landing")
   {
-    auto header         = decode_header(many_frame_header());
-    header.stream_bytes = std::uint64_t{UINT32_MAX} * (64 * KiB) + 1;
-    c.forge(frame_message{stream, 0, 0, 0, 64 * KiB, encode_header(header)});
+    // A slightly wider frame would fit. The negotiated 64 KiB width does not.
+    auto const bytes = std::uint64_t{UINT32_MAX} * (64 * KiB) + 1;
+    c.forge(protocol::frame{stream_key_of(stream, 1, 0),
+                            0,
+                            0,
+                            0,
+                            64 * KiB + 1,
+                            1,
+                            bytes,
+                            {2, {}},
+                            {},
+                            encode_compact_header(decode_header(many_frame_header()))});
     c.fails_with("batch frame count out of range");
   }
   SECTION("bytes that are not a message")
@@ -1157,7 +1199,7 @@ TEST_CASE("a posted frame cannot be returned twice before reuse", "[exchange][tr
     std::this_thread::sleep_for(std::chrono::milliseconds{1});
   }
   REQUIRE(in.size() == 1);
-  auto const write = std::get<frame_message>(decode(in.front().body));
+  auto const write = std::get<protocol::frame>(protocol::decode(in.front().body));
   REQUIRE(write.frames == 1);
   if (together) {
     c.forge(credit_message{{write.recv_frame, write.recv_frame}});
@@ -1400,4 +1442,122 @@ TEST_CASE("static routes check both workers before unpacking a logical key", "[e
   CHECK_THROWS_AS(protocol::static_stream(key, 3, 5), sirius::invalid_input_exception);
   CHECK_THROWS_AS(protocol::static_stream({{7, 9}, 2, 3, 4}, 3, 4),
                   sirius::invalid_input_exception);
+}
+
+TEST_CASE("a staged envelope must name the exact frame in the sender's slice",
+          "[exchange][protocol]")
+{
+  using namespace sirius::exchange;
+  auto f           = protocol::frame{stream_key_of(5, 2, 1), 0, 1, 4, 9, 1, 265, {3, {}}, {}, {}};
+  auto const bytes = protocol::encode(f);
+  auto check       = [&](std::uint64_t offset, std::uint64_t length, worker_t from) {
+    protocol::check_staged(bytes, bytes.size(), from, 1, 4, 4, 256, offset, length);
+  };
+  CHECK_NOTHROW(check(1024, 9, 2));
+  CHECK_THROWS(check(1025, 9, 2));
+  CHECK_THROWS(check(1024, 10, 2));
+  CHECK_THROWS(check(1024, 9, 0));
+  CHECK_THROWS(protocol::check_staged(bytes, bytes.size(), 2, 1, 0, 4, 256, 1024, 9));
+  CHECK_THROWS(protocol::check_staged(bytes, bytes.size() - 1, 2, 1, 4, 4, 256, 1024, 9));
+  CHECK_THROWS(
+    protocol::check_staged(protocol::encode(credit_message{{1}}), 100, 2, 1, 4, 4, 256, 1024, 9));
+}
+
+TEST_CASE("staging checks the total frame count at the negotiated width", "[exchange][protocol]")
+{
+  using namespace sirius::exchange;
+  constexpr auto limit = std::uint64_t{UINT32_MAX} * 256;
+  protocol::frame f{stream_key_of(5, 2, 1), 0, 1, 0, 256, 1, limit, {3, {}}, {}, {}};
+  auto check = [](std::string const& body) {
+    protocol::check_staged(body, body.size(), 2, 1, 0, 1, 256, 0, 256);
+  };
+  CHECK_NOTHROW(check(protocol::encode(f)));
+  // A larger width could make this the last short frame, but our peer uses 256.
+  ++f.stream_bytes;
+  auto const bytes = protocol::encode(f);
+  CHECK_THROWS_AS(check(bytes), sirius::invalid_input_exception);
+}
+
+TEST_CASE("staged ring offsets cannot wrap", "[exchange][protocol]")
+{
+  using namespace sirius::exchange;
+  auto const body =
+    protocol::encode(protocol::frame{stream_key_of(5, 2, 1), 0, 0, 2, 9, 1, 9, {3, {}}, {}, {1}});
+  CHECK_THROWS(protocol::check_staged(body, body.size(), 2, 1, 2, 1, 1ULL << 63, 0, 9));
+  CHECK_THROWS(protocol::check_staged(body, body.size(), 2, 1, 2, 1, 0, 0, 9));
+}
+
+TEST_CASE("planned layouts must fit the actual static world", "[exchange][protocol]")
+{
+  using namespace sirius::exchange;
+  cluster c(2, 4, 4);
+  auto& sender     = *c.workers[0].t;
+  auto const id    = make_stream_id(12, 1);
+  auto const types = std::array{cudf::data_type{cudf::type_id::INT64}};
+  SECTION("all workers") { CHECK_THROWS(sender.declare_stream(id, describe_stream(3, types))); }
+  SECTION("gather")
+  {
+    CHECK_THROWS(sender.declare_stream(id, describe_stream(3, types, {}, {}, 2)));
+  }
+  CHECK_NOTHROW(sender.declare_stream(id, describe_stream(2, types)));
+}
+
+TEST_CASE("a peer budget rejects a declaration and a raw batch before the first write",
+          "[exchange][protocol]")
+{
+  using namespace sirius::exchange;
+  cluster c(2, 4, 4, {.notification_bytes = 124}, env().host);
+  auto& sender  = *c.workers[0].t;
+  auto const id = make_stream_id(12, 1);
+  auto schema   = describe_stream(2, std::array{cudf::data_type{cudf::type_id::STRING}});
+  CHECK_THROWS(sender.declare_stream(id, schema));
+  CHECK_THROWS(sender.send(id, 1, gpu_batch(sample_table(10))));
+  CHECK(c.hub.largest_write() == 0);
+  sender.close(id, 1);
+  auto& got = *c.workers[1].got;
+  REQUIRE(got.wait_for([&] { return !got.ended.empty() || got.error; }, std::chrono::seconds{5}));
+  CHECK_FALSE(got.error);
+}
+
+TEST_CASE("cancelling a missing first frame releases its only occupied credit without EOS",
+          "[exchange][transport][protocol]")
+{
+  using namespace sirius::exchange;
+  auto const query = 23;
+  auto const id    = make_stream_id(query, 1);
+  std::atomic<bool> cancelled{false};
+  forged_peer c({.discard = [&](stream_id stream) { return stream == id && cancelled.load(); }});
+  c.forge(frame_message{id, 0, 1, 3, 8, {}});
+  c.forge(end_message{6, 0});
+  REQUIRE(
+    c.got.wait_for([&] { return c.got.error || !c.got.ended.empty(); }, std::chrono::seconds{5}));
+  REQUIRE_FALSE(c.got.error);
+  std::vector<fabric_notification> notes;
+  c.peer->poll(notes);
+  REQUIRE(notes.empty());
+  cancelled = true;
+  c.t->cancel(query);
+  auto const until = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+  while (notes.empty() && std::chrono::steady_clock::now() < until) {
+    c.peer->poll(notes);
+    std::this_thread::yield();
+  }
+  REQUIRE(notes.size() == 1);
+  CHECK(std::get<credit_message>(protocol::decode(notes.front().body)).frames ==
+        std::vector<std::uint32_t>{3});
+}
+
+TEST_CASE("a refused descriptor consumes no position, queue entry or write",
+          "[exchange][transport][protocol]")
+{
+  using namespace sirius::exchange;
+  cluster c(2, 2, 1, {}, env().host, {.peer_metadata_bytes = 1});
+  auto& sender  = *c.workers[0].t;
+  auto const id = make_stream_id(87, 1);
+  for (int i = 0; i < 2; ++i) {
+    CHECK_THROWS_WITH(sender.send(id, 1, gpu_batch(sample_table(32)), false, 1),
+                      Catch::Matchers::ContainsSubstring("metadata budget exceeded"));
+    CHECK(sender.wait_sent(87, std::chrono::seconds{1}));
+  }
+  CHECK(c.hub.largest_write() == 0);
 }

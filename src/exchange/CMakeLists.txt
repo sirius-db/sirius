@@ -15,6 +15,7 @@ target_sources(
           protocol.cpp
           static_stream_registry.cpp
           stream_key.cpp
+          stream_schema.cpp
           worker_control.cpp
           transport.cpp
           wire.cpp)
