@@ -44,6 +44,7 @@
 #include "op/sirius_physical_projection.hpp"
 #include "op/sirius_physical_sort_sample.hpp"
 #include "op/sirius_physical_table_scan.hpp"
+#include "op/sirius_physical_ungrouped_aggregate_merge.hpp"
 #include "planner/connector_registry.hpp"
 #include "planner/gpu_admission.hpp"
 #include "planner/substrait_scan_ranges.hpp"
@@ -92,7 +93,7 @@ using T = SiriusPhysicalOperatorType;
 enum class placement {
   spread,   ///< Across workers, each worker holding some.
   ranged,   ///< Across workers, worker i holding the i-th range of a sort order.
-  worker0,  ///< On worker 0; what other workers hold is not part of the result.
+  worker0,  ///< On worker 0; the other workers hold no rows.
 };
 
 /// A join's Bloom filters are sized for its estimated build rows, within these bounds and
@@ -669,10 +670,16 @@ struct rewriter {
       }
 
       case T::MERGE_AGGREGATE: {
-        // MERGE_AGGREGATE → UNGROUPED_AGGREGATE: partial results gathered to worker 0.
-        auto& partial = expect(*node.children[0], T::UNGROUPED_AGGREGATE);
-        if (visit(partial.children[0]) == placement::worker0) { return placement::worker0; }
-        insert(node.children[0], exchange_spec{.routing = exchange_spec::mode::gather}, false);
+        // MERGE_AGGREGATE → UNGROUPED_AGGREGATE: partial results gathered to worker 0. The other
+        // workers' merges emit no row.
+        auto& partial   = expect(*node.children[0], T::UNGROUPED_AGGREGATE);
+        auto const rows = visit(partial.children[0]);
+        if (!describing() && service->worker() != 0) {
+          node.Cast<op::sirius_physical_ungrouped_aggregate_merge>().suppress_result();
+        }
+        if (rows != placement::worker0) {
+          insert(node.children[0], exchange_spec{.routing = exchange_spec::mode::gather}, false);
+        }
         return placement::worker0;
       }
 
@@ -732,6 +739,18 @@ struct rewriter {
           .Cast<op::sirius_physical_exchange_source>()
           .hold_until([layout = sample.range_layout()] { return layout->ready(); });
         return placement::ranged;
+      }
+
+      case T::UNION: {
+        // UNION → PASSTHROUGH_SINK → arm, two or more arms: each worker concatenates what it holds
+        // of every arm. An arm on worker 0 has no rows elsewhere.
+        auto where = placement::worker0;
+        for (auto& arm : node.children) {
+          if (visit(expect(*arm, T::PASSTHROUGH_SINK).children[0]) != placement::worker0) {
+            where = placement::spread;
+          }
+        }
+        return where;
       }
 
       default:

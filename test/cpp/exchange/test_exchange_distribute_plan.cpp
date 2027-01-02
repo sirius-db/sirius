@@ -1135,7 +1135,7 @@ TEST_CASE("distribute_plan refuses what it cannot place", "[exchange][planner]")
 
   SECTION("an operator it has no placement for")
   {
-    CHECK_THAT(refused(f.lowered("SELECT k FROM big UNION SELECT k FROM big2")),
+    CHECK_THAT(refused(f.lowered("SELECT k FROM big EXCEPT ALL SELECT k FROM big2")),
                Catch::Matchers::ContainsSubstring("distributed execution does not support"));
   }
 
@@ -1174,7 +1174,7 @@ TEST_CASE("a worker whose rewrite fails aborts the query on every worker, and th
     // Worker 0 refuses its plan; worker 1 plans a supported one and waits for worker 0's
     // description.
     std::vector<plan> plans;
-    plans.push_back(f.lowered("SELECT k FROM big UNION SELECT k FROM big2"));
+    plans.push_back(f.lowered("SELECT k FROM big EXCEPT ALL SELECT k FROM big2"));
     plans.push_back(f.lowered("SELECT k FROM big"));
     auto const start  = std::chrono::steady_clock::now();
     auto const errors = distribute(plans, c, f);
@@ -1198,6 +1198,61 @@ TEST_CASE("a worker whose rewrite fails aborts the query on every worker, and th
   // The next query plans on both workers.
   auto plans = plan_on_every_worker(f, "SELECT k FROM big", 2);
   CHECK(distribute(plans, c, f, 8) == std::vector<std::string>(2));
+}
+
+TEST_CASE("distribute_plan leaves a UNION's arms where they are", "[exchange][planner]")
+{
+  fixture f;
+  workers c(2, f.gpu());
+
+  SECTION("arms spread across the workers: only the result is gathered")
+  {
+    auto plans =
+      plan_on_every_worker(f, "SELECT k FROM big UNION ALL SELECT k FROM big2 WHERE v = 1", 2);
+    for (auto const& error : distribute(plans, c, f)) {
+      CHECK(error.empty());
+    }
+    CHECK(plans[0]->type == T::EXCHANGE_SOURCE);
+    CHECK(find_all(*plans[0], T::EXCHANGE_SINK).size() == 1);
+  }
+
+  SECTION("every arm on worker 0: nothing more is exchanged")
+  {
+    auto plans =
+      plan_on_every_worker(f, "SELECT sum(k) FROM big UNION ALL SELECT sum(k) FROM big2", 2);
+    for (auto const& error : distribute(plans, c, f)) {
+      CHECK(error.empty());
+    }
+    CHECK(plans[0]->type != T::EXCHANGE_SOURCE);
+    CHECK(find_all(*plans[0], T::EXCHANGE_SINK).size() == 2);
+  }
+
+  SECTION("an arm on worker 0 beside a spread one: the result is spread")
+  {
+    auto plans =
+      plan_on_every_worker(f, "SELECT sum(k) FROM big UNION ALL SELECT k FROM big2 WHERE v = 1", 2);
+    for (auto const& error : distribute(plans, c, f)) {
+      CHECK(error.empty());
+    }
+    CHECK(plans[0]->type == T::EXCHANGE_SOURCE);
+    CHECK(find_all(*plans[0], T::EXCHANGE_SINK).size() == 2);
+  }
+}
+
+TEST_CASE("distribute_plan exchanges a distinct UNION's rows above its arms", "[exchange][planner]")
+{
+  fixture f;
+  workers c(2, f.gpu());
+  auto plans = plan_on_every_worker(f, "SELECT k FROM big UNION SELECT k FROM big2", 2);
+  REQUIRE(distribute(plans, c, f) == std::vector<std::string>(2));
+  auto* partition = find(*plans[0], T::PARTITION);
+  REQUIRE(partition);
+  auto const* sink = sink_below(*partition);
+  REQUIRE(sink);
+  CHECK(sink->spec().routing == exchange_spec::mode::hash);
+  auto* arms = find(*partition, T::UNION);
+  REQUIRE(arms);
+  CHECK(find(*arms, T::EXCHANGE_SINK) == nullptr);
 }
 
 TEST_CASE("the workers build one worker's description, and compare it before any of them runs",
