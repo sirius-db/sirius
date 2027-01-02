@@ -97,8 +97,24 @@ def _stop(process):
 
 
 class Cluster:
-    def __init__(self, run, fe, cn, mysql, base, limits, startup):
+    def __init__(
+        self,
+        run,
+        fe,
+        cn,
+        mysql,
+        base,
+        limits,
+        startup,
+        *,
+        local_gather=False,
+        scan_bytes=None,
+        observe_local=False,
+        hold_root_eos=False,
+    ):
         self.run, self.fe, self.cn, self.mysql = run, fe, cn, mysql
+        self.local_gather, self.scan_bytes = local_gather, scan_bytes
+        self.observe_local, self.hold_root_eos = observe_local, hold_root_eos
         self.limits, self.startup = limits, startup
         self.fe_ports = {name: base + 10 + i for i, name in enumerate(FE_PORTS)}
         self.cn_ports = {
@@ -168,14 +184,27 @@ class Cluster:
         dumps.mkdir()
         config = home / "sirius.yaml"
         (home / "spill").mkdir(exist_ok=True)
-        config.write_text(
-            f"sirius:\n  max_concurrent_queries: {self.limits[n-1]}\n"
-            "  memory:\n"
-            f"    gpu:\n      usage_limit_fraction: {0.8 / len(self.limits)}\n"
-            "    host:\n      capacity_bytes: 2GB\n      initial_number_pools: 1\n"
-            "    disk:\n      capacity_bytes: 2GB\n"
-            f"      downgrade_root_dirs: {json.dumps(str(home / 'spill'))}\n"
-        )
+        header = f"sirius:\n  max_concurrent_queries: {self.limits[n-1]}\n"
+        if self.local_gather:
+            header += (
+                "  topology: {num_gpus: 1}\n"
+                "  executor:\n    scan_manager: {num_threads: 4}\n"
+                "  space:\n    gpu: [{device_id: 0, memory_capacity: 2Gi}]\n"
+                "    host: [{numa_id: 0, memory_capacity: 4Gi}]\n"
+            )
+            if self.scan_bytes:
+                header += (
+                    f"  operator_params: {{scan_task_batch_size: {self.scan_bytes}}}\n"
+                )
+        else:
+            header += (
+                "  memory:\n"
+                f"    gpu:\n      usage_limit_fraction: {0.8 / len(self.limits)}\n"
+                "    host:\n      capacity_bytes: 2GB\n      initial_number_pools: 1\n"
+                "    disk:\n      capacity_bytes: 2GB\n"
+                f"      downgrade_root_dirs: {json.dumps(str(home / 'spill'))}\n"
+            )
+        config.write_text(header)
         env = dict(
             os.environ,
             SIRIUS_CN_DUMP_FRAGMENTS=str(dumps),
@@ -183,6 +212,16 @@ class Cluster:
             NO_COLOR="1",
         )
         env.pop("SIRIUS_CN_TRANSLATE_ONLY", None)
+        # A parent shell must never arm a gate on a baseline or unrelated CN.
+        env.pop("SIRIUS_LOCAL_OBSERVER", None)
+        env.pop("SIRIUS_HOLD_ROOT_EOS", None)
+        env.pop("SIRIUS_TEST_FETCH_DELAY_MS", None)
+        if self.local_gather:
+            env.update(HOME=str(home), SIRIUS_TEST_FFI_CONFIG_SNAPSHOT="1")
+        if self.observe_local:
+            env["SIRIUS_LOCAL_OBSERVER"] = str(self.run)
+            if self.hold_root_eos:
+                env["SIRIUS_HOLD_ROOT_EOS"] = "1"
         command = [
             self.cn,
             "--bind-host",
@@ -208,6 +247,9 @@ class Cluster:
                 )
 
     def wait_ready(self, nodes=True):
+        ready = ["sirius-engine thread ready"]
+        if self.local_gather:
+            ready.append("Sirius engine context initialized")
         end = time.monotonic() + self.startup
         last = "no owned listener"
         while time.monotonic() < end:
@@ -236,8 +278,10 @@ class Cluster:
                             and len(rows) == len(expected)
                             and all(
                                 _owns_listener(proc, self.cn_ports[n]["heartbeat-port"])
-                                and "sirius-engine thread ready"
-                                in self.node_logs[n].read_text()
+                                and any(
+                                    marker in self.node_logs[n].read_text()
+                                    for marker in ready
+                                )
                                 for n, proc in self.nodes.items()
                             )
                         ):
@@ -261,13 +305,22 @@ class Cluster:
                         probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
                         probe.bind(("0.0.0.0", port))
             home = self._prepare_fe()
+            env = dict(os.environ)
+            if self.local_gather:
+                env["HOME"] = str(home)
+                for key in ("PID_DIR", "STARROCKS_HOME", "LD_LIBRARY_PATH"):
+                    env.pop(key, None)
             self.frontend = self._start(
-                [home / "bin/start_fe.sh", "--logconsole"], home, os.environ
+                [home / "bin/start_fe.sh", "--logconsole"], home, env
             )
             self.wait_ready(False)
             for n in self.cn_ports:
                 self.start_cn(n)
             self.wait_ready()
+            if self.local_gather:
+                (self.run / "cn.maps").write_bytes(
+                    Path(f"/proc/{self.nodes[1].pid}/maps").read_bytes()
+                )
             return self
         except BaseException:
             self.close()
