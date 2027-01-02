@@ -2375,7 +2375,12 @@ void sirius_scan_manager::await_query_completion(sirius::query_id_t id,
   while (future.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready) {
     bool cancelled = false;
     try {
-      cancelled = interrupted && interrupted();
+      try {
+        cancelled = interrupted && interrupted();
+      } catch (duckdb::InterruptException const&) {
+        cancelled = true;
+        throw;
+      }
       if (cancelled) throw duckdb::InterruptException();
     } catch (...) {
       if (!state || !state->completion) throw;

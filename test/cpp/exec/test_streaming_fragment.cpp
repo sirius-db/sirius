@@ -18,6 +18,7 @@
 #include "exchange/exchange_service.hpp"
 #include "exchange/loopback_fabric.hpp"
 #include "exec/cancel_token.hpp"
+#include "exec/shared_interrupt.hpp"
 #include "exec/stream_plan_bindings.hpp"
 #include "exec/streaming_fragment.hpp"
 #include "helper/logical_type.hpp"
@@ -3092,6 +3093,52 @@ TEST_CASE("Shared planning rechecks health and interruption before physical lowe
     ctx.RunFunctionInTransaction([&] { next.build(); });
     CHECK(lowered > before);
     check_reuse(*runtime, ctx, next);
+  }
+}
+
+TEST_CASE("Shared publication rechecks the member even when the owner remains live",
+          "[isolated_context][shared_fragment][dynamic_deadline]")
+{
+  auto db = open_fragment_db();
+  duckdb::Connection con(*db);
+  auto runtime   = sirius::test::get_registered_sirius_context(con);
+  auto& registry = runtime->get_query_lifecycle_registry();
+  auto& ctx      = *con.context;
+  constexpr query_admission::attempt_key key{81, 5, 1};
+  for (bool expire : {false, true}) {
+    CAPTURE(expire);
+    auto bound = runtime->make_shared_deadline(steady_clock::time_point::max());
+    auto owner =
+      runtime->acquire_shared_admission({key, {}, steady_clock::time_point::max(), bound});
+    auto handle = owner.bind(key);
+    auto before = registry.completed_count();
+    cancel_token member;
+    bool reached        = false;
+    absl::Cleanup reset = [&] { runtime->before_shared_publication_for_testing = {}; };
+    runtime->before_shared_publication_for_testing = [&] {
+      reached = true;
+      member.cancel();
+      if (expire) bound->tighten(steady_clock::now());
+    };
+    try {
+      query_window window(*runtime, ctx, "cancelled member", query_access::query, member, handle);
+      FAIL("cancelled member opened a window");
+    } catch (const shared_interrupt& error) {
+      CHECK(error.reason == query_admission::shared_stop::cancelled);
+      CHECK(error.site == shared_interrupt::stage::execution);
+    }
+    REQUIRE(reached);
+    CHECK(registry.completed_count() == before);
+    CHECK(registry.size() == 0);
+    std::move(reset).Invoke();
+    if (!expire) {
+      REQUIRE_FALSE(handle.interrupted());
+      query_window peer(*runtime, ctx, "live member", query_access::query, {}, handle);
+      (void)std::move(peer).finish();
+      CHECK(registry.completed_count() == before + 1);
+    }
+    owner.finish();
+    check_idle(*runtime, ctx);
   }
 }
 

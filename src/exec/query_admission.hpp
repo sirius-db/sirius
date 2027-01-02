@@ -37,6 +37,8 @@ namespace sirius::exec {
 /// One monitor coordinates bounded execution, planning, writers and exclusive maintenance.
 /// Tokens are transferable: no mutex remains locked across user work or across threads.
 class query_admission {
+  struct state;
+
  public:
   enum class access { query, planning, writer, maintenance };
   struct counts {
@@ -51,15 +53,49 @@ class query_admission {
     std::uint64_t query_hi{}, query_lo{}, attempt{};
     auto operator<=>(attempt_key const&) const = default;
   };
+  using clock = std::chrono::steady_clock;
+  enum class shared_stop { none, cancelled, deadline };
+
+  /// Optional live upper bound, created before entering the FIFO. A weak monitor
+  /// reference lets a control outlive its runtime without retaining any permit.
+  class shared_deadline {
+   public:
+    [[nodiscard]] clock::time_point get() const noexcept { return end_.load(); }
+    bool tighten(clock::time_point end) noexcept;
+
+   private:
+    friend class query_admission;
+    shared_deadline(std::shared_ptr<state> const& monitor, clock::time_point end)
+      : monitor_(monitor), end_(end)
+    {
+    }
+    std::weak_ptr<state> monitor_;
+    std::atomic<clock::time_point> end_;
+  };
+
+  [[nodiscard]] std::shared_ptr<shared_deadline> make_shared_deadline(clock::time_point end) const
+  {
+    return std::shared_ptr<shared_deadline>(new shared_deadline(_state, end));
+  }
+
   /// The host supplies the stop token and optional steady-clock deadline.
   /// The runtime enforces these signals without deciding membership or timeout policy.
   struct shared_request {
     attempt_key key;
     std::stop_token stop{};
-    std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::time_point::max();
+    clock::time_point deadline = clock::time_point::max();
+    std::shared_ptr<const shared_deadline> bound{};
+    [[nodiscard]] clock::time_point until() const noexcept
+    {
+      return bound ? std::min(deadline, bound->get()) : deadline;
+    }
   };
   struct shared_cancelled : std::runtime_error {
-    shared_cancelled() : std::runtime_error("shared query cancelled or timed out") {}
+    explicit shared_cancelled(shared_stop why)
+      : std::runtime_error("shared query cancelled or timed out"), reason(why)
+    {
+    }
+    shared_stop const reason;
   };
 
  private:
@@ -70,17 +106,36 @@ class query_admission {
     // Set once under the admission mutex before publication. Child permits keep
     // this ticket for scheduling even when no other window is still open.
     std::uint64_t admission_ticket{};
-    std::atomic<bool> cancelled{false};
+    mutable std::atomic<shared_stop> stopped{shared_stop::none};
     // All remaining fields are protected by the admission mutex.
     enum class phase { open, sealed, released } status{phase::open};
     std::size_t users{};
 
-    bool interrupted() const noexcept
+    // Sealing must not turn a deadline rejection into a cancellation, or
+    // relabel an earlier withdrawal when a worker finally observes it.
+    shared_stop reason(bool cancel = false) const noexcept
     {
-      return cancelled.load(std::memory_order_acquire) || request.stop.stop_requested() ||
-             (request.deadline != std::chrono::steady_clock::time_point::max() &&
-              std::chrono::steady_clock::now() >= request.deadline);
+      auto prior = stopped.load();
+      if (prior != shared_stop::none) return prior;
+      auto end = request.until();
+      auto why = shared_stop::cancelled;
+      if (end != clock::time_point::max() && clock::now() >= end)
+        why = shared_stop::deadline;
+      else if (!cancel && !request.stop.stop_requested())
+        return shared_stop::none;
+      return stopped.compare_exchange_strong(prior, why) ? why : prior;
     }
+
+    bool interrupted() const noexcept { return reason() != shared_stop::none; }
+
+    // The FIFO thread may not run between withdrawal and expiry. Stamp the
+    // decision on the withdrawing thread too. Never enter the monitor here.
+    // Destroy the callback before the request and its atomic stop reason.
+    struct record_stop {
+      shared_admission_state& attempt;
+      void operator()() const noexcept { attempt.reason(true); }
+    };
+    std::stop_callback<record_stop> withdrawal{request.stop, record_stop{*this}};
   };
   struct waiter {
     access kind;
@@ -112,7 +167,7 @@ class query_admission {
     void seal(shared_admission_state& attempt, bool cancel) noexcept
     {
       if (attempt.status == shared_admission_state::phase::released) return;
-      if (cancel) attempt.cancelled.store(true, std::memory_order_release);
+      if (cancel) attempt.reason(true);
       attempt.status = shared_admission_state::phase::sealed;
       if (attempt.users) return;
       return_query();
@@ -206,7 +261,22 @@ class query_admission {
   /// reopen it or keep a slot occupied. An active window polls interrupted().
   class shared_handle {
    public:
-    [[nodiscard]] bool interrupted() const noexcept { return !_attempt || _attempt->interrupted(); }
+    // Attach a poll-only withdrawal signal to one copy of the credential.
+    // The attempt and other copies keep their own lifetime and stop reason.
+    [[nodiscard]] shared_handle for_member(std::stop_token stop) const
+    {
+      if (_member.stop_possible()) throw std::logic_error("shared member already bound");
+      auto copy    = *this;
+      copy._member = std::move(stop);
+      return copy;
+    }
+
+    [[nodiscard]] shared_stop stop_reason() const noexcept
+    {
+      auto reason = _attempt ? _attempt->reason() : shared_stop::cancelled;
+      return _member.stop_requested() ? shared_stop::cancelled : reason;
+    }
+    [[nodiscard]] bool interrupted() const noexcept { return stop_reason() != shared_stop::none; }
 
    private:
     friend class query_admission;
@@ -216,6 +286,7 @@ class query_admission {
     {
     }
     std::shared_ptr<shared_admission_state> _attempt;
+    std::stop_token _member;
   };
 
   /// One move-only owner per logical attempt. finish() seals it for new entries.
@@ -244,7 +315,7 @@ class query_admission {
       std::lock_guard lock(_state->mutex);
       if (_attempt->interrupted()) {
         _state->seal(*_attempt, true);
-        throw shared_cancelled();
+        throw shared_cancelled(_attempt->reason());
       }
       if (_attempt->status != shared_admission_state::phase::open)
         throw std::logic_error("shared query is sealed");
@@ -280,11 +351,13 @@ class query_admission {
   template <class CheckCancel>
   [[nodiscard]] shared_owner acquire_shared(shared_request options, CheckCancel check_cancel)
   {
-    auto s       = _state;
+    auto s = _state;
+    if (options.bound && options.bound->monitor_.lock() != s)
+      throw std::logic_error("foreign shared deadline");
     auto attempt = std::make_shared<shared_admission_state>(std::move(options));
     auto check   = [&] {
       check_cancel();
-      if (attempt->interrupted()) throw shared_cancelled();
+      if (attempt->interrupted()) throw shared_cancelled(attempt->reason());
     };
     acquire_ticket(s, access::query, check, nullptr, attempt);
     return shared_owner(std::move(s), std::move(attempt));
@@ -293,7 +366,10 @@ class query_admission {
   /// Only continuations of a live owner may pass pending maintenance. A key
   /// alone never authorizes entry, even if the host recycles an old identity.
   template <class CheckCancel>
-  [[nodiscard]] permit continue_shared(shared_handle handle, access kind, CheckCancel check_cancel)
+  [[nodiscard]] permit continue_shared(shared_handle handle,
+                                       access kind,
+                                       CheckCancel check_cancel,
+                                       std::stop_token member = {})
   {
     auto s = _state;
     if (!handle._attempt || (kind != access::query && kind != access::planning))
@@ -303,13 +379,18 @@ class query_admission {
     if (s->current.closing) throw std::runtime_error("Sirius admission is closed");
     auto& attempt = *handle._attempt;
     auto it       = s->active_attempts.find(attempt.request.key);
+    // The outside check may have run before withdrawal. Recheck only native
+    // signals under the monitor, including when expiry removed the idle owner.
+    // A member stop cannot seal an otherwise live attempt.
+    auto reason = handle.stop_reason();
+    if (member.stop_requested()) reason = shared_stop::cancelled;
     if (it == s->active_attempts.end() || it->second != handle._attempt) {
-      if (attempt.interrupted()) throw shared_cancelled();
+      if (reason != shared_stop::none) throw shared_cancelled(reason);
       throw std::logic_error("foreign or stale shared query admission");
     }
-    if (attempt.interrupted()) {
-      s->seal(attempt, true);
-      throw shared_cancelled();
+    if (reason != shared_stop::none) {
+      if (attempt.interrupted()) s->seal(attempt, true);
+      throw shared_cancelled(reason);
     }
     if (attempt.status != shared_admission_state::phase::open)
       throw std::logic_error("shared query is sealed");
@@ -420,7 +501,11 @@ class query_admission {
         // Maintenance can revoke and restore eligibility while unlocked, even if it
         // only lets a writer continuation pass and then cancels without running.
         if (ready && checked_when_ready) break;
-        if (!ready) s->changed.wait_for(lock, std::chrono::milliseconds(20));
+        if (!ready) {
+          auto wake = clock::now() + std::chrono::milliseconds(20);
+          if (shared) wake = std::min(wake, shared->request.until());
+          s->changed.wait_until(lock, wake);
+        }
         auto const epoch = s->maintenance_epoch;
         lock.unlock();
         check_cancel();
@@ -428,13 +513,16 @@ class query_admission {
         checked_when_ready = ready && epoch == s->maintenance_epoch;
       }
       const auto ticket = it->ticket;
-      // Publish before charging the slot. A failed allocation still takes the ordinary
-      // waiter cleanup path. Nothing after publication can throw before ownership transfers.
+      // Allocate under the monitor, then make the last clock check before
+      // charging. No other caller can see the provisional entry.
       if (shared) {
-        if (shared->interrupted()) throw shared_cancelled();
         shared->admission_ticket = ticket;
-        if (!s->active_attempts.emplace(*key, shared).second)
-          throw std::logic_error("duplicate shared query attempt");
+        auto [entry, inserted]   = s->active_attempts.emplace(*key, shared);
+        if (!inserted) throw std::logic_error("duplicate shared query attempt");
+        if (shared->interrupted()) {
+          s->active_attempts.erase(entry);
+          throw shared_cancelled(shared->reason());
+        }
       }
       remove();
       if (kind == access::query) {
@@ -493,4 +581,19 @@ class query_admission {
  private:
   std::shared_ptr<state> _state = std::make_shared<state>();
 };
+
+inline bool query_admission::shared_deadline::tighten(clock::time_point end) noexcept
+{
+  auto monitor = monitor_.lock();
+  if (!monitor) return false;
+  std::lock_guard lock(monitor->mutex);
+  auto current = get();
+  if (end >= current || clock::now() >= current) return false;
+  end_.store(end);
+  // Serialize with the FIFO charge and continuations. Release an expired
+  // idle owner now, but keep every live guard charged through retirement.
+  if (clock::now() >= end) monitor->expire_attempts();
+  monitor->changed.notify_all();
+  return true;
+}
 }  // namespace sirius::exec

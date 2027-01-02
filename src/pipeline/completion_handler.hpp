@@ -296,6 +296,13 @@ class completion_handler {
   }
   /// Window interruption source. Set before publication and shared with execution and scan workers.
   std::function<bool()> interrupted;
+  // Keep the public poll nonthrowing. Execution and preparation must carry
+  // the precise reason when a shared interrupt actually rejects their work.
+  std::function<bool()> shared_interrupt_check;
+  [[nodiscard]] const std::function<bool()>& interrupt_check() const noexcept
+  {
+    return shared_interrupt_check ? shared_interrupt_check : interrupted;
+  }
   std::shared_ptr<op::scan::test_injections const> injections;
   std::atomic<uint64_t> injected_oom_attempts{0};
   std::atomic<uint64_t> injected_launch_attempts{0};

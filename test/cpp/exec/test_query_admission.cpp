@@ -873,3 +873,220 @@ TEST_CASE("Shared admission rechecks cancellation before publishing and removes 
   CHECK(m.snapshot().planners == 0);
   CHECK(m.snapshot().completed_queries == 1);
 }
+
+TEST_CASE("A tighter shared deadline withdraws the queued head without a free slot",
+          "[query_admission][shared_admission][dynamic_deadline]")
+{
+  using clock = std::chrono::steady_clock;
+  query_admission m;
+  auto holder  = m.acquire(access_kind::query, nothing);
+  auto bound   = m.make_shared_deadline(clock::now() + 20s);
+  auto queued  = std::async(std::launch::async, [&] {
+    try {
+      auto owner = m.acquire_shared({first_attempt, {}, clock::time_point::max(), bound}, nothing);
+      return query_admission::shared_stop::none;
+    } catch (const shared_cancelled& e) {
+      return e.reason;
+    }
+  });
+  auto waiting = await([&] { return m.snapshot().queued_queries == 1; });
+  auto next =
+    std::async(std::launch::async, [&] { return m.acquire(access_kind::query, nothing); });
+  auto both     = await([&] { return m.snapshot().queued_queries == 2; });
+  auto end      = clock::now() + 40ms;
+  auto changed  = bound->tighten(end);
+  auto extended = bound->tighten(end + 10s);
+  auto withdrew = queued.wait_for(1s);
+  auto before   = m.snapshot();
+  holder.reset();
+  CHECK(waiting);
+  CHECK(both);
+  CHECK(changed);
+  CHECK_FALSE(extended);
+  CHECK(bound->get() == end);
+  CHECK(withdrew == std::future_status::ready);
+  CHECK(before.active_queries == 1);
+  CHECK(before.queued_queries == 1);
+  CHECK(before.completed_queries == 0);
+  CHECK(queued.get() == query_admission::shared_stop::deadline);
+  next.get().reset();
+  CHECK(m.snapshot().completed_queries == 2);
+}
+
+TEST_CASE("A shared stop keeps its cause through sealing, draining and identity reuse",
+          "[query_admission][shared_admission][dynamic_deadline]")
+{
+  using clock = std::chrono::steady_clock;
+  using stop  = query_admission::shared_stop;
+  for (bool expire_first : {false, true}) {
+    query_admission m;
+    auto bound  = m.make_shared_deadline(clock::time_point::max());
+    auto owner  = m.acquire_shared({first_attempt, {}, clock::time_point::max(), bound}, nothing);
+    auto handle = owner.bind(first_attempt);
+    auto live   = m.continue_shared(handle, access_kind::query, nothing);
+    if (!expire_first) owner.cancel();
+    bound->tighten(clock::now());
+    owner.cancel();
+    auto expected = expire_first ? stop::deadline : stop::cancelled;
+    REQUIRE(handle.stop_reason() == expected);
+    CHECK(m.snapshot().active_queries == 1);
+    live.reset();
+    REQUIRE(m.snapshot().completed_queries == 1);
+    auto replacement = m.acquire_shared({first_attempt}, nothing);
+    try {
+      (void)m.continue_shared(handle, access_kind::planning, nothing);
+      FAIL("stale credential granted");
+    } catch (const shared_cancelled& e) {
+      REQUIRE(e.reason == expected);
+    }
+    REQUIRE_FALSE(replacement.bind(first_attempt).interrupted());
+    replacement.finish();
+    CHECK(m.snapshot().completed_queries == 2);
+  }
+}
+
+TEST_CASE("A deadline installed during the final FIFO check cannot charge the slot",
+          "[query_admission][shared_admission][dynamic_deadline]")
+{
+  using clock = std::chrono::steady_clock;
+  query_admission m;
+  auto bound = m.make_shared_deadline(clock::time_point::max());
+  int checks = 0;
+  try {
+    auto owner = m.acquire_shared({first_attempt, {}, clock::time_point::max(), bound}, [&] {
+      if (++checks == 2) bound->tighten(clock::now());
+    });
+    FAIL("expired request was admitted");
+  } catch (const shared_cancelled& e) {
+    CHECK(e.reason == query_admission::shared_stop::deadline);
+  }
+  REQUIRE(checks == 2);
+  CHECK(m.snapshot().queued_queries == 0);
+  CHECK(m.snapshot().active_queries == 0);
+  CHECK(m.snapshot().completed_queries == 0);
+}
+
+TEST_CASE("FIFO withdrawal and expiration preserve the first stop while the waiter is delayed",
+          "[query_admission][shared_admission][dynamic_deadline]")
+{
+  using clock = std::chrono::steady_clock;
+  using stop  = query_admission::shared_stop;
+  query_admission monitor;
+  for (bool withdraw_first : {true, false}) {
+    CAPTURE(withdraw_first);
+    std::stop_source source;
+    auto bound = monitor.make_shared_deadline(clock::time_point::max());
+    int checks = 0;
+    try {
+      auto owner = monitor.acquire_shared(
+        {first_attempt, source.get_token(), clock::time_point::max(), bound}, [&] {
+          if (++checks != 2) return;
+          REQUIRE(monitor.snapshot().queued_queries == 1);
+          if (withdraw_first) source.request_stop();
+          REQUIRE(bound->tighten(clock::now()));
+          if (!withdraw_first) source.request_stop();
+        });
+      FAIL("stopped waiter charged a slot");
+    } catch (const shared_cancelled& e) {
+      CHECK(e.reason == (withdraw_first ? stop::cancelled : stop::deadline));
+    }
+    CHECK(checks == 2);
+    CHECK(monitor.snapshot().queued_queries == 0);
+    CHECK(monitor.snapshot().active_queries == 0);
+    CHECK(monitor.snapshot().completed_queries == 0);
+  }
+}
+
+TEST_CASE("Concurrent deadline updates use the earliest bound on this monitor only",
+          "[query_admission][shared_admission][dynamic_deadline]")
+{
+  using clock = std::chrono::steady_clock;
+  query_admission other;
+  auto detached = [&] {
+    query_admission local;
+    auto end   = clock::now() + 2h;
+    auto bound = local.make_shared_deadline(clock::time_point::max());
+    REQUIRE_THROWS_AS(other.acquire_shared({first_attempt, {}, end, bound}, nothing),
+                      std::logic_error);
+    auto owner  = local.acquire_shared({first_attempt, {}, end, bound}, nothing);
+    auto handle = owner.bind(first_attempt);
+    auto window = local.continue_shared(handle, access_kind::query, nothing);
+    std::latch start(3);
+    auto write = [&](int offset) {
+      start.arrive_and_wait();
+      for (int step = 100; step >= 0; --step)
+        bound->tighten(end - 1h + std::chrono::seconds(2 * step + offset));
+    };
+    auto a = std::async(std::launch::async, write, 0);
+    auto b = std::async(std::launch::async, write, 1);
+    start.arrive_and_wait();
+    for (int step = 0; step != 100; ++step) {
+      CHECK_FALSE(handle.interrupted());
+      CHECK(local.snapshot().active_queries == 1);
+    }
+    a.get();
+    b.get();
+    CHECK(bound->get() == end - 1h);
+    owner.finish();
+    CHECK(local.snapshot().active_queries == 1);
+    window.reset();
+    CHECK(local.snapshot().active_queries == 0);
+    return bound;
+  }();
+  CHECK_FALSE(detached->tighten(clock::now()));
+  CHECK(other.snapshot().completed_queries == 0);
+}
+
+TEST_CASE("Continuation checks member withdrawal again after its unlocked health check",
+          "[query_admission][dynamic_deadline][member_stop]")
+{
+  using admission = query_admission;
+  using clock     = admission::clock;
+  for (bool delivered : {false, true}) {
+    for (int mode : {0, 1, 2}) {
+      CAPTURE(delivered, mode);
+      admission monitor;
+      auto deadline = monitor.make_shared_deadline(clock::time_point::max());
+      admission::attempt_key key{1, 2, 3};
+      auto owner = monitor.acquire_shared({key, {}, clock::time_point::max(), deadline}, [] {});
+      auto peer  = owner.bind(key);
+      std::stop_source member;
+      auto handle = delivered ? peer.for_member(member.get_token()) : peer;
+      auto local  = delivered ? std::stop_token{} : member.get_token();
+      std::optional<admission::permit> hold;
+      if (mode == 2) hold.emplace(monitor.continue_shared(peer, access_kind::planning, [] {}));
+      bool checked = false;
+      try {
+        // Simulate descheduling just after observing a live member. Tightening
+        // can remove the owner entirely or leave it sealed behind a live guard.
+        auto guard = monitor.continue_shared(
+          handle,
+          access_kind::query,
+          [&] {
+            REQUIRE_FALSE(member.stop_requested());
+            checked = true;
+            member.request_stop();
+            if (mode) REQUIRE(deadline->tighten(clock::now()));
+          },
+          local);
+        FAIL("withdrawn member obtained a continuation");
+      } catch (const admission::shared_cancelled& e) {
+        CHECK(e.reason == admission::shared_stop::cancelled);
+      }
+      REQUIRE(checked);
+      if (!mode) {
+        CHECK_FALSE(peer.interrupted());
+        auto guard = monitor.continue_shared(peer, access_kind::query, [] {});
+        CHECK(monitor.snapshot().active_queries == 1);
+      } else {
+        CHECK(peer.stop_reason() == admission::shared_stop::deadline);
+        CHECK(monitor.snapshot().active_queries == (mode == 2 ? 1 : 0));
+      }
+      hold.reset();
+      owner.finish();
+      CHECK(monitor.snapshot().active_queries == 0);
+      CHECK(monitor.snapshot().planners == 0);
+      CHECK(monitor.snapshot().completed_queries == 1);
+    }
+  }
+}

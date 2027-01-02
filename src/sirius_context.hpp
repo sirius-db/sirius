@@ -59,6 +59,7 @@
 #include <mutex>
 #include <optional>
 #include <set>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <unordered_set>
@@ -679,6 +680,8 @@ class SiriusContext : public ClientContextState {
   void observe_native_checkpoint_for_testing(ClientContext& context,
                                              std::string_view phase,
                                              uint64_t iteration = 0);
+  // Shared window tests can stop a member after attachment, before registry publication.
+  std::function<void()> before_shared_publication_for_testing;
   // May throw to exercise rollback after repository registration, before creator registration.
   std::function<void(sirius::query_id_t)> window_repository_hook_for_testing;
   std::function<void()> cpu_replay_hook_for_testing;
@@ -743,6 +746,10 @@ class SiriusContext : public ClientContextState {
   /// Reserve one logical slot. Bind each member with the expected attempt identity.
   /// Retain the owner until all intended windows have entered or the attempt is cancelled.
   [[nodiscard]] SharedAdmissionOwner acquire_shared_admission(SharedAdmissionRequest request);
+  [[nodiscard]] auto make_shared_deadline(std::chrono::steady_clock::time_point end) const
+  {
+    return admission_.make_shared_deadline(end);
+  }
 
   /**
    * @brief Scoped planning or maintenance admission, without holding a mutex
@@ -837,14 +844,19 @@ class SiriusContext : public ClientContextState {
     friend class StandaloneQueryScope;
     AdmittedQuery(SiriusContext& runtime,
                   sirius::exec::query_admission::permit permit,
-                  std::function<bool()> interrupted)
-      : runtime_(runtime), permit_(std::move(permit)), interrupted_(std::move(interrupted))
+                  std::function<bool()> interrupted,
+                  const std::optional<SharedAdmission>& shared = std::nullopt)
+      : runtime_(runtime),
+        permit_(std::move(permit)),
+        interrupted_(std::move(interrupted)),
+        shared_(shared)
     {
     }
-    ActiveQuery open(std::string_view label, ClientContext* host) &&;
+    ActiveQuery open(std::string_view label, ClientContext* host, std::stop_token member = {}) &&;
     SiriusContext& runtime_;
     sirius::exec::query_admission::permit permit_;
     std::function<bool()> interrupted_;
+    std::optional<SharedAdmission> shared_;
   };
 
   /// Owns a registered execution until finish or the noexcept unwind backstop. Workers can
@@ -1164,7 +1176,8 @@ class SiriusContext : public ClientContextState {
     sirius::exec::query_admission::access kind,
     const std::function<bool()>& interrupted,
     const sirius::exec::query_admission::permit* writer = nullptr,
-    const std::optional<SharedAdmission>& shared        = std::nullopt);
+    const std::optional<SharedAdmission>& shared        = std::nullopt,
+    std::stop_token member                              = {});
   /// Retire work and release query state inside the held admission permit; may throw. Only the
   /// mandatory steps (query/drain/repositories/scan/task resets) can throw out of it — telemetry
   /// and logging inside are best-effort and never abort the remaining steps. @p query_id selects

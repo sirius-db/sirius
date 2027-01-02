@@ -424,6 +424,15 @@ class query_lifecycle_registry {
   /// attempt to reopen a quiescing query: reopening would invalidate cleanup's closed-gate proof.
   void open_query(sirius::query_id_t query_id)
   {
+    (void)open_query_if(query_id, []() noexcept { return true; });
+  }
+
+  // The final check runs under the publication lock after allocation. Only
+  // read atomic state here. No callbacks into the host or admission monitor.
+  template <class Check>
+  [[nodiscard]] bool open_query_if(sirius::query_id_t query_id, Check check)
+  {
+    static_assert(noexcept(check()));
     std::lock_guard lock(mutex_);
     if (runtime_failed()) throw runtime_unavailable_error();
     if (queries_.contains(query_id)) {
@@ -432,7 +441,10 @@ class query_lifecycle_registry {
     auto control             = std::make_shared<query_control>();
     control->status.query_id = query_id;
     control->status.admitted = std::chrono::steady_clock::now();
-    queries_.emplace(query_id, std::move(control));
+    auto it                  = queries_.emplace(query_id, std::move(control)).first;
+    if (check()) return true;
+    queries_.erase(it);
+    return false;
   }
 
   [[nodiscard]] submission_guard try_begin_submission(sirius::query_id_t query_id)
