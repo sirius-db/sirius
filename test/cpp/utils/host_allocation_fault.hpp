@@ -18,6 +18,7 @@
 
 #include <dlfcn.h>
 
+#include <atomic>
 #include <cstddef>
 
 namespace sirius::test {
@@ -60,6 +61,11 @@ class scoped_host_allocation_fault {
    */
   [[nodiscard]] bool fired() const noexcept { return api().fired(); }
 
+  /** Fail every matching allocation from the selected ordinal through cleanup.
+   * The notification must outlive the armed thread or be disarmed on that thread. */
+  void persist(std::atomic<bool>& fired) const noexcept { api().persist(&fired); }
+  [[nodiscard]] static bool supports_persistence() noexcept { return api().persist != nullptr; }
+
   /**
    * @brief Largest matching allocation in bytes observed since arming.
    */
@@ -84,6 +90,7 @@ class scoped_host_allocation_fault {
     std::size_t (*largest)() noexcept;
     std::size_t (*bytes)() noexcept;
     void (*min_bytes)(std::size_t) noexcept;
+    void (*persist)(std::atomic<bool>*) noexcept;
   };
 
   static entry_points const& api() noexcept
@@ -99,7 +106,9 @@ class scoped_host_allocation_fault {
                                      reinterpret_cast<decltype(entry_points::bytes)>(
                                        dlsym(RTLD_DEFAULT, "sirius_test_host_fault_bytes")),
                                      reinterpret_cast<decltype(entry_points::min_bytes)>(
-                                       dlsym(RTLD_DEFAULT, "sirius_test_host_fault_min_bytes"))};
+                                       dlsym(RTLD_DEFAULT, "sirius_test_host_fault_min_bytes")),
+                                     reinterpret_cast<decltype(entry_points::persist)>(
+                                       dlsym(RTLD_DEFAULT, "sirius_test_host_fault_persist"))};
     return loaded;
   }
 };

@@ -18,6 +18,7 @@
 #include <execinfo.h>
 #include <link.h>
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -27,14 +28,15 @@
 namespace {
 
 struct fault_state {
-  int scope             = 0;
-  std::size_t fail_at   = 0;
-  std::size_t observed  = 0;
-  std::size_t largest   = 0;
-  std::size_t bytes     = 0;
-  std::size_t min_bytes = 0;
-  bool inspecting       = false;
-  bool fired            = false;
+  int scope                     = 0;
+  std::size_t fail_at           = 0;
+  std::size_t observed          = 0;
+  std::size_t largest           = 0;
+  std::size_t bytes             = 0;
+  std::size_t min_bytes         = 0;
+  bool inspecting               = false;
+  bool fired                    = false;
+  std::atomic<bool>* persistent = nullptr;
 };
 
 thread_local fault_state fault;
@@ -94,6 +96,11 @@ extern "C" void sirius_test_host_fault_min_bytes(std::size_t minimum) noexcept
   fault.min_bytes = minimum;
 }
 
+extern "C" void sirius_test_host_fault_persist(std::atomic<bool>* fired) noexcept
+{
+  fault.persistent = fired;
+}
+
 extern "C" std::size_t sirius_test_host_fault_disarm() noexcept
 {
   fault.scope     = 0;
@@ -119,10 +126,14 @@ void* operator new(std::size_t bytes)
     fault.inspecting = false;
     if (matches) {
       if (bytes > fault.largest) { fault.largest = bytes; }
-      if (++fault.observed == fault.fail_at) {
-        fault.scope     = 0;
-        fault.min_bytes = 0;
-        fault.fired     = true;
+      if (++fault.observed == fault.fail_at || fault.fired) {
+        fault.fired = true;
+        if (fault.persistent) {
+          fault.persistent->store(true);
+        } else {
+          fault.scope     = 0;
+          fault.min_bytes = 0;
+        }
         throw std::bad_alloc{};
       }
     }

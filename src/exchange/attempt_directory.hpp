@@ -28,6 +28,9 @@
 #include <mutex>
 #include <set>
 
+namespace sirius::exchange {
+class local_inbound;
+}
 namespace sirius::exchange::detail {
 struct bounded_inbox;
 struct runtime_maintenance;
@@ -174,9 +177,24 @@ struct attempt_directory : std::enable_shared_from_this<attempt_directory> {
   std::atomic<std::size_t> runtime_in_flight_callbacks{0};
 };
 
+// A drain borrows the preallocated registration by transferring its list node.
+// Its final owner always submits it to the disposal lane outside the inbox lock.
+struct receiver_entry {
+  attempt_directory::attempt_guard pin;
+  std::shared_ptr<local_inbound> consumer;
+};
+using receiver_list = std::list<receiver_entry>;
+
 struct terminal_job {
   std::shared_ptr<attempt_directory> finalizer;
   std::shared_ptr<attempt_state> reclaim;
+};
+
+// A queued report is revocable. Only the worker that wins a live callback
+// pin may promote the cause, so a stalled report cannot pin unrelated inboxes.
+struct report_task {
+  std::weak_ptr<attempt_directory> owner;
+  exchange_error_report report;
 };
 
 struct attempt_state {
@@ -203,6 +221,13 @@ struct attempt_state {
   generation_slot& slot{gate->slot};
   // Reserve the diagnostic node before publication. Cleanup must not allocate.
   std::list<terminal_job> job{1};
+
+  std::list<report_task> notice{1};
+  // Owned by the executor mutex. At most one node per generation on the
+  // runnable ring. The remaining preallocated adapter nodes wait here.
+  receiver_list pending_adapters;
+  unsigned active_adapters{};
+  bool adapter_queued{};
 
   attempt_observer observe() const noexcept { return attempt_observer{terminal}; }
   attempt_cancel_handle cancellation() const noexcept { return attempt_cancel_handle{gate}; }
